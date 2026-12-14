@@ -21,6 +21,7 @@
 //     mailbox directory at bridge start.
 // (3) Modal guard (see bridgeModalGuard below).
 #include <io.h>
+#include "archive_slot.hpp"
 
 static void CALLBACK bridgeTick(HWND, UINT, UINT_PTR, DWORD);
 
@@ -51,7 +52,10 @@ static void published(unsigned long long id) { lastPublishQpc = qpcUs(); lastPub
 //   stage = archive byte copy, rename = MoveFileEx into bridge-response.json, archive = flush + write-through rename +
 //   prune (now AFTER the response event), selfcheck = structure check (now after publish, on the published file).
 static unsigned long long lastStageUs = 0, lastRenameUs = 0, lastArchiveUs = 0, lastSelfCheckUs = 0, lastCloseToPublishUs = 0;
+static bool lastBackground=false;
+static unsigned long long lastQueueUs=0;
 static void phases(unsigned long long stage, unsigned long long rename, unsigned long long archive, unsigned long long selfcheck) {
+    lastBackground=pendingReply.archive().background; lastQueueUs=pendingReply.archive().queueUs;
     lastStageUs = stage; lastRenameUs = rename; lastArchiveUs = archive; lastSelfCheckUs = selfcheck;
     lastCloseToPublishUs = lastPublishQpc > endQpc && endQpc ? lastPublishQpc - endQpc : 0;
 }
@@ -72,10 +76,10 @@ static void append(FILE* out) {
     fprintf(out, ",\"timing\":{\"request_file_written_utc_us\":%llu,\"request_seen_qpc_us\":%llu,\"request_seen_utc_us\":%llu,\"exec_start_qpc_us\":%llu,\"exec_start_utc_us\":%llu,"
                  "\"exec_end_qpc_us\":%llu,\"exec_end_utc_us\":%llu,\"pickup\":\"%s\",\"timer_interval_ms\":50,\"event_pickup_available\":%s,"
                  "\"yield_for_ui\":%u,\"gesture_active\":%s,\"previous_publish_id\":%llu,\"previous_publish_qpc_us\":%llu,\"previous_publish_utc_us\":%llu,"
-                 "\"previous_exec_end_to_publish_us\":%llu,\"previous_archive_stage_us\":%llu,\"previous_rename_us\":%llu,\"previous_archive_after_publish_us\":%llu,\"previous_selfcheck_after_publish_us\":%llu}",
+                 "\"previous_exec_end_to_publish_us\":%llu,\"previous_archive_stage_us\":%llu,\"previous_rename_us\":%llu,\"previous_archive_after_publish_us\":%llu,\"previous_selfcheck_after_publish_us\":%llu,\"previous_archive_background\":%s,\"previous_archive_queue_us\":%llu}",
             writtenUtc, seenQpc, seenUtc, startQpc, startUtc, endQpc, endUtc, requestByEvent ? "event" : "timer", eventsAvailable ? "true" : "false",
             acceptedHint, (gestureAtPickup || dragging()) ? "true" : "false",
-            lastPublishId, lastPublishQpc, lastPublishUtc, lastCloseToPublishUs, lastStageUs, lastRenameUs, lastArchiveUs, lastSelfCheckUs);
+            lastPublishId, lastPublishQpc, lastPublishUtc, lastCloseToPublishUs, lastStageUs, lastRenameUs, lastArchiveUs, lastSelfCheckUs, lastBackground?"true":"false", lastQueueUs);
     // Deploy 34: build id and THIS reply's archive path in every reply, so an auditor need not wait for the archive.
 #ifdef MIXER_SCENE_BUILD_ID
     // Build 56 (coordinator item 2, duplicate keys): status and four mixer/routing reads write build_id themselves; the
@@ -91,6 +95,7 @@ static void append(FILE* out) {
 }
 }  // namespace bridge_timing
 
+namespace d98_archive { static unsigned long long paintClock(); }
 namespace bridge_event_pickup {
 static HANDLE requestEvent = nullptr, responseEvent = nullptr, stopEvent = nullptr, thread = nullptr;
 static HWND window = nullptr;
@@ -103,8 +108,8 @@ static unsigned pendingUi() {
     const WORD pending = HIWORD(GetQueueStatus(QS_KEY | QS_MOUSEBUTTON | QS_PAINT | QS_MOUSEMOVE));
     if (pending & (QS_KEY | QS_MOUSEBUTTON)) return 1;
     if ((pending & QS_MOUSEMOVE) && bridge_timing::dragging()) return 2;
-    if ((pending & QS_PAINT) && bridge_timing::lastPublishQpc &&
-        bridge_timing::qpcUs() - bridge_timing::lastPublishQpc < 12000ull) return 3;
+    const auto paintBase=d98_archive::paintClock();
+    if ((pending & QS_PAINT) && paintBase && bridge_timing::qpcUs() - paintBase < 12000ull) return 3;
     return 0;
 }
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -167,6 +172,50 @@ static void stop() {
     bridge_timing::eventsAvailable = false;
 }
 }  // namespace bridge_event_pickup
+// D98: only the UI owns bridge diagnostics and consumes completed publications.
+// This runs after the independent phrase tick and before accepting a new id.
+namespace d98_archive {
+static BridgeArchiveSlot slot;
+static unsigned long long paintClock() {
+    return slot.paintClock(bridge_timing::lastPublishQpc);
+}
+static bool collect() {
+    unsigned long long id=0;
+    if (!slot.collect(pendingReply,id)) return false;
+    if (!id) return true;
+    if (pendingReply.pending()) {
+        if (pendingReply.attempts()==1) {
+            bridgeReplySelfCheck(slot.temp(),bridgeTimedOp);
+            logEvent("bridge.reply_publish_failed",(int)pendingReply.error());
+            bridgePublicationLog("publish_failed",id,pendingReply.attempts(),(int)pendingReply.error());
+        }
+        // Wait for a new UI tick. A held reader must not create a retry loop.
+        return false;
+    }
+    bridge_timing::lastPublishId=id;
+    bridge_timing::lastPublishQpc=slot.publishedAt();
+    bridge_timing::lastPublishUtc=slot.publishedUtc();
+    const bool retry=pendingReply.attempts()>1;
+    const auto start=bridge_timing::qpcUs();
+    if (!retry) bridgeReplySelfCheck(slot.output(),bridgeTimedOp);
+    bridge_timing::phases(pendingReply.stageUs(),pendingReply.renameUs(),pendingReply.archiveUs(),
+                          retry?0:bridge_timing::qpcUs()-start);
+    if (retry) logEvent("bridge.reply_publish_recovered",(int)pendingReply.attempts());
+    bridgePublicationLog(retry?"published_recovered":"published",id,pendingReply.attempts(),0);
+    return !retry; // same yield after a recovered publication as D97
+}
+static void start() {
+    if (!bridge_timing::eventsAvailable ||
+        !slot.start(bridge_event_pickup::requestEvent,bridge_event_pickup::responseEvent))
+        logEvent("bridge.archive_synchronous");
+}
+static void stop() {
+    slot.shutdown();
+    collect();
+}
+}
+
+
 
 // ---- (3) modal guard -------------------------------------------------------------------------------------------------
 // While ANY visible top-level window of this process is disabled (what every host or plug-in modal loop does to its

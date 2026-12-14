@@ -24,6 +24,11 @@ auto starts=[&](const char*p,size_t n){return length>=n&&! compat_pins::compare(
 auto equals=[&](const char*p){return length==strlen(p)&&! compat_pins::compare(op,p,length);};
 if(equals("inspect_selection_range"))return false;
 if(starts("inspect_",8)||starts("list_",5)||starts("query_",6)||starts("convert_",8))return true;
+// Preserve the existing emergency Stop exception for the scoped equivalent.
+    // Parse the PID/root again in setTransportPlayback. Never admit Play,
+    // automatic resume, a movement or the phrase capability through this path.
+    constexpr char scopedStop[]="set_transport_playback:stop:expected_pid=";
+    if(!strncmp(op,scopedStop,sizeof(scopedStop)-1))return true;
 const char*always[]={"status","transport_status","transport_stop","control_created_midi_part","recover_native_project_receipt_owner","release_editor_event_selection"};
 for(auto name:always)if(equals(name))return true;
 const char*reads[]={"inspect_native_project_activation_gate","inspect_native_project_receipt_owners","inspect_native_project_activation","inspect_host_dialogs","inspect_project_arrange_owned_views","inspect_project_track_tree","inspect_project_track_row_selection","inspect_project_repeat_parts","inspect_midi_notes","inspect_midi_event_families","inspect_midi_event_channels","inspect_event_times","inspect_channel_owned_automation","inspect_audio_event_geometry","inspect_part_event_selection","inspect_project_part_selection","inspect_midi_family_context_snapshot","inspect_midi_part_endpoint_frames","inspect_cc_curve_shape","inspect_mixer_channel_state","inspect_midi_track_routing","inspect_project_history","inspect_project_history_command_tree","inspect_created_midi_part_receipt"};for(auto name:reads)if(equals(name))return true;return false;}

@@ -30,6 +30,13 @@ class ToolCatalogTests(unittest.TestCase):
             for catalog in (core, full):
                 self.assertTrue(catalog[name].annotations.read_only_hint)
 
+    def test_arrangement_page_size_does_not_cap_a_client_request_at_one_native_chunk(self):
+        for catalog in self.catalogs.values():
+            size = catalog["arrangement_read"].input_schema["properties"]["limit"]
+            self.assertEqual(size["default"], 32)
+            self.assertEqual(size["minimum"], 1)
+            self.assertNotIn("maximum", size)
+
     def test_batch_and_scope_inputs_survive_schema_compaction(self):
         def fields(name):
             return self.catalogs["full"][name].input_schema["properties"]

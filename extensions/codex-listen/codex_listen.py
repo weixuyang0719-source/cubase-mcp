@@ -22,7 +22,7 @@ def start():
     if not allowed():return server.main()
     from gpt.extension import attach,shutdown
     create=server.create_server
-    server.create_server=lambda *a,**kw:attach(create(*a,**kw))
+    server.create_server=lambda *a,**kw:attach(create(*a,**kw), a[0] if a else kw["studio"])
     try:server.main()
     finally:shutdown()
 if __name__=="__main__":start()

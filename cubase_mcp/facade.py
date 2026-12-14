@@ -39,7 +39,7 @@ from .adapters.audio_event_ops import (
     edit_audio_event,
     edit_audio_event_fades,
     edit_audio_events_many,
-    duplicate_batch_size,
+    duplicate_pages,
     edit_audio_event_properties,
     explain_audio_edit_refusal,
     read_audio_event,
@@ -2594,12 +2594,18 @@ class CubaseStudio:
         """Keep the page's meter map available to internal range comparisons, without a second host read."""
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows, native_grid = project_reads(session, project, f"{TRACK_ROWS}:{project.wire}", "inspect_time_grid")
-            grid, tempo = read_grid_and_tempo(session, project, time_grid_frame=native_grid)
-            resolved_ids = (
-                [self._resolve_track_id(project, rows, t) for t in tracks] if tracks is not None else None
-            )
-            page = read_arrangement(session, project, resolved_ids, offset, limit)
+            # Keep the selection and history guards, but use the same fresh
+            # observation for track resolution and clip inventory. Avoid caching
+            # a second copy of a large reply or serving an earlier page's tree.
+            _batch_scope.forget(TRACK_ROWS)
+            _batch_scope.forget("inspect_project_track_tree")
+            with _batch_scope.fresh_reads():
+                rows, native_grid = project_reads(session, project, f"{TRACK_ROWS}:{project.wire}", "inspect_time_grid")
+                grid, tempo = read_grid_and_tempo(session, project, time_grid_frame=native_grid, scoped=True)
+                resolved_ids = (
+                    [self._resolve_track_id(project, rows, t) for t in tracks] if tracks is not None else None
+                )
+                page = read_arrangement(session, project, resolved_ids, offset, limit, track_rows=rows)
             enriched_items = []
             for item in page["items"]:
                 row = dict(item)
@@ -2775,14 +2781,14 @@ class CubaseStudio:
 
     def transport_read(self, *, include_markers: bool = False) -> dict:
         """Read playhead position in both musical bar:beat:tick and seconds, locators (f994+), tempo/meter, and optional markers."""
-        from .core.host import transport_context
+        from .core.host import transport_frames
         with self.mailbox.session() as session:
-            project, frame, grid_frame = transport_context(session)
+            project, frame, grid_frame, locator_frame = transport_frames(session, with_positions=True)
             state = read_native_transport(session, frame=frame)
             grid, tempo = read_grid_and_tempo(session, project, time_grid_frame=grid_frame)
             out: dict[str, Any] = {"project_id": project.id, **state}
             self._annotate_seconds(out, state["position_seconds"], grid, tempo)
-            native_pos = read_native_transport_positions(session, project)
+            native_pos = read_native_transport_positions(session, project, frame=locator_frame)
             if native_pos is not None:
                 out["locators_and_punch"] = native_pos
                 if "metronome_enabled" in native_pos:
@@ -2819,26 +2825,33 @@ class CubaseStudio:
     ) -> dict:
         """Control Cubase playback, cursor navigation (musical bar:beat or seconds), locators, markers, cycle, and metronome."""
         with self.mailbox.session() as session:
+            if action == "status":
+                # Use the same project-bound observation as transport_read,
+                # without reading locators or markers this action never returns.
+                from .core.host import transport_context
+                project, frame, grid_frame = transport_context(session)
+                out = {"action": action, "status": "observed", **read_native_transport(session, frame=frame)}
+                grid, tempo = read_grid_and_tempo(session, project, time_grid_frame=grid_frame)
+                self._annotate_seconds(out, out["position_seconds"], grid, tempo)
+                return out
             project = active_project(session)
+            if (action in ("play", "stop") and project.supports("set_transport_playback")
+                    and project.supports("inspect_transport_playback")):
+                from .adapters.transport_ops import scoped_playback
+                result, grid_frame = scoped_playback(session, project, action, checkpoint)
+                grid, tempo = read_grid_and_tempo(session, project, time_grid_frame=grid_frame, scoped=True)
+                out = dict(result)
+                self._annotate_seconds(out, result["position_seconds"], grid, tempo)
+                return out
             if action in ("set_position", "set_locators"):
-                grid: ScoreGrid | None = None
-
-                def _resolve_sec(pos_spec: ProjectPositionSpec | None, sec_val: float | None) -> float | None:
-                    nonlocal grid
-                    if sec_val is not None:
-                        return sec_val
-                    if pos_spec is None:
-                        return None
-                    parsed = parse_position(pos_spec, allow_seconds=True)
-                    if isinstance(parsed, ProjectSeconds):
-                        return parsed.project_seconds
-                    if grid is None:
-                        grid = ScoreGrid.from_native(project_reads(session, project, "inspect_time_grid")[0])
-                    tick = resolve_tick(parsed, grid)
-                    return map_project_ticks(session, project, (tick,))[0]
-
-                targets = dict(seconds=_resolve_sec(position, seconds), left_seconds=_resolve_sec(left, left_seconds),
-                               right_seconds=_resolve_sec(right, right_seconds))
+                # Resolve both locators against one native tempo snapshot.
+                # Preserve explicit seconds (including 0) and argument validation.
+                pairs = ((position, seconds), (left, left_seconds), (right, right_seconds))
+                specs = [spec for spec, raw in pairs if raw is None and spec is not None]
+                with _batch_scope.fresh_reads():
+                    mapped = iter(self._positions_seconds(session, project, specs, None)) if specs else iter(())
+                targets = dict(zip(("seconds", "left_seconds", "right_seconds"),
+                                   (raw if raw is not None or spec is None else next(mapped) for spec, raw in pairs)))
                 # Blind r26: Cubase moves the cursor/locators only while stopped. A mixer engineer's 'go to bar 13'
                 # during playback is clear: stop, move, and resume playback from the new position.
                 # Deploy 33 (build 32, live C2): Cubase moves the cursor/locators while playing (the native op verifies
@@ -2847,6 +2860,10 @@ class CubaseStudio:
                 was_playing, resumed = False, None
                 res = set_transport_seconds(session, project, action, checkpoint=checkpoint, **targets)
                 if res.get("status") == "refused" and "record" not in str(res.get("error") or "").lower():
+                    if (hasattr(project, "supports") and project.supports("set_transport_playback")
+                            and project.supports("inspect_transport_playback")):
+                        from .adapters.transport_ops import playback_move_fallback
+                        return playback_move_fallback(session, project, action, res, targets, checkpoint)
                     try:
                         was_playing = bool(read_native_transport(session).get("playing"))
                     except (BridgeError, KeyError, TypeError):
@@ -2858,11 +2875,13 @@ class CubaseStudio:
                         finally:
                             resumed = extended_transport(session, "play", checkpoint=checkpoint, expected_root=project.root,
                                                          project=project).get("playing") is True
-                grid_out, tempo_out = read_grid_and_tempo(session, project)
                 out: dict[str, Any] = dict(res)
                 if was_playing:
                     out["stopped_to_move_and_resumed_playback"] = resumed
+                # Native set_* already returns the verified before/after snapshots.
+                # Read grid metadata only for results that actually use annotations.
                 if isinstance(out.get("position_seconds"), (int, float)):
+                    grid_out, tempo_out = read_grid_and_tempo(session, project)
                     self._annotate_seconds(out, float(out["position_seconds"]), grid_out, tempo_out)
                 return out
             res = extended_transport(session, action, marker_slot=marker_slot, checkpoint=checkpoint,
@@ -5006,11 +5025,11 @@ class CubaseStudio:
                          or result.get("outcome") == "not_submitted"))
 
         # Multiple pages share one transaction when supported. Never send a large page to a legacy parser.
-        size = duplicate_batch_size(project)
+        chunks = duplicate_pages(project, ref, secs)
         caps = set(getattr(session, "capabilities", ()) or ())
-        one_txn = (requested > size and "transaction" in caps and _txn.current() is not None
+        one_txn = (len(chunks) > 1 and "transaction" in caps and _txn.current() is not None
                    and _txn.writes_deferrable(bool({"transaction_receipt", "retain_transaction"} & caps)))
-        chunks = [secs[i:i + size] for i in range(0, requested, size)]
+        applied_pages = 0
         prepared: list[dict] | None = None
         if one_txn:
             try:
@@ -5025,9 +5044,9 @@ class CubaseStudio:
                 # The one-transaction form rolled back whole because Cubase could not verify a copy (e.g. one that
                 # starts where another event starts); nothing changed, so send the chunks one by one, where each
                 # unverified chunk can be settled by reading the track back.
-                prepared, exchanges = None, 0
-        for k, first in enumerate(range(0, requested, size)):
-            chunk = chunks[k]
+                one_txn, prepared, exchanges = False, None, 0
+        for k, chunk in enumerate(chunks):
+            first = len(created)
             try:
                 if prepared is not None:
                     res = prepared[k] if k < len(prepared) else {"status": "not_attempted", "error": "not run"}
@@ -5040,7 +5059,7 @@ class CubaseStudio:
                 res = uncertain(exc)
             ids = res.get("new_event_ids") or ([res.get("new_event_id")] if len(chunk) == 1 else [])
             if created and (res.get("status") != "applied" or len(ids) != len(chunk) or not all(ids)) \
-                    and safe_refusal(res) \
+                    and safe_refusal(res) and res.get("automatic_retry_allowed") is not False \
                     and not res.get("new_event_ids") and not res.get("new_event_id"):
                 # DeepSeek d4: a later chunk refused with nothing of it made (e.g. the previous chunk's receipt was
                 # still pending). Finish the call: send this chunk once more on its own, after the earlier ones
@@ -5064,10 +5083,13 @@ class CubaseStudio:
                 stopped = {"copy_index": first + 1, "seconds": round(chunk[0], 6), "status": res.get("status"),
                            "error": res.get("user_message") or res.get("error") or "Cubase did not verify these copies.",
                            "request_id": res.get("request_id")}
+                if res.get("executed") is False:
+                    stopped.update(executed=False, native_error=res.get("error"), outcome=res.get("outcome"))
                 if not safe_refusal(res):
                     stopped.update(result_unknown=True, reported_event_ids=[i for i in ids if i],
                                    pending_batch=res.get("pending_batch"))
                 break
+            applied_pages += 1
             seen_ids.update(ids)
             created += [{"event_id": i, "seconds": s, "request_id": res.get("request_id")} for i, s in zip(ids, chunk)]
             got = res.get("carried")
@@ -5117,7 +5139,7 @@ class CubaseStudio:
             "read_back": read_back, "copies": rows,
             # Each standalone page is a native undo step, grouped pages share one.
             "undo_steps": ((1 if created else 0) if one_txn and not alone
-                           else -(-len(created) // size)),
+                           else applied_pages if created else 0),
             "native_exchanges": exchanges,
         }
         if readback_error is not None:

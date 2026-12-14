@@ -235,6 +235,7 @@ static const char* const kReadOnlyOps[] = {
     "inspect_track_folder_receipt",
     "inspect_track_preset_job",
     "inspect_track_remove_receipt",
+    "inspect_transport_playback",
     "inspect_wav_file_preflight",
     "list_channels",
     "list_native_commands",

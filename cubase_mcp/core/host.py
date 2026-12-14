@@ -310,6 +310,7 @@ def _bridge_capabilities(status: dict) -> frozenset[str]:
         return frozenset()
     extensions = {"audio_duplicate_batch_v2": "duplicate_audio_event",
                   "audio_large_geometry": "inspect_audio_event_geometry",
+                  "audio_geometry_page_v1": "inspect_audio_event_geometry",
                   "audio_import_track_ref": "import_wav_to_track_headless"}
     caps = {op for op in ops if isinstance(op, str) and op not in extensions}
     # D91 ships both guarded import by ref and dynamic graph capture, but no large duplicate parser.
@@ -373,13 +374,24 @@ def _project_from_gate(gate: dict, build: str, caps: frozenset[str]) -> Project:
 
 
 def transport_context(session: MailboxSession) -> tuple[Project, dict | None, dict | None]:
-    """Native transport_status has no root. Observe the gate in the same exchange as transport and grid."""
+    return transport_frames(session, with_positions=False)[:3]
+
+
+def transport_frames(session: MailboxSession, *, with_positions: bool) -> tuple[Project, dict | None, dict | None, dict | None]:
+    """Native transport_status has no root. Observe the gate in the same exchange as transport and grid.
+
+    Include scoped locators only for an already known project. On a project
+    switch, discard the old scoped response and let the caller read current locators.
+    """
     cached = _PROJECT_CACHE.get(_cache_key(session))
     if cached:
         known = cached[0]
-        frames = _read_frames(session, [_GATE, "transport_status", "inspect_time_grid"])
+        commands = [_GATE, "transport_status", "inspect_time_grid"]
+        if with_positions and known.supports("inspect_native_transport_positions"):
+            commands.append(f"inspect_native_transport_positions:{known.wire}")
+        frames = _read_frames(session, commands)
         if frames is not None:
-            gate, frame, grid = frames
+            gate, frame, grid = frames[:3]
             if (gate.get("pid"), gate.get("thread")) == (known.pid, known.thread):
                 try:
                     require_ok(gate, _GATE, writes=False)
@@ -390,10 +402,11 @@ def transport_context(session: MailboxSession) -> tuple[Project, dict | None, di
                 _observe_project(session, project)
                 _bound_project(session, project)
                 _note_capabilities(session, project)
-                return project, frame, grid
+                locators = frames[3] if len(frames) == 4 and project.id == known.id else None
+                return project, frame, grid, locators
     # First contact, no read_batch, or a new host. Re-establish capabilities before using its transport.
     with batch_scope.fresh_reads():
-        return active_project(session), None, None
+        return active_project(session), None, None, None
 
 
 _IDLE_HISTORY = re.compile(r"^(inspect_[a-z_]+): ([a-z_]*idle[a-z_]*history_required[a-z_]*)")

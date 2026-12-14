@@ -44,14 +44,34 @@ def read_grid_and_tempo(
     session: MailboxSession,
     project: Project | None = None,
     *,
-    time_grid_frame: dict | None = None,
+    time_grid_frame: dict | None = None, scoped: bool = False,
 ) -> tuple[ScoreGrid | None, TempoMap | None]:
-    """Read ScoreGrid and TempoMap using bare `inspect_time_grid` / `inspect_tempo_map` (avoids C++ param bugs)."""
+    """Read grid/tempo. When scoped, bracket missing frames with fresh activation gates."""
+    def read(command: str) -> dict:
+        if not scoped:
+            return session.call(command)
+        from ..core import batch_scope
+        from ..core.host import _GATE, _project_from_gate, _read_frames
+        if project is None:
+            raise BridgeError("A scoped grid needs an active project.")
+        commands = [_GATE, command, _GATE]
+        with batch_scope.fresh_reads():
+            frames = _read_frames(session, commands)
+            if frames is None:
+                frames = [session.call(op, defer=False) for op in commands]
+        for gate in (frames[0], frames[-1]):
+            if (gate.get("ok") is not True or gate.get("build_id") not in (None, project.build_id)
+                    or _project_from_gate(gate, project.build_id, project.capabilities).id != project.id):
+                raise BridgeError("The project changed during transport annotation.")
+        return frames[1]
+
     frame = time_grid_frame
     if frame is None:
         try:
-            frame = session.call("inspect_time_grid")
+            frame = read("inspect_time_grid")
         except BridgeError:
+            if scoped:
+                return None, None
             frame = {}
     grid: ScoreGrid | None = None
     if isinstance(frame, dict) and frame.get("ok") is True:
@@ -64,7 +84,7 @@ def read_grid_and_tempo(
     tempo = TempoMap.from_native_nodes(frame, ppq=ppq) if isinstance(frame, dict) else None
     if tempo is None:
         try:
-            tmap = session.call("inspect_tempo_map")
+            tmap = read("inspect_tempo_map")
             if isinstance(tmap, dict) and tmap.get("ok") is True:
                 tempo = TempoMap.from_native_nodes(tmap, ppq=ppq)
         except BridgeError:

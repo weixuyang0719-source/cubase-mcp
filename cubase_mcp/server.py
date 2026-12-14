@@ -941,7 +941,7 @@ def create_server(
     def arrangement_read(
         tracks: list[str] | None = None,
         offset: Annotated[int, Field(ge=0)] = 0,
-        limit: Annotated[int, Field(ge=1, le=128)] = 32,
+        limit: Annotated[int, Field(ge=1)] = 32,
     ) -> dict[str, Any]:
         """List clips with bar.beat.16th.tick, ticks and seconds. Audio events include their own muted flag (null if unknown). Filter by track IDs or names."""
         return _run(studio.arrangement_read, tracks, offset, limit)

@@ -5,6 +5,7 @@
 // One UI-thread-owned reply. Re-publish bytes, never execute the handler again.
 // The caller must not open/overwrite its temp while pending() is true.
 class BridgePendingReply {
+    friend class BridgeArchiveSlot;
     unsigned long long id_ = 0;
     unsigned attempts_ = 0;
     DWORD error_ = 0;
@@ -24,7 +25,7 @@ public:
     }
     bool ready(unsigned long long id) {
         if (!id || pending()) return false;
-        id_ = id; attempts_ = 0; error_ = 0; pid_=GetCurrentProcessId();thread_=GetCurrentThreadId();archive_={};
+        id_ = id; attempts_ = 0; error_ = 0; pid_=GetCurrentProcessId();thread_=GetCurrentThreadId();archive_={};stageUs_=renameUs_=archiveUs_=0;
         return true;
     }
     // Deploy 31: deferArchive=true copies the bytes into the archive, renames the reply into place, and leaves the

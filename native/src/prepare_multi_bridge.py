@@ -635,6 +635,8 @@ components = [
     'plugin-file-drop-operation.inc',
     'bridge-runtime-d30.inc',
     'track-preset-native.inc',
+    'phrase_transport.inc',
+    'transport_quick.inc',
     'strip-eq-reactivate.inc',   # build 51: strip EQ write re-activates the module (owner decision, item b)
     'bridge-receipt-abandon.inc',   # build 55 (Round 22 HIGH): closed-project receipts resolved without host release
 ]
@@ -773,7 +775,7 @@ operations = ['instrument_preset_state', 'insert_plugin_suppress_editor_window',
                'insert_plugin', 'remove_tool_plugin', 'retain_tool_plugin', 'clear_insert_plugin', 'inspect_insert_slot_controls', 'set_insert_slot_bypass', 'retain_insert_slot_bypass', 'undo_insert_slot_bypass', 'inspect_insert_slot_power', 'set_insert_slot_power', 'retain_insert_slot_power', 'undo_insert_slot_power',
                'inspect_strip_slot_controls', 'set_strip_slot_bypass', 'retain_strip_slot_bypass', 'undo_strip_slot_bypass',
                'inspect_strip_slot_power', 'set_strip_slot_power', 'retain_strip_slot_power', 'undo_strip_slot_power',
-              'transport_return_to_zero', 'test_plugin_insert_restore',
+              'transport_phrase_begin', 'inspect_transport_playback', 'set_transport_playback', 'transport_return_to_zero', 'test_plugin_insert_restore',
               'inspect_native_transport_positions', 'set_transport_position', 'set_transport_locators',
               'test_midi_raw_events_undo', 'demo_rename_keep', 'demo_folder_keep', 'demo_midi_keep',
               'inspect_part_time', 'inspect_time_descriptors', 'insert_midi_notes', 'insert_midi_cc',
@@ -1054,7 +1056,7 @@ if body.count(_build_id_marker) != 1:
 _build_id_placeholder = '\\"build_id\\":\\"__BRIDGE_BUILD_ID__\\",' \
                         '\\"source_fingerprint\\":\\"__BRIDGE_SOURCE_FINGERPRINT__\\",'
 # D92: protocol feature, not another advertised operation. Older clients still send chunks of 16.
-_build_id_placeholder += '\\"audio_duplicate_batch_v2\\":true,\\"audio_large_geometry\\":true,\\"audio_import_track_ref\\":true,'
+_build_id_placeholder += '\\"audio_duplicate_batch_v2\\":true,\\"audio_large_geometry\\":true,\\"audio_geometry_page_v1\\":true,\\"audio_import_track_ref\\":true,'
 body = body.replace(_build_id_marker, _build_id_marker + _build_id_placeholder, 1)
 
 
@@ -1764,6 +1766,9 @@ dispatch = '''    if(!strncmp(op,"ui_",3)){p2_ui::mainLane(f,id,op);return;}
     // this repository's most expensive recurring shape, and this is its cheapest possible instance.
     if(!strcmp(op,"arranger_census")){arrangerCensus(f);return;}
     if(!strncmp(op,"dispatch_command:",17)){dispatchCommand(f,id,op+17);return;}
+    if(!strncmp(op,"transport_phrase_begin:",23)){phrase_transport::begin(f,id,op+23);return;}
+    if(!strncmp(op,"inspect_transport_playback:",27)){inspectTransportPlayback(f,op+27);return;}
+    if(!strncmp(op,"set_transport_playback:",23)){setTransportPlayback(f,op+23);return;}
     if(!strcmp(op,"transport_play")||!strcmp(op,"transport_stop")||!strcmp(op,"transport_return_to_zero")){controlNativeTransport(f,op);return;}
     if(!strncmp(op,"inspect_native_transport_positions:",35)){
         p0_transport::run(f,op+35,p0_transport::Action::Inspect);return;
@@ -2414,6 +2419,17 @@ def _d30(old, new):
 _d30('FILE* req=nullptr;_wfopen_s(&req,input,L"rb");if(!req)return;',
      'FILE* req=nullptr;_wfopen_s(&req,input,L"rb");if(!req)return;'
      'const unsigned long long d30SeenQpc=bridge_timing::qpcUs(),d30SeenUtc=bridge_timing::utcUs();FILETIME d30Written{};GetFileTime((HANDLE)_get_osfhandle(_fileno(req)),nullptr,nullptr,&d30Written);')
+# D97. Only the outer bridge loop may consume a phrase. No event-file
+# handling or re-entrant host commands inside another operation.
+_d30('    wchar_t input[1024],output[1024],temp[1024];',
+     '    if(!bridgeLeaseTickActive&&!track_preset_native::reserved()){\n'
+     '        phrase_transport::tick();\n'
+     '        if(bridgeStopping){stopBridge();return;}\n'
+     '    }\n'
+     '    wchar_t input[1024],output[1024],temp[1024];')
+_d30('    if(!stopPendingDispatchThread()){',
+     '    phrase_transport::job.close(phrase_job::detached);\n'
+     '    if(!stopPendingDispatchThread()){')
 # The deferred MediaBay command can run a host modal loop outside bridgeBusy.
 # Do not expire unrelated dialog leases or release the broker in that loop.
 _d30('if(!bridgeLeaseTickActive){', 'if(!bridgeLeaseTickActive&&!track_preset_native::reserved()){')
@@ -2446,6 +2462,43 @@ _d31('}else{bridgePublicationLog("published",id,pendingReply.attempts(),0);bridg
      'const unsigned long long d31Check=bridge_timing::qpcUs();bridgeReplySelfCheck(output,op);'
      'bridge_timing::phases(pendingReply.stageUs(),pendingReply.renameUs(),pendingReply.archiveUs(),bridge_timing::qpcUs()-d31Check);'
      'bridgePublicationLog("published",id,pendingReply.attempts(),0);}}')
+# D98, after D31 has split publication from archive durability.
+
+_d31(r'\"archive_pruned\":%u,\"op\":',
+     r'\"archive_pruned\":%u,\"archive_background\":%s,\"archive_total_us\":%llu,\"archive_queue_us\":%llu,\"archive_open_us\":%llu,\"archive_flush_us\":%llu,\"archive_move_us\":%llu,\"archive_prune_us\":%llu,\"op\":')
+_d31('pendingReply.archive().pruned,bridgeTimedOp,',
+     'pendingReply.archive().pruned,pendingReply.archive().background?"true":"false",pendingReply.archiveUs(),'
+     'pendingReply.archive().queueUs,pendingReply.archive().openUs,pendingReply.archive().flushUs,'
+     'pendingReply.archive().moveUs,pendingReply.archive().pruneUs,bridgeTimedOp,')
+_d31('    wchar_t input[1024],output[1024],temp[1024];',
+     '    // Keep UI and phrase ticks live. Never overwrite the singleton before archiving it.\n'
+     '    if(!d98_archive::collect())return;\n'
+     '    wchar_t input[1024],output[1024],temp[1024];')
+_d31('bridge_timing::published(replyId);bridge_event_pickup::signalResponse();',
+     'bridge_timing::published(replyId);bridge_event_pickup::signalResponse();'
+     'bridge_timing::phases(pendingReply.stageUs(),pendingReply.renameUs(),pendingReply.archiveUs(),0);')
+_d31('bridge_event_pickup::start();','bridge_event_pickup::start();d98_archive::start();')
+_d31('    phrase_transport::job.close(phrase_job::detached);',
+     '    d98_archive::stop();\n    phrase_transport::job.close(phrase_job::detached);')
+
+_d31('        if(!pendingReply.publish(temp,output,true)){pendingReply.completeArchive();',
+     '        // No host calls below the handoff. Fallback retains the D97 publication path.\n'
+     '        if(d98_archive::slot.submit(pendingReply,temp,output))return;\n'
+     '        if(!pendingReply.publish(temp,output,true)){pendingReply.completeArchive();')
+_d31('        const auto replyId=pendingReply.id();\n        if(pendingReply.publish(temp,output)){',
+     '        const auto replyId=pendingReply.id();\n'
+     '        if(d98_archive::slot.submit(pendingReply,temp,output))return;\n'
+     '        if(pendingReply.publish(temp,output)){')
+
+# Record UI pump counters only while the measured handler is still executing.
+# The independent phrase tick may itself pump after reply bytes have been closed.
+_d31('static unsigned bridgePumpedTicks=0;', 'static unsigned bridgePumpedTicks=0;\nstatic bool bridgeMeasuringHandler=false;')
+_d31('if(bridgeLastTickQpc.QuadPart){const auto gap=', 'if(bridgeMeasuringHandler&&bridgeLastTickQpc.QuadPart){const auto gap=')
+_d31('bridge_timing::start();LARGE_INTEGER handlerStart{};', 'bridgeMeasuringHandler=true;bridge_timing::start();LARGE_INTEGER handlerStart{};')
+_d31('~RequestGuard(){bridgeBusy=false;', '~RequestGuard(){bridgeMeasuringHandler=false;bridgeBusy=false;')
+_d31('bridge_timing::end();bridgeHandlerUs=', 'bridgeMeasuringHandler=false;bridge_timing::end();bridgeHandlerUs=')
+
+
 # Deploy 34 patch
 # Deploy 35 patch
 _inc_text = _write_generated(_build_id, _build_id)

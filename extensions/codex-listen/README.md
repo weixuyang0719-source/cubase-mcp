@@ -23,3 +23,13 @@ cmake --build build --config Release --target validator CubaseListen ListenHost
 3. 报告跳转、重启或断流时保留诊断，重新取得一段连续播放。测试结束用 `off` 并移除插入。
 
 输出可能包含真实总线音频及轨道信息。反馈只附自己生成的短测试音或匿名数值。状态查询、插件校验和完整回听是三项独立测试。
+
+## 按乐句取回
+
+在专用入口上选好来源并显式开启监听，先停播。在空闲的测试工程中调用以下参数。
+
+~~~json
+{"action":"phrase","source":"Stereo Out","start":"5:1","end":"9:1","preroll_seconds":0.25}
+~~~
+
+也可使用一组 ranges，或成对的 start_ppq 和 end_ppq。音频按工程位置取回，预滚不会放进目标乐句。请检查 status、restored 和诊断信息。遇到中断、切换工程或用户接管时，先检查实际播放状态。结束后关闭监听并移除测试插入。只需要读已录到的历史时用 get。

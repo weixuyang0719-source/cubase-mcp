@@ -213,7 +213,7 @@ static void result(FILE* f, bool ok, bool submitted, Action action, const char* 
     fputc('}', f);
 }
 
-static void run(FILE* f, const char* wire, Action action) {
+static void run(FILE* f, const char* wire, Action action, const double* stoppedAt = nullptr) {
     Request request;
     if (!wire || !parse(wire, action, request)) {
         result(f, false, false, action, "invalid_scoped_transport_request");
@@ -253,6 +253,12 @@ static void run(FILE* f, const char* wire, Action action) {
         || !scope.current()) {
         // Deploy 32: the stopped-engine requirement is removed (no crash evidence); listed for a live test.
         result(f, false, false, action, "transport_local_owner_or_state_changed", &before.values);
+        return;
+    }
+    // Optional only for the automatic Stop -> Move -> Resume fallback.
+    // Ordinary direct moves, including moves during playback, are unaffected.
+    if (stoppedAt && (gate.values.playing || gate.values.recording || gate.values.position != *stoppedAt)) {
+        result(f, false, false, action, "transport_changed_after_stop", &before.values);
         return;
     }
     const bool withinLimits = action == Action::Position ? inBounds(request.first, gate.position)

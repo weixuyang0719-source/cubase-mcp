@@ -5,7 +5,7 @@ from itertools import batched
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
 from . import transaction
-from .audio_import import _path
+from .audio_import import _geometry_projection, _path
 from .mailbox import BridgeError, MailboxSession
 from .music import Tick
 from .timeline import _context, _endpoint, _number, _scalar
@@ -240,8 +240,16 @@ def _read_audio(session: MailboxSession, project: "Project", page: list[tuple[_C
     rows = {}
     large = node_count > _LEGACY_AUDIO_GRAPH_NODE_LIMIT
     caps = getattr(project, "capabilities", ()) or ()
+    if "audio_geometry_page_v1" in caps:
+        # Keep every requested row. Bound each main-thread turn, not the caller's page size.
+        for group in batched(page, 128):
+            keys = [(c.wire_path, c.track_ref, c.ref) for c, _ in group]
+            try:
+                rows.update(_geometry_projection(session, project, keys))
+            except BridgeError:
+                pass  # Existing per-event fallback still checks path, identity and context.
     # D91 graph capture is dynamic. Legacy parsers keep the old 512-node boundary.
-    if not large or "audio_large_geometry" in caps:
+    elif not large or "audio_large_geometry" in caps:
         seed, _ = page[0]
         command = f"inspect_audio_event_geometry:{project.wire}:event_path={seed.wire_path}:event_id={seed.ref}"
         try:
@@ -324,8 +332,25 @@ def _read_audio_mutes(session: MailboxSession, project: "Project", page: list[tu
                 item["muted"] = muted
 
 
+def _track_row_nodes(session: MailboxSession, project: "Project", rows: dict) -> list[dict] | None:
+    """Validate this call's selection tree. The host's project_track_tree::emit supplies both node formats."""
+    # project_reads checks history before/after the batch. MailboxSession checks the
+    # outer PID/thread, which may be absent from nested read_batch items.
+    identity = getattr(session, "identity", None)
+    if (identity is None or identity.pid != project.pid or identity.thread != project.thread
+            or rows.get("selected_set_complete") is not True):
+        return None
+    # Shallow envelope only. Preserve any explicit inner PID/thread so conflicting
+    # headers fail _tree_nodes, along with unstable or partial trees and duplicates.
+    return _tree_nodes({
+        "pid": identity.pid, "thread": identity.thread, **rows,
+        "nodes": rows.get("tree"),
+        "formal_track_children_traversal_complete": rows.get("formal_track_traversal_complete"),
+    }, project)
+
+
 def read_arrangement(session: MailboxSession, project: "Project", track_ids: list[str] | None = None,
-                     offset: int = 0, limit: int = 32) -> ArrangementPage:
+                     offset: int = 0, limit: int = 32, *, track_rows: dict | None = None) -> ArrangementPage:
     """Page through clip identities in tree order and observe timing for the requested page."""
     from .host import HEX_HANDLE
 
@@ -340,7 +365,12 @@ def read_arrangement(session: MailboxSession, project: "Project", track_ids: lis
     page = ArrangementPage(project_id=project.id, inventory_scope="direct_track_children", track_tree_complete=False,
                            timing_complete=False, total_items=None, unclassified_item_count=None,
                            next_offset=None, items=[])
-    nodes = _tree_nodes(_read(session, f"inspect_project_track_tree:{project.wire}"), project)
+    # D99 selection replies include the independently reported node count. Reuse
+    # only this invocation's observation. A malformed new frame stays incomplete.
+    if track_rows is not None and "node_count" in track_rows:
+        nodes = _track_row_nodes(session, project, track_rows)
+    else:  # Direct callers and older bridges still use the dedicated inventory.
+        nodes = _tree_nodes(_read(session, f"inspect_project_track_tree:{project.wire}"), project)
     if nodes is None:
         page["inventory_issue"] = "Cubase could not verify a complete, stable project track tree."
         return page

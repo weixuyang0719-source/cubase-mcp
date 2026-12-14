@@ -9,7 +9,7 @@
 namespace bridge_reply_archive {
 static constexpr unsigned keepCount=256;
 static constexpr ULONGLONG keepTicks=7ull*86400*10000000;
-struct Result{bool saved=false,retentionComplete=false;DWORD error=0;unsigned pruned=0;};
+struct Result{bool saved=false,retentionComplete=false;DWORD error=0;unsigned pruned=0;bool background=false;unsigned long long queueUs=0,openUs=0,flushUs=0,moveUs=0,pruneUs=0;};
 inline bool plain(const wchar_t*p,bool directory){DWORD a=GetFileAttributesW(p);return a!=INVALID_FILE_ATTRIBUTES&&!(a&FILE_ATTRIBUTE_REPARSE_POINT)&&bool(a&FILE_ATTRIBUTE_DIRECTORY)==directory;}
 // 1 equal, 0 different, -1 unreadable; do not label I/O failure as a byte collision.
 inline int compareBytes(const wchar_t*a,const wchar_t*b){HANDLE x=CreateFileW(a,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);if(x==INVALID_HANDLE_VALUE)return -1;HANDLE y=CreateFileW(b,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);if(y==INVALID_HANDLE_VALUE){CloseHandle(x);return -1;}int result=1;unsigned char bx[65536],by[65536];for(;;){DWORD nx=0,ny=0;if(!ReadFile(x,bx,sizeof(bx),&nx,nullptr)||!ReadFile(y,by,sizeof(by),&ny,nullptr)){result=-1;break;}if(nx!=ny||(nx&& compat_pins::compare(bx,by,nx))){result=0;break;}if(!nx)break;}CloseHandle(x);CloseHandle(y);return result;}
@@ -38,11 +38,59 @@ inline Staged stage(const wchar_t*temp,const wchar_t*output,DWORD pid,DWORD thre
  if(!CopyFileW(temp,s.pending.c_str(),FALSE)){s.r.error=GetLastError();DeleteFileW(s.pending.c_str());return s;}s.active=true;return s;
  }catch(...){s.r.error=ERROR_NOT_ENOUGH_MEMORY;s.active=false;return s;}
 }
-inline Result complete(Staged&s) noexcept {
- if(!s.active)return s.r;s.active=false;Result r=s.r;
- try{if(s.pending.empty()){r.retentionComplete=prune(s.dir,s.final,r.pruned);return r;}
- struct TempCleanup{const std::wstring&path;~TempCleanup(){DeleteFileW(path.c_str());}}cleanup{s.pending};HANDLE h=CreateFileW(s.pending.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);if(h==INVALID_HANDLE_VALUE){r.error=GetLastError();return r;}bool flushed=FlushFileBuffers(h)!=FALSE;if(!flushed)r.error=GetLastError();CloseHandle(h);if(!flushed)return r;
- if(!MoveFileExW(s.pending.c_str(),s.final.c_str(),MOVEFILE_WRITE_THROUGH)){r.error=GetLastError();return r;}r.saved=true;r.retentionComplete=prune(s.dir,s.final,r.pruned);return r;
- }catch(...){r.error=ERROR_NOT_ENOUGH_MEMORY;return r;}
+// Timings use the same units as previous_archive_after_publish_us.
+// This clock has no shared state with the UI thread.
+inline unsigned long long phaseUs() noexcept {
+    LARGE_INTEGER t{},f{};
+    QueryPerformanceCounter(&t);
+    QueryPerformanceFrequency(&f);
+    return f.QuadPart ? (t.QuadPart/f.QuadPart)*1000000ull+
+        (t.QuadPart%f.QuadPart)*1000000ull/f.QuadPart : 0;
 }
+inline Result complete(Staged& s) noexcept {
+    if (!s.active) return s.r;
+    s.active=false;
+    Result r=s.r;
+    try {
+        if (!s.pending.empty()) {
+            struct Cleanup {
+                const std::wstring& path;
+                bool active=true;
+                ~Cleanup(){ if(active) DeleteFileW(path.c_str()); }
+            } cleanup{s.pending};
+            const auto t0=phaseUs();
+            HANDLE h=CreateFileW(s.pending.c_str(),GENERIC_WRITE,FILE_SHARE_READ,
+                                 nullptr,OPEN_EXISTING,0,nullptr);
+            if (h==INVALID_HANDLE_VALUE) {
+                r.error=GetLastError(); r.openUs=phaseUs()-t0;
+                return r;
+            }
+            const auto t1=phaseUs();
+            r.openUs=t1-t0;
+#ifdef D98_ARCHIVE_TEST_HOOK
+            D98_ARCHIVE_TEST_HOOK();
+#endif
+            const bool flushed=FlushFileBuffers(h)!=FALSE;
+            if (!flushed) r.error=GetLastError();
+            CloseHandle(h);
+            const auto t2=phaseUs();
+            r.flushUs=t2-t1;
+            if (!flushed) return r;
+            const bool moved=MoveFileExW(s.pending.c_str(),s.final.c_str(),MOVEFILE_WRITE_THROUGH)!=FALSE;
+            if (!moved) r.error=GetLastError();
+            r.moveUs=phaseUs()-t2;
+            if (!moved) return r;
+            cleanup.active=false;
+            r.saved=true;
+        }
+        const auto t3=phaseUs();
+        r.retentionComplete=prune(s.dir,s.final,r.pruned);
+        r.pruneUs=phaseUs()-t3;
+        return r;
+    } catch (...) {
+        r.error=ERROR_NOT_ENOUGH_MEMORY;
+        return r;
+    }
+}
+
 }

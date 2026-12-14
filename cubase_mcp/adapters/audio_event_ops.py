@@ -1318,7 +1318,11 @@ def _copy_model_refusal(reply: dict, result: dict[str, Any]) -> None:
 PAYLOAD_REFUSAL = "source_payload_unreadable_or_time_stretched_or_not_sample_domain"
 CUT_OUTSIDE = "cut_must_be_at_least_point_0001_project_seconds_inside_qualified_audio_event"
 MAX_POSITIONS_PER_EXCHANGE = 16  # legacy bridge command/position buffer
-_DUPLICATE_PAGE = 512  # split larger inputs to limit wire, receipt and host-turn work
+_DUPLICATE_PAGE = 512  # native receipt / host-turn work
+# D94 standalone duplicate isn't a dynamic prefix in mailbox_operation_read.h.
+# BRIDGE_OP_BUFFER includes NUL. The scanner reads the request ID separately.
+_DUPLICATE_WIRE_BYTES = 8192 - 1
+_WIRE_TOO_LONG = "operation_too_long_or_extra_token"
 
 
 def duplicate_batch_size(project: Project) -> int:
@@ -1352,6 +1356,9 @@ def explain_audio_edit_refusal(result: dict[str, Any], action: str) -> dict[str,
     elif error == PAYLOAD_REFUSAL:
         message = (f"Cannot {verb} this event here: it is time-stretched/warped or its audio could not be read. Nothing "
                    f"was changed; {verb} it in Cubase directly.")
+    elif _WIRE_TOO_LONG in error:
+        message = ("The bridge refused the request length or found an extra command token "
+                   f"({_WIRE_TOO_LONG})." + (" This page was not executed." if result.get("executed") is False else ""))
     elif "stale" in error or "token" in error:
         message = "The event changed since it was read. Nothing was changed; read it again and retry once."
     if message:
@@ -1394,6 +1401,30 @@ def duplicate_audio_event(
 def _dup_wire(project: Project, event_ref: str, positions: list[float], detail: dict[str, Any]) -> str:
     return (f"{_DUP_CREATE}:{project.wire}:event_id={event_ref}"
             f":position_seconds={','.join(f'{v:.17g}' for v in positions)}:token={detail['state_token']}")
+
+
+def duplicate_pages(project: Project, event_ref: str, positions: list[float]) -> list[list[float]]:
+    """Bound each standalone command by its actual ASCII bytes, never quantizing the target times.
+
+    Even when a transaction is requested, pages can fall back to standalone delivery.
+    The event token is always 64 hex digits but its actual value is read just in time.
+    """
+    count = duplicate_batch_size(project)
+    if count == MAX_POSITIONS_PER_EXCHANGE:
+        return [positions[i:i+count] for i in range(0, len(positions), count)]
+    fixed = len(_dup_wire(project, event_ref, [], {"state_token": "0"*64}).encode("ascii"))
+    pages, page = [], []
+    used = fixed
+    for position in positions:
+        width = len(f"{float(position):.17g}")
+        if page and (len(page) == count or used + 1 + width > _DUPLICATE_WIRE_BYTES):
+            pages.append(page)
+            page, used = [], fixed
+        used += width + bool(page)  # one comma between positions
+        page.append(position)
+    if page:
+        pages.append(page)
+    return pages
 
 
 def duplicate_audio_event_chunks(
@@ -1588,6 +1619,11 @@ def _dup_result(session: MailboxSession, project: Project, event_path: list[int]
     result["request_id"] = str(reply["id"]) if reply.get("id") is not None else None
     if txn.outcome_unknown(reply):
         result["result_unknown"] = True
+    elif (reply.get("executed") is False and reply.get("ok") is False
+          and reply.get("error") == _WIRE_TOO_LONG and reply.get("submitted") is not True):
+        result.update(status="refused", error=_WIRE_TOO_LONG, executed=False,
+                      outcome="not_submitted", automatic_retry_allowed=False)
+        return result
     elif reply.get("submitted") is False and reply.get("ok") is False:
         result["outcome"] = "not_submitted"
     _copy_model_refusal(reply, result)

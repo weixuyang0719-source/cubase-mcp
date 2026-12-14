@@ -171,7 +171,6 @@
         },
         "limit": {
           "default": 32,
-          "maximum": 128,
           "minimum": 1,
           "type": "integer"
         }

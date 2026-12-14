@@ -125,6 +125,36 @@ def _digest(path: Path) -> bytes:
         return hashlib.file_digest(stream, "sha256").digest()
 
 
+def _geometry_projection(session: MailboxSession, project: "Project",
+                         keys: list[tuple[str, str, str]], *, placement: bool = False) -> dict[str, dict]:
+    """A scoped, read-only snapshot. Never substitute this projection for an edit peer graph."""
+    from . import batch_scope
+
+    mode = "placement" if placement else "bounds"
+    wire = ",".join(f"{path}@{track}@{ref}" for path, track, ref in keys)
+    with batch_scope.fresh_reads():
+        reply = session.call(f"inspect_audio_event_geometry:{project.wire}:{mode}={wire}", defer=False)
+    rows = reply.get("requested_events")
+    if (reply.get("ok") is not True or reply.get("read_only") is not True
+            or reply.get("pid") != project.pid or reply.get("thread") != project.thread
+            or reply.get("active_root") != project.root or reply.get("projection") != mode
+            or reply.get("history_unchanged") is not True or reply.get("serialization_called") is not False
+            or reply.get("two_scoped_snapshots_stable") is not True or not isinstance(rows, list)
+            or type(reply.get("observed_Audio_events")) is not int
+            or len(keys) != len(rows) or reply.get("observed_Audio_events") != len(keys)):
+        return {}
+    by_id = {row["event_id"]: row for row in rows
+             if isinstance(row, dict) and isinstance(row.get("event_id"), str)}
+    if len(by_id) != len(keys):
+        return {}
+    for path, _, ref in keys:
+        got = by_id.get(ref, {}).get("event_path")
+        if (not isinstance(got, list) or any(type(i) is not int for i in got)
+                or got != list(map(int, path.split(".")))):
+            return {}
+    return by_id
+
+
 class _WavImport:
     def __init__(self, session: MailboxSession, project: Project, track_ref: str, primary: str, source: Path,
                  stamp: tuple[int, int, int, int], tick: Tick, checkpoint: Callable[[], None] | None):
@@ -390,9 +420,13 @@ class _WavImport:
         return clip
 
     def _geometry(self, event: dict, clip: str) -> dict:
-        reply = self._call(f"inspect_audio_event_geometry:{self._identity(event)}")
-        row = reply.get("event")
-        if (reply.get("two_complete_snapshots_stable") is not True or not isinstance(row, dict)
+        if "audio_geometry_page_v1" in (getattr(self.project, "capabilities", ()) or ()):
+            key = (".".join(map(str, _path(event))), self.track_ref, event["event_ref"])
+            row = _geometry_projection(self.session, self.project, [key], placement=True).get(event["event_ref"])
+        else:
+            reply = self._call(f"inspect_audio_event_geometry:{self._identity(event)}")
+            row = reply.get("event") if reply.get("two_complete_snapshots_stable") is True else None
+        if (not isinstance(row, dict)
                 or row.get("complete_known_payload") is not True or row.get("event_id") != event["event_ref"]
                 or row.get("event_path") != event["event_path"] or row.get("source_clip") != clip
                 or any(not _number(row.get(key)) for key in ("project_start_seconds", "project_end_seconds",

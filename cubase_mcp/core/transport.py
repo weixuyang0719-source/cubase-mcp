@@ -33,6 +33,9 @@ def _state(frame: dict) -> dict:
 
 def _read(session: MailboxSession, *, frame: dict | None = None) -> dict:
     if frame is None:
+        # Playback, recording and manual transport commands can change between
+        # two reads without an MCP write. This also covers delayed marker/step reads.
+        batch_scope.forget("transport_status")
         frame = session.call("transport_status")
     if frame.get("ok") is not True or frame.get("read_only") is not True:
         raise BridgeError(frame.get("error") or "Cubase did not report transport status.", request_id=frame.get("id"))
@@ -78,12 +81,10 @@ def transport(session: MailboxSession, action: TransportAction,
         for attempt in range(6):
             if checkpoint is not None:
                 checkpoint()
-            # d58py (g14): inside cubase_batch the batch cache answered these re-reads with the first post-Play
-            # reply (playing:false), so a running transport reported unconfirmed. The transport moves on its own.
-            batch_scope.forget("transport_status")
             after = _read(session)
             if _matches(action, after):
                 if expected_root and frame.get("same_project") is True:
+                    batch_scope.forget("inspect_native_project_activation_gate")
                     gate = session.call("inspect_native_project_activation_gate")
                     if (gate.get("ok") is True and gate.get("registry_stable") is True
                             and gate.get("broker_matches_active_root") is True

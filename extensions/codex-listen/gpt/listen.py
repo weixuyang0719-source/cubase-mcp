@@ -45,6 +45,18 @@ def _memory(sources):
                 pinned_clips=len(pins),tracked_wav_files=len(files))
 
 def reply(meta,clips=(),delivery="audio"):
+    created=[]
+    try:
+        return _deliver(meta,clips,delivery,created)
+    except BaseException:
+        for p in created:
+            try:
+                p.unlink(missing_ok=True)
+                files.pop(p,None)
+            except OSError:pass
+        raise
+
+def _deliver(meta,clips,delivery,created):
     result=[]
     for m,raw in clips:
         n=len(raw);sr=round(m["sample_rate"])
@@ -56,6 +68,7 @@ def reply(meta,clips=(),delivery="audio"):
             try:
                 with f:
                     f.write(head);f.write(raw)
+                created.append(Path(f.name))
                 m['wav']=f.name;files[Path(f.name)]=(m['id'],time.monotonic())
             except BaseException:
                 try:Path(f.name).unlink(missing_ok=True)
@@ -72,8 +85,10 @@ def find(sources,name):
 def aligned(a,b):
     return all(a[k]==b[k] for k in ("id","generation","label_version","sample_rate","frames","spans","channels"))
 def handle(action='status',source='Stereo Out',seconds=None,bars=None,cycle=False,after=None,wait_seconds=0.,
-           max_age=3.,pin=None,delivery="audio",whole_after=False,start_ppq=None,end_ppq=None,ppq_source=None):
-    by_ppq=start_ppq is not None or end_ppq is not None
+           max_age=3.,pin=None,delivery="audio",whole_after=False,start_ppq=None,end_ppq=None,ppq_source=None,start_seconds=None,end_seconds=None):
+    by_time=start_seconds is not None or end_seconds is not None
+    by_ppq=start_ppq is not None or end_ppq is not None or by_time
+    if by_time and action!="get":return reply(dict(status="seconds_range_requires_get"))
     if by_ppq and action!="get":
         return reply(dict(status="ppq_requires_get"))
     taps=c.sources()
@@ -117,7 +132,8 @@ def handle(action='status',source='Stereo Out',seconds=None,bars=None,cycle=Fals
             (max_age is not None and (max_age<0 or not math.isfinite(max_age)))):
             return reply(dict(status="choose_positive_seconds_or_complete_bars_or_cycle"))
         if by_ppq:
-            r=c.snapshot(s,seconds,bars,cycle,max_age,after,whole_after,start_ppq=start_ppq,end_ppq=end_ppq)
+            r=c.snapshot(s,seconds,bars,cycle,max_age,after,whole_after,start_ppq=start_ppq,end_ppq=end_ppq,
+                         start_seconds=start_seconds,end_seconds=end_seconds)
         else:
             r=c.snapshot(s,seconds if seconds is not None else 4,bars,cycle,max_age,after,whole_after)
         raw=r.pop("raw",None);m={**s,**r}

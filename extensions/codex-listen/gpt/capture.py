@@ -279,6 +279,50 @@ def _ppq_index(b,curve,ppq):
     return idx if 0<=idx<=b.n else None
 
 
+def latest(s):
+    """Latest complete header only. No PCM or host operations, no persistent mapping."""
+    if not s.get("enabled"):return {"status":"off"}
+    if not s.get("owned"):return {"status":"owned_by_another_GPT_session"}
+    sr=s["sample_rate"]
+    if not math.isfinite(sr) or sr<=0:return {"status":"source_changed"}
+    name=key(s["id"])
+    try:
+        with mapping(name+"-"+str(s["generation"])) as p:
+            cap=u(p);last=u(p,16);st=u(p,24)
+            state=STATES[st] if st<len(STATES) else "unknown"
+            out=dict(state=state,serial=last,capacity_frames=cap,
+                     cursor=f"{s['id']}:{s['generation']}:{last}")
+            if not u(p,40):return dict(out,status="source_changed")
+            # labelAtBlock is published only with PCM. An empty ring still
+            # needs its current control-page identity before it can arm Play.
+            if last:
+                if u(p,48)!=s["label_version"]:return dict(out,status="source_changed")
+                if state not in ("playing","stopped"):return dict(out,status="capture_unavailable")
+                b=B._make(fmt.unpack(C.string_at(p+4096+((last-1)%SLOTS)*fmt.size,fmt.size)))
+                published=u(p,16)
+                if b.id!=last or b.n<=0 or b.n>cap or published<last or published-last>=SLOTS-1:
+                    return dict(out,status="overwritten")
+                if b.ch not in (1,2):return dict(out,status="unsupported_channel_count")
+                if not u(p,40) or u(p,48)!=s["label_version"]:return dict(out,status="source_changed")
+        with mapping(name) as ctl:
+            if identity(s["id"],ctl)!=s:return dict(out,status="source_changed")
+        if not last:
+            return dict(out,status="no_audio" if state in ("armed","playing","stopped") else "capture_unavailable")
+    except OSError:
+        return {"status":"source_changed"}
+    # A wrap in an unconfirmed final callback does not prove its tail is in the new pass.
+    musical_clock=_valid_ppq(b)
+    if (b.flags&4 or musical(b)) and not musical_clock:
+        return dict(out,status="musical_position_unavailable")
+    head=next(pieces(b,None,sr))
+    end=head.project+head.n
+    return dict(out,status="ok",project_sample=b.project,project_seconds=b.project/sr,
+                end_sample=end,end_seconds=end/sr,end_ppq=endqn(head,sr) if musical_clock else None,
+                start_ppq=b.qn if musical_clock else None,
+                n=b.n,channels=b.ch,epoch=b.epoch,cycle=cycling(b),prefetch=bool(b.flags&0x80000000),
+                deferred_frames=b.project+b.n-end,age_s=max(0.,(now()-b.stamp)/freq.value))
+
+
 def _copy_pcm(p,cap,target,count):
     """All borrowed views die here, before the mapping closes. Return owned bytes."""
     start=target%cap
@@ -291,8 +335,22 @@ def _copy_pcm(p,cap,target,count):
     return b"".join((a,b))
 
 
-def snapshot(s,seconds,bars,loop,max_age,after,whole_after=False,*,start_ppq=None,end_ppq=None):
+def snapshot(s,seconds,bars,loop,max_age,after,whole_after=False,*,start_ppq=None,end_ppq=None,start_seconds=None,end_seconds=None):
     by_ppq=start_ppq is not None or end_ppq is not None
+    by_time=start_seconds is not None or end_seconds is not None
+    ranged=by_time or by_ppq
+    if by_time:
+        if by_ppq or seconds is not None or bars is not None or loop:
+            return {"status":"choose_one_time_or_ppq_or_recent_range"}
+        sr=s["sample_rate"]
+        try:
+            if not all(type(t) in (int,float) and math.isfinite(t) for t in (start_seconds,end_seconds)) or start_seconds>=end_seconds:
+                raise ValueError()
+            # Absolute VST project samples. Exact half-samples round forward, including negative times.
+            first_frame,last_frame=(math.floor(t*sr+.5+1e-9) for t in (start_seconds,end_seconds))
+        except (ValueError,OverflowError):
+            return {"status":"require_finite_start_seconds_before_end_seconds"}
+        if last_frame<=first_frame:return {"status":"duration_below_one_sample"}
     if by_ppq:
         if seconds is not None or bars is not None or loop:
             return {"status":"choose_ppq_or_seconds_or_bars_or_cycle"}
@@ -320,7 +378,9 @@ def snapshot(s,seconds,bars,loop,max_age,after,whole_after=False,*,start_ppq=Non
         if max_age is not None and age>max_age:return error("stale",age_s=round(age,3))
         if loop and not cycling(b):return error("cycle_inactive_or_unavailable")
         if bars and not barvalid(b):return error("musical_position_unavailable")
-        if by_ppq and not _valid_ppq(b):return error("musical_position_unavailable")
+        if ranged and b.ch not in (1,2):return error("unsupported_channel_count")
+        if (by_ppq or (by_time and (b.flags&4 or musical(b)))) and not _valid_ppq(b):
+            return error("musical_position_unavailable")
         head=next(pieces(b,None,sr))
         newest=head.offset+head.n
         deferred=b.offset+b.n-newest
@@ -328,6 +388,15 @@ def snapshot(s,seconds,bars,loop,max_age,after,whole_after=False,*,start_ppq=Non
             if deferred:return error("waiting_for_new_audio",deferred_frames=deferred)
             if end_ppq>endqn(head,sr)+.5*head.bpm/(60*sr):
                 return error("waiting_for_end_ppq",latest_end_ppq=endqn(head,sr))
+        elif by_time:
+            if last_frame-first_frame>cap:return error("history_exceeds_ring",capacity_frames=cap)
+            if deferred:return error("waiting_for_new_audio",deferred_frames=deferred)
+            if last_frame>head.project+head.n:
+                return error("waiting_for_end_seconds",latest_end_seconds=(head.project+head.n)/sr)
+            # This offset is valid only inside the latest continuous pass. Every
+            # crossed block is checked below; seeking or looping cancels this mapping.
+            target=head.offset+first_frame-head.project
+            stop=head.offset+last_frame-head.project
         elif not bars and not loop:
             if seconds>cap/sr:return error("history_exceeds_ring",capacity_frames=cap)
             stop=newest;target=stop-round(sr*seconds)
@@ -343,7 +412,7 @@ def snapshot(s,seconds,bars,loop,max_age,after,whole_after=False,*,start_ppq=Non
                 if block.id!=serial or block.n<=0 or block.offset+block.n>newest+deferred:
                     yield None
                     return
-                if by_ppq and not _valid_ppq(block):
+                if (by_ppq or (by_time and (block.flags&4 or musical(block)))) and not _valid_ppq(block):
                     yield block
                     return
                 yield from pieces(block,following,sr)
@@ -351,9 +420,9 @@ def snapshot(s,seconds,bars,loop,max_age,after,whole_after=False,*,start_ppq=Non
         for b in history():
             if b is None:return error("overwritten")
             serial=b.id
-            if by_ppq and not _valid_ppq(b):return error("musical_position_unavailable")
+            if (by_ppq or (by_time and (b.flags&4 or musical(b)))) and not _valid_ppq(b):return error("musical_position_unavailable")
             edge=relation(b,nextb,sr) if nextb else "ok"
-            if edge=="wrap" and by_ppq:edge="cycle_boundary"
+            if edge=="wrap" and ranged:edge="cycle_boundary"
             if edge not in ("wrap","ok"):
                 issue=edge;edge_detail=block_edge(b,nextb);break
             if by_ppq:
@@ -390,7 +459,7 @@ def snapshot(s,seconds,bars,loop,max_age,after,whole_after=False,*,start_ppq=Non
                     if 0<=idx<=b.n and (not bounds or b.offset+idx<bounds[-1]-2):
                         bounds.append(b.offset+idx)
                         if len(bounds)==bars+1:stop,target=bounds[0],bounds[-1];break
-            if by_ppq:
+            if ranged:
                 # The requested range is a single continuous span. Keep the
                 # two intersecting endpoints and aggregate flags only. Late
                 # playback past end_ppq must not affect either flag.
@@ -404,14 +473,28 @@ def snapshot(s,seconds,bars,loop,max_age,after,whole_after=False,*,start_ppq=Non
             nextb=b
             if target is not None and b.offset<=target:break
             if newest-b.offset>=cap:break
+        if by_ppq and target is None and first_selected is not None and first_selected is nextb:
+            # The requested downbeat sometimes lies a fraction of a sample before
+            # the first stamp of a fresh pass. Use frame 0 only after exhausting
+            # earlier continuous anchors, so a tempo jump keeps its true mapping.
+            lead=(first_selected.qn-start_ppq)*60*sr/first_selected.bpm
+            if 0<lead<=.5+1e-9:
+                target=first_selected.offset
+                chunks=[{"from":position(first_selected,0,sr),"to":ppq_to}]
         if target is None or nextb is None or nextb.offset>target or newest-target>cap:
             detail = {}
             if edge_detail is not None:
                 detail["discontinuity"] = edge_detail
             return error(issue or "not_enough_contiguous_history",
                          available_frames=min(cap,newest-nextb.offset) if nextb is not None else 0, **detail)
-        if by_ppq:
+        if ranged:
             rec=[first_selected,last_selected] if first_selected is not None else []
+            if by_time and rec:
+                a,z=rec
+                lo,hi=target-a.offset,stop-z.offset
+                if not (0<=lo<a.n and 0<hi<=z.n and a.project+lo==first_frame and z.project+hi==last_frame):
+                    return error("seek_or_gap")
+                chunks=[{"from":position(a,lo,sr),"to":position(z,hi,sr)}]
         else:
             rec=[q for q in reversed(rec) if q.offset<stop and q.offset+q.n>target]
             prefetch=any(bool(b.flags&0x80000000) for b in rec)
@@ -420,12 +503,12 @@ def snapshot(s,seconds,bars,loop,max_age,after,whole_after=False,*,start_ppq=Non
         end_id=rec[-1].id
         if after and end_id<=int(after[len(token):]):return error("waiting_for_new_audio")
         if after and whole_after and rec[0].id<=int(after[len(token):]):
-            return error("waiting_for_new_audio" if by_ppq else "waiting_for_next_cycle")
+            return error("waiting_for_new_audio" if ranged else "waiting_for_next_cycle")
         final=get(rec[-1].id)
         if final.id!=rec[-1].id:return error("overwritten")
         age=(now()-rec[-1].stamp)/freq.value+(final.offset+final.n-stop)/sr
-        if by_ppq:age=max(age,(newest-stop)/sr)
-        if (by_ppq or state!="playing") and max_age is not None and age>max_age:
+        if ranged:age=max(age,(newest-stop)/sr)
+        if (ranged or state!="playing") and max_age is not None and age>max_age:
             return error("stale_selection",age_s=round(age,3))
         count=stop-target
         if loop and (abs(rec[0].qn-rec[0].left)>2.1*rec[0].bpm/(60*sr) or not boundary(rec[-1],sr)):
@@ -434,7 +517,7 @@ def snapshot(s,seconds,bars,loop,max_age,after,whole_after=False,*,start_ppq=Non
         if u(p,8)-target>cap or u(p,16)-rec[0].id>=SLOTS-1 or not u(p,40):return error("overwritten")
         with mapping(key(s['id'])) as ctrl:
             if identity(s['id'],ctrl)!=s:return error("source_changed")
-        if by_ppq:
+        if ranged:
             # The producer can seek, wrap or restart during the copy. Never
             # return a match made obsolete by the next published pass.
             published=u(p,16)
@@ -442,10 +525,10 @@ def snapshot(s,seconds,bars,loop,max_age,after,whole_after=False,*,start_ppq=Non
             for serial in range(last+1,published+1):
                 block=get(serial)
                 if block.id!=serial or block.n<=0:return error("overwritten")
-                if not _valid_ppq(block):return error("musical_position_unavailable")
+                if (by_ppq or (block.flags&4 or musical(block))) and not _valid_ppq(block):return error("musical_position_unavailable")
                 edge=relation(latest,block,sr)
                 if edge=="wrap":edge="cycle_boundary"
-                if edge=="ok" and _ppq_curve(latest,block,sr) is None:edge="ppq_discontinuity"
+                if by_ppq and edge=="ok" and _ppq_curve(latest,block,sr) is None:edge="ppq_discontinuity"
                 if edge!="ok":return error(edge,discontinuity=block_edge(latest,block))
                 latest=block
             if published>last:
@@ -458,7 +541,7 @@ def snapshot(s,seconds,bars,loop,max_age,after,whole_after=False,*,start_ppq=Non
             if state not in ("playing","stopped"):return error("capture_unavailable")
             age=max(age,(latest.offset+latest.n-stop)/sr,(now()-rec[-1].stamp)/freq.value+(final.offset+final.n-stop)/sr)
             if max_age is not None and age>max_age:return error("stale_selection",age_s=round(age,3))
-        for b in (() if by_ppq else rec):
+        for b in (() if ranged else rec):
             if not chunks or relation(prior,b,sr)=="wrap":
                 if chunks:chunks[-1]["to"]=position(prior,prior.n,sr)
                 chunks.append({"from":position(b,max(0,target-b.offset),sr)})
@@ -470,5 +553,7 @@ def snapshot(s,seconds,bars,loop,max_age,after,whole_after=False,*,start_ppq=Non
                     cycle_cursor=(token+str(rec[0].id) if loop else None),
                     range_bars=bars,deferred_frames=deferred,precision="VST3 project samples; musical offsets within block interpolated from host tempo",
                     **({"range_ppq":{"start_ppq":start_ppq,"end_ppq":end_ppq,"unit":"quarter_notes"}} if by_ppq else {}),
+                    **({"range_seconds":{"start_seconds":start_seconds,"end_seconds":end_seconds,
+                                          "unit":"project_seconds"}} if by_time else {}),
                     prefetch=prefetch,continuous_clock=continuous_clock,overruns=u(p,32),
                     raw=raw,**capture_diagnostics(s,p))

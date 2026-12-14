@@ -104,14 +104,30 @@ static const char* inspectStageError(const char*stage){
  if(!strcmp(stage,"history_top_stability")||!strcmp(stage,"history_redo_stability"))return "stable_project_history_top_required";
  return "Audio_inspect_preflight_failed";
 }
-static void inspect(FILE*f,const char*arg){Request r;if(!parse(arg,r,false)||r.scope.pid!=GetCurrentProcessId()){controlError(f,"explicit_current_PID_root_path_Audio_event_identity_required");return;}auto p=currentProjectOwned();if(!p||(uintptr_t)p!=r.scope.root){if(p)p->release();controlError(f,"expected_active_project_mismatch");return;}auto h=(const unsigned char*)GetModuleHandleW(nullptr);const char*he=nullptr;auto history=checkedProjectHistory(p,&he);if(!history||!partLengthHistoryTransitionBinary(history)||bridge_edit::historyBusy(slot<Flag>(history,14)(history))){p->release();controlError(f,"idle_history_required_for_Audio_snapshot");return;}auto top=bridge_edit::top<Entry>(history),redo=bridge_edit::redo<Entry>(history);audio_context_probe::Target t;auto first=std::make_shared<Graph>(),second=std::make_shared<Graph>();// Keep each original preflight guard fail-closed and identify its first failing stage.
+static void emitBounds(FILE*f,const Audio&a,bool placement){
+ fprintf(f,"{\"event_id\":\"%llx\",\"event_path\":[",(unsigned long long)a.id);
+ for(size_t i=0;i<a.path.size();++i)fprintf(f,"%s%d",i?",":"",a.path[i]);
+ fprintf(f,"],\"complete_known_payload\":true,\"geometry_read_eligible\":true,\"muted\":%s,\"project_start_seconds\":%.17g,\"project_end_seconds\":%.17g",
+         p0_audio_event_properties::isMuted(a.payload.flags)?"true":"false",a.context.parentStart,a.formalEnd);
+ if(placement)fprintf(f,",\"source_clip\":\"%llx\",\"native_length_raw\":%.17g,\"native_offset_raw\":%.17g,\"state_token\":\"%s\"",
+          (unsigned long long)a.payload.sourceClip,a.payload.rawLength,a.payload.rawOffset,token(a).c_str());
+ fputc('}',f);
+}
+static void inspect(FILE*f,const char*arg){
+ Request r;audio_bound_page::Page page;audio_bound_page::Span scope;
+ if(arg&&(strstr(arg,":bounds=")||strstr(arg,":placement="))){
+  if(!audio_bound_page::parse(arg,page)){controlError(f,"expected_current_project_and_unique_Audio_paths_track_ids_and_event_ids");return;}
+  r.scope.pid=page.pid;r.scope.root=page.root;
+  scope={page.keys.data(),page.keys.data()+page.keys.size()};
+ }else if(!parse(arg,r,false)){controlError(f,"explicit_current_PID_root_path_Audio_event_identity_required");return;}
+ if(r.scope.pid!=GetCurrentProcessId()){controlError(f,"explicit_current_PID_root_path_Audio_event_identity_required");return;}auto p=currentProjectOwned();if(!p||(uintptr_t)p!=r.scope.root){if(p)p->release();controlError(f,"expected_active_project_mismatch");return;}auto h=(const unsigned char*)GetModuleHandleW(nullptr);const char*he=nullptr;auto history=checkedProjectHistory(p,&he);if(!history||!partLengthHistoryTransitionBinary(history)||bridge_edit::historyBusy(slot<Flag>(history,14)(history))){p->release();controlError(f,"idle_history_required_for_Audio_snapshot");return;}auto top=bridge_edit::top<Entry>(history),redo=bridge_edit::redo<Entry>(history);audio_context_probe::Target t;auto first=std::make_shared<Graph>(),second=std::make_shared<Graph>();// Keep each original preflight guard fail-closed and identify its first failing stage.
  const char*stage=nullptr;const char*detail=nullptr;
  auto check=[&](const char*name,bool value){if(!value&&!stage)stage=name;return value;};bool relocated=false;
  bool ok=check("binary_profile",audioGeometryBinary(h))
- &&check("first_graph_capture",captureGraphLite(p,h,*first,0))
- &&check("target_in_first_graph",find(*first,r.event)!=nullptr)
- &&check("target_identity_resolution",resolveByIdentity(p,r.scope,r.event,*first,t,relocated))
- &&check("second_graph_capture",captureGraphLite(p,h,*second,0))
+ &&check("first_graph_capture",scope?captureGraph(p,h,*first,scope):captureGraphLite(p,h,*first,0))
+ &&check("target_in_first_graph",scope?first->audio.size()==page.keys.size():find(*first,r.event)!=nullptr)
+ &&check("target_identity_resolution",scope||resolveByIdentity(p,r.scope,r.event,*first,t,relocated))
+ &&check("second_graph_capture",scope?captureGraph(p,h,*second,scope):captureGraphLite(p,h,*second,0))
  &&check("graph_stability",same(*first,*second));
  auto active=currentProjectOwned();
  ok=ok&&check("active_project_stability",active==p)
@@ -121,6 +137,17 @@ static void inspect(FILE*f,const char*arg){Request r;if(!parse(arg,r,false)||r.s
  &&check("history_redo_stability",bridge_edit::redo<Entry>(history)==redo);
  if(active)active->release();
  if(!ok){detail=first->error?first->error:second->error?second->error:inspectStageError(stage);p->release();fputs("\"ok\":false,\"error\":",f);jsonString(f,detail);fputs(",\"preflight_stage\":",f);jsonString(f,stage?stage:"unknown");const Graph&failed=first->error?*first:*second;if(!failed.audio.empty()&&!failed.audio.back().complete){fputs(",\"failed_Audio_unit_observation\":",f);emitSourceUnitObservation(f,failed.audio.back());}fputc('}',f);return;}
+ if(scope){
+  fprintf(f,"\"ok\":true,\"read_only\":true,\"projection\":\"%s\",\"active_root\":\"%llx\",\"history_unchanged\":true,\"two_scoped_snapshots_stable\":true,\"serialization_called\":false,",
+          page.placement?"placement":"bounds",(unsigned long long)page.root);
+  emitCaptureDiagnostics(f,*first,*second);
+  fprintf(f,",\"observed_Audio_events\":%zu,\"requested_events\":[",second->audio.size());
+  for(size_t i=0;i<second->audio.size();++i){
+   if(i)fputc(',',f);
+   emitBounds(f,second->audio[i],page.placement);
+  }
+  fputs("]}",f);p->release();return;
+ }
  fprintf(f,"\"ok\":true,\"read_only\":true,\"target_path_relocated_by_identity\":%s,\"two_complete_snapshots_stable\":true,",relocated?"true":"false");fprintf(f,"\"diagnostics\":{\"graph_capture_ms\":[%.6f,%.6f]},",first->captureMilliseconds,second->captureMilliseconds);emitCaptureDiagnostics(f,*first,*second);fputs(",\"event\":",f);LayerGraphScope layerScope(&*second);emitAudio(f,*find(*second,r.event));fputs(",\"all_Audio_events\":[",f);for(size_t i=0;i<second->audio.size();++i){if(i)fputc(',',f);emitAudio(f,second->audio[i]);}fputc(']',f);fprintf(f,",\"observed_Audio_events\":%zu,\"observed_MIDI_Parts\":%zu,\"scope\":\"direct_track_typed_Audio_Move_and_inward_NormalTrim_only\",\"serialization_called\":false}",second->audio.size(),second->midi.size());p->release();}
 // Build 46a (live d44 D8b fades during a take; blind d3 duplicate onto an equal start): a submitted Audio edit settles
 // ITSELF by content read-back instead of leaving "effect or history unverified":

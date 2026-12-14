@@ -53,7 +53,15 @@ def main():
         run([sys.executable, "-B", "check_raw_memory_gate.py"])
         common = ["cl.exe", "/nologo", "/MT", "/EHsc", "/bigobj", "/W4", "/utf-8", "/std:c++17"]
         run(common + ["/LD", "multi_bridge.cpp", "user32.lib", "winmm.lib", "/link", "/OUT:" + DLL])
-        for test in ("checks", "audio_copy"):
+        # Use the actual archive owner implementation in the offline fixture.
+        runtime = (tree / "bridge-runtime-d30.inc").read_text(encoding="utf-8")
+        anchor = "namespace d98_archive {\nstatic BridgeArchiveSlot slot;"
+        if runtime.count(anchor) != 1:
+            raise SystemExit("Archive owner test source not found.")
+        start = runtime.index(anchor)
+        end = runtime.index("\n}\n}\n", runtime.index("static void stop() {", start)) + 5
+        (tree / "harvest.inc").write_text(runtime[start:end], encoding="utf-8")
+        for test in ("checks", "audio_copy", "phrase_tap", "archive", "bounds_page_test"):
             run(common + [str(ROOT / "tests" / f"{test}.cpp"), "/I.", f"/Fe:{test}.exe"])
             run([str(tree / f"{test}.exe")])
         blob = (tree / DLL).read_bytes()

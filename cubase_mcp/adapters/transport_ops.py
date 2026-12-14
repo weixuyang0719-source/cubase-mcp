@@ -118,10 +118,19 @@ def _dispatch_command(
     return reply
 
 
-def read_native_transport_positions(session: MailboxSession, project: Project) -> dict[str, Any] | None:
+def read_native_transport_positions(session: MailboxSession, project: Project, *,
+                                     frame: dict | None = None) -> dict[str, Any] | None:
     """Read scoped positions and any available transport flags."""
     if not project.supports(_INSPECT_TRANSPORT_POSITIONS):
         return None
+    if frame is not None:
+        try:
+            after, _ = _qualify_transport_snapshot(frame, project)
+        except BridgeError:
+            pass  # Missing or mismatched optional batch data: use the scoped standalone reader.
+        else:
+            if "metronome_enabled" not in after or type(after["metronome_enabled"]) is bool:
+                return dict(after)
     reply = session.call(f"{_INSPECT_TRANSPORT_POSITIONS}:{project.wire}")
     if reply.get("ok") is not True or not isinstance(reply.get("after"), dict):
         return None
@@ -135,13 +144,13 @@ def read_native_transport_positions(session: MailboxSession, project: Project) -
 
 
 def _qualify_transport_snapshot(
-    reply: dict, project: Project, *, require_flag: str | None = None,
+    reply: dict, project: Project, *, require_flag: str | None = None, submitted: bool = False,
 ) -> tuple[dict, str]:
     after = reply.get("after")
     request_id = reply.get("id")
-    if (reply.get("ok") is not True or reply.get("read_only") is not True
+    if (reply.get("ok") is not True or reply.get("read_only") is not (not submitted)
             or reply.get("verified") is not True or reply.get("readback_observed") is not True
-            or reply.get("submitted") is not False or reply.get("pid") != project.pid
+            or reply.get("submitted") is not submitted or reply.get("pid") != project.pid
             or reply.get("thread") != project.thread or reply.get("build_id") not in (None, project.build_id)
             or any(key in reply and reply[key] != project.root for key in ("expected_root", "active_root"))
             or type(request_id) is not int or request_id <= 0 or not isinstance(after, dict)
@@ -294,6 +303,7 @@ def set_transport_seconds(
     left_seconds: float | None = None,
     right_seconds: float | None = None,
     checkpoint: Callable[[], None] | None = None,
+    stopped_at: float | None = None,
 ) -> dict:
     if action == "set_position":
         if seconds is None or not isfinite(seconds) or left_seconds is not None or right_seconds is not None:
@@ -310,6 +320,9 @@ def set_transport_seconds(
         ):
             raise ValueError("set_locators requires finite seconds with left_seconds <= right_seconds.")
         operation, fields = "set_transport_locators", f"left_seconds={left_seconds:.17g}:right_seconds={right_seconds:.17g}"
+    if stopped_at is not None:
+        guard = "position_if_stopped" if action == "set_position" else "locators_if_stopped"
+        operation = f"set_transport_playback:{guard}={stopped_at:.17g}"
     command = f"{operation}:{project.wire}:{fields}"
     try:
         reply = session.call(command, writes=True, checkpoint=checkpoint)
@@ -334,6 +347,149 @@ def set_transport_seconds(
         "after": reply.get("after"),
         "error": reply.get("error"),
     }
+
+
+def scoped_playback(
+    session: MailboxSession, project: Project, action: Literal["play", "stop"],
+    checkpoint: Callable[[], None] | None = None, *,
+    pause_for_move: bool = False, resume_at: float | None = None,
+) -> tuple[ExtendedTransportResult, dict | None]:
+    """The native UI handler owns the final predicate and dispatch. Never send a second command."""
+    from ..core import batch_scope
+    from ..core.mailbox import _note_transport
+
+    args = f"{action}:{project.wire}"
+    if pause_for_move:
+        selector = "stop_for_move"
+    elif resume_at is not None:
+        selector = f"play_after_move={resume_at:.17g}"
+    else:
+        selector = action
+    started = monotonic()
+    first = session.call(f"set_transport_playback:{selector}:{project.wire}", writes=True, defer=False, checkpoint=checkpoint)
+    request_id = first.get("id")
+    sent = first.get("submitted")
+    if first.get("ok") is not True:
+        refused = (sent is not True and first.get("accepted") is not True and
+                   (sent is False or (first.get("write_attempted") is False
+                    and (first.get("executed") is False or (first.get("mutation_submitted") is False
+                         and first.get("refusal_stage") == "not_submitted")))))
+        raise BridgeError(first.get("error") or "Cubase did not confirm the transport command.",
+                          outcome="not_submitted" if refused else "unknown", request_id=request_id)
+
+    def verify_scope(reply: dict) -> None:
+        if (reply.get("active_root") != project.root or reply.get("target") != action
+                or reply.get("pid") != project.pid or reply.get("thread") != project.thread
+                or reply.get("build_id") not in (None, project.build_id)):
+            raise BridgeError(reply.get("error") or "Playback no longer matches the requested project.")
+
+    def observe(reply: dict, write: bool = False) -> tuple[dict, bool]:
+        verify_scope(reply)
+        state, _ = _qualify_transport_snapshot(reply, project, submitted=write)
+        if state.get("position_unit") != "seconds":
+            raise BridgeError("Cubase did not report a position in seconds.")
+        # The generic write header describes Record before dispatch. The
+        # verified nested state describes the transport after Stop.
+        _note_transport(state)
+        reached = state["playing"] if action == "play" else not state["playing"] and not state["recording"]
+        return state, reached
+
+    try:
+        verify_scope(first)
+        completed = first.get("completed")
+        if (type(request_id) is not int or request_id <= 0 or type(sent) is not bool
+                or first.get("accepted") is not sent or first.get("same_project") is not True
+                or first.get("read_only") is not (not sent)
+                or type(completed) is not bool or first.get("requires_status_poll") is not (not completed)
+                or (not sent and not completed)):
+            raise BridgeError("Inconsistent playback dispatch evidence.")
+        frame = first
+        if first.get("readback_observed") is True:
+            state, reached = observe(first, write=sent)
+            if completed != reached:
+                raise BridgeError("Playback confirmation and observed state disagree.")
+        elif (completed or first.get("readback_observed") is not False
+              or first.get("verified") is not False or first.get("after") is not None):
+            raise BridgeError("Missing playback evidence.")
+        if not completed:
+            # Account for time already spent in the command and each exchange.
+            # A missing initial snapshot gets an immediate independent read.
+            deadline = monotonic() + .9
+            periods = (.042, .048, .054, .062, .075, .100, .140, .185)
+            delay = .040 - (monotonic() - started) if first["readback_observed"] else 0.
+            for attempt in range(len(periods) + 1):
+                if delay > 0:
+                    sleep(delay)
+                if checkpoint is not None:
+                    checkpoint()
+                started = monotonic()
+                with batch_scope.fresh_reads():
+                    frame = session.call(f"inspect_transport_playback:{args}", defer=False)
+                state, completed = observe(frame)
+                if completed or attempt == len(periods):
+                    break
+                now = monotonic()
+                delay = max(.008, periods[attempt] - (now - started))
+                if now + delay >= deadline:
+                    break
+    except BridgeError as exc:
+        raise BridgeError(f"Cubase playback could not be confirmed. {exc}",
+                          outcome="unknown" if sent is not False else "not_submitted",
+                          request_id=request_id) from exc
+
+    out: ExtendedTransportResult = {
+        "action": action, "status": ("applied" if completed else "unconfirmed") if sent else "unchanged",
+        "playing": state["playing"], "recording": state["recording"],
+        "position_seconds": float(state["position_seconds"]),
+    }
+    if sent:
+        out["request_id"] = str(request_id)
+    if not completed:
+        out["note"] = "Cubase accepted the command. The original transport transition could not be verified."
+    grid = frame.get("time_grid")
+    return out, grid if isinstance(grid, dict) and grid.get("ok") is True else None
+
+
+def playback_move_fallback(
+    session: MailboxSession, project: Project, action: DirectTransportAction, original: dict,
+    targets: dict, checkpoint: Callable[[], None] | None,
+) -> dict:
+    """A refused in-play move may be retried once, only while we still own the stop."""
+    before = original.get("before")
+    if isinstance(before, dict) and (before.get("playing") is not True or before.get("recording") is not False):
+        return original
+    if not isinstance(before, dict) and original.get("error") != "transport_not_stopped":
+        return original
+
+    def failure(exc: BridgeError) -> dict:
+        return {"status": exc.outcome, "error": str(exc),
+                "request_id": None if exc.request_id is None else str(exc.request_id)}
+
+    try:
+        pause, _ = scoped_playback(session, project, "stop", checkpoint, pause_for_move=True)
+    except BridgeError as exc:
+        return {**original, "playback_pause": failure(exc),
+                "status": "unconfirmed" if exc.outcome == "unknown" else original["status"]}
+    if pause["status"] != "applied" or pause["playing"] or pause["recording"]:
+        return {**original, "status": "unconfirmed", "playback_pause": pause}
+    moved = set_transport_seconds(session, project, action, checkpoint=checkpoint,
+                                  stopped_at=pause["position_seconds"], **targets)
+    moved.update(playback_pause=pause, stopped_to_move_and_resumed_playback=False)
+    # No speculative restart after a failed/unknown move or a manual transport takeover.
+    after = moved.get("after")
+    if (moved.get("status") not in ("applied", "unchanged") or not isinstance(after, dict)
+            or after.get("playing") is not False or after.get("recording") is not False
+            or type(after.get("position_seconds")) not in (int, float) or not isfinite(after["position_seconds"])):
+        return moved
+    try:
+        resumed, _ = scoped_playback(session, project, "play", checkpoint, resume_at=after["position_seconds"])
+    except BridgeError as exc:
+        moved["playback_resume"] = failure(exc)
+    else:
+        moved["playback_resume"] = resumed
+        moved["stopped_to_move_and_resumed_playback"] = (
+            resumed["status"] == "applied" and resumed["playing"] and not resumed["recording"])
+    return moved
 
 
 def extended_transport(
