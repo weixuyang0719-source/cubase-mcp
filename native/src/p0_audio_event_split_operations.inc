@@ -167,7 +167,7 @@ static void split(FILE* f, unsigned long long requestId, const char* wire) {
         jsonString(f, error);
         fputc('}', f);
     };
-    if (!wire || !p0_audio_event_duplicate::parse(wire, request) ||
+    if (!wire || !p0_audio_event_duplicate::parse(wire, request) || request.positions.size() != 1 ||
         request.pid != GetCurrentProcessId() || !requestId) {
         fail("explicit_audio_event_state_and_project_cut_seconds_required");
         return;

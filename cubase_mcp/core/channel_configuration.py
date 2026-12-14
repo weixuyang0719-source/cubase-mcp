@@ -17,7 +17,27 @@ WRITE = "set_project_track_channel_settings"
 NO_CONTROL = "channel_configuration_control_unavailable"
 
 
-def describe_import(session, project, result, ref, path):
+def _import_observations(session, project, ref, include_grid):
+    """The just-written channel and its timeline in one independent read when available."""
+    from .track_create import _configuration_result
+    commands = [f"inspect_project_track_channel_settings:{project.wire}:track_ref={ref}:kind=audio",
+                "inspect_time_grid"]
+    if (include_grid and transaction.READ_BATCH and "read_batch" in (getattr(session, "capabilities", ()) or ())
+            and all(transaction.read_batchable(c) for c in commands)):
+        envelope = session.call(transaction.encode_read_batch(commands), defer=False)
+        if envelope.get("read_batch") is True:
+            items = envelope.get("items")
+            if ((envelope.get("pid"), envelope.get("thread")) != (project.pid, project.thread)
+                    or not isinstance(items, list) or len(items) != 2
+                    or any(not isinstance(i, dict) or i.get("pid", project.pid) != project.pid
+                           or i.get("thread", project.thread) != project.thread for i in items)):
+                raise BridgeError("The import observations could not confirm the same Cubase instance.")
+            info = _configuration_result(items[0], ref, "audio")
+            return info, items[1] if items[1].get("ok") is True and not info.get("error") else None
+    return read_track_configuration(session, project, ref, "audio"), None
+
+
+def describe_import(session, project, result, ref, path, *, include_grid=False):
     """An observation failure must never turn a confirmed import into an unsuccessful one."""
     source = result.get("source_channels")
     if type(source) is not int or source <= 0:
@@ -27,8 +47,9 @@ def describe_import(session, project, result, ref, path):
         except Exception:
             source = None  # RF64 and unusual but host-importable files stay importable
         result.update(source_channels=source, source_channels_from="wav_header" if source else "unknown")
+    grid_frame = None
     try:
-        info = read_track_configuration(session, project, ref, "audio")
+        info, grid_frame = _import_observations(session, project, ref, include_grid)
     except Exception as exc:
         info = {"state": "unknown", "error": str(exc)}
     target = info.get("channel_count") if info.get("state") == "configured" else None
@@ -40,6 +61,7 @@ def describe_import(session, project, result, ref, path):
     if known and source > target:
         result["channel_note"] = (f"{source}-channel media on a {target}-channel track. Cubase may downmix. "
                                   "The track format was left unchanged.")
+    return grid_frame
 
 
 def _tracks(rows):

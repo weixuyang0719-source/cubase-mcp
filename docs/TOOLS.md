@@ -119,7 +119,7 @@
 |`media_preview`|full|—|试听媒体|
 |`wav_export_verify`|core|是|检查 WAV 产物|
 |`audio_import`|core|—|将素材导入工程|
-|`audio_export_render`|core|—|执行混缩、查询任务或就地渲染|
+|`audio_export_render`|core|—|按输出或多通道混缩、查询任务或就地渲染。见[示例](INTERACTION.md)|
 |`cubase_batch`|core|—|组合支持批处理的调用|
 
 ## 维护界面

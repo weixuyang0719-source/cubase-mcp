@@ -72,6 +72,12 @@ static bool freshModel(const Graph& baseline, uintptr_t model) {
     });
 }
 
+// A detached, non-empty model identity must be private to its event. Reject aliases before
+// queuing any action: a later clone can rebind the observer of an earlier one. Zero denotes no model.
+static bool claimVolumeModel(std::unordered_set<uintptr_t>& existingModels, uintptr_t model) {
+    return !model || existingModels.insert(model).second;
+}
+
 static bool clonePayloadMatches(const AudioPayload& source, const AudioPayload& copy, double nativeStart,
                                 const VolumeScope& volume, VolumePhase phase) {
     if (!copyablePayload(source) || !copyablePayload(copy) || source.primary == copy.primary) return false;
@@ -136,6 +142,11 @@ static bool singleAdd(BridgeUnknown* edit, uintptr_t image, uintptr_t clone, uin
         pointer(add + 0x28, clone) && pointer(add + 0x30, owner);
 }
 
+struct CopyReading {
+    const audio_event_geometry::Node* node = nullptr;
+    const Audio* frame = nullptr;
+};
+
 struct EffectCheck {
     const Audio* candidate = nullptr;
     const char* predicate = nullptr;
@@ -163,10 +174,9 @@ static const char* peerDifference(const Graph& before, const Graph& peers) {
 static bool duplicateEffect(const Graph& before, const Graph& after, const Audio& source,
                             const AudioPayload& clone, uintptr_t newId, const Placement& expected,
                             const VolumeScope& volume, const std::vector<uintptr_t>& added, EffectCheck& diagnostic,
-                            bool peersAlreadyChecked = false) {
-    const auto oldNode = nodeById(before, source.id);
-    const auto newNode = nodeById(after, newId);
-    const auto newAudio = audio_event_geometry::find(after, newId);
+                            const audio_event_geometry::Node* oldNode, const CopyReading& reading, bool peersAlreadyChecked) {
+    const auto newNode = reading.node;
+    const auto newAudio = reading.frame;
     diagnostic.candidate = newAudio;
     const auto check = [&](bool matched, const char* predicate) {
         if (!matched) diagnostic.predicate = predicate;
@@ -193,7 +203,7 @@ static bool duplicateEffect(const Graph& before, const Graph& after, const Audio
         return false;
     };
     return check(oldNode != nullptr, "source_node_present") &&
-        check(!nodeById(before, newId), "detached_identity_absent_before") &&
+        check(before.seen.count(newId) == 0, "detached_identity_absent_before") &&
         check(newNode != nullptr, "detached_identity_present_after") &&
         check(newNode->audio, "new_node_is_audio") &&
         check(newNode->vt == oldNode->vt, "new_node_vtable") &&
@@ -294,15 +304,14 @@ static bool multiAdd(BridgeUnknown* edit, uintptr_t image, const std::vector<uin
         !read(primary + 0x28, macro) || !pointer(macro, image + 0x5ee1460) ||
         !pointer(macro + 0x10, image + 0x5ee1568) || !pointer(macro + 0x30, image + 0x5f36738) ||
         !read(macro + 0x40, count) || count != static_cast<int>(clones.size()) || !read(macro + 0x48, node) || !read(macro + 0x50, last)) return false;
-    std::vector<bool> seen(clones.size(), false);
+    std::unordered_set<uintptr_t> remaining(clones.begin(), clones.end());
+    if (remaining.size() != clones.size()) return false;
     uintptr_t at = node, previous = 0;
     for (size_t i = 0; i < clones.size(); ++i) {
         uintptr_t add = 0, clone = 0; uint16_t flags = 0;
         if (!at || !read(at + 8, add) || !pointer(add, image + 0x6002678) || !pointer(add + 0x10, image + 0x6002780) ||
             !read(add + 0x20, flags) || flags != 1 || !read(add + 0x28, clone) || !pointer(add + 0x30, owner)) return false;
-        bool matched = false;
-        for (size_t k = 0; k < clones.size(); ++k) if (!seen[k] && clones[k] == clone) { seen[k] = true; matched = true; break; }
-        if (!matched) return false;
+        if (!remaining.erase(clone)) return false;
         previous = at;
         if (!read(at, at)) return false;
     }
@@ -327,7 +336,11 @@ static void duplicate(FILE* f, unsigned long long requestId, const char* wire) {
     }
     const p0_audio_event::DeleteCall synchronizesAudioStructuralEdits;
     audio_event_geometry::CaptureCacheScope captureReuse(request.event);
-    if (request.positions.size() > 1) audio_event_geometry::captureCache.enabled = false;   // N fresh identities
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
+    // CaptureCacheSubmitPause empties both peer caches across the actual host write.
+    // Only unrelated frames may be reused within one side of that boundary.
+    audio_event_geometry::captureCache.freshCopies.reserve(request.positions.size());
     NativeProjectActivationRuntime runtime;
     const auto host = reinterpret_cast<const unsigned char*>(runtime.image);
     if (!profile(runtime.image) || !audioGeometryBinary(host) ||
@@ -416,13 +429,22 @@ static void duplicate(FILE* f, unsigned long long requestId, const char* wire) {
         fail("fresh_exact_audio_clone_source_required");
         return;
     }
+    const auto oldNode = nodeById(*before, source->id);
+    const auto beforeClones = Clock::now();
     struct Copy {
         std::unique_ptr<MidiDynamicRef> clone, generic;
         uintptr_t identity = 0, primary = 0;
         AudioPayload positioned;
         Placement placement;
+        CopyReading observed, confirmed;
     };
     std::vector<Copy> copies(request.positions.size());
+    std::unordered_map<uintptr_t, size_t> byIdentity;
+    byIdentity.reserve(copies.size());
+    std::unordered_set<uintptr_t> existingModels;
+    if (source->payload.auxiliaryModel) existingModels.reserve(before->audio.size() + copies.size());
+    for (const auto& row : before->audio)
+        if (row.payload.auxiliaryModel) existingModels.insert(row.payload.auxiliaryModel);
     for (size_t i = 0; i < copies.size(); ++i) {
         auto& c = copies[i];
         c.clone = std::make_unique<MidiDynamicRef>(slot<Clone>(original.value, 25)(original.value, 0));
@@ -438,8 +460,10 @@ static void duplicate(FILE* f, unsigned long long requestId, const char* wire) {
         c.identity = reinterpret_cast<uintptr_t>(c.generic->value);
         c.primary = reinterpret_cast<uintptr_t>(clone);
         if (i == 0) audio_event_geometry::captureCache.fresh[1] = c.identity;  // the copy is read fresh in every capture too
+        audio_event_geometry::captureCache.freshCopies.insert(c.identity);
         const auto detached = audio_event_payload::capture(audio_event_geometry::read, nullptr, c.identity, runtime.image);
-        if (nodeById(*before, c.identity) || !freshModel(*before, detached.auxiliaryModel) ||
+        if (before->seen.count(c.identity) || !byIdentity.emplace(c.identity, i).second ||
+            !claimVolumeModel(existingModels, detached.auxiliaryModel) ||
             !clonePayloadMatches(source->payload, detached, source->payload.nativeStart, volume, VolumePhase::DetachedClone)) {
             fail("detached_clone_did_not_preserve_known_audio_payload");
             return;
@@ -450,6 +474,7 @@ static void duplicate(FILE* f, unsigned long long requestId, const char* wire) {
             return;
         }
     }
+    const auto beforeQueue = Clock::now();
     MidiDynamicRef edit(nullptr);
     if (!stable() || slot<Lookup>(liveBroker, 3)(liveBroker, editAggregateID, reinterpret_cast<void**>(&edit.value)) != OK ||
         !edit.value || !pointer(reinterpret_cast<uintptr_t>(edit.value), runtime.image + 0x61d3c30) ||
@@ -459,6 +484,8 @@ static void duplicate(FILE* f, unsigned long long requestId, const char* wire) {
         return;
     }
     std::vector<uintptr_t> primaries, identities;
+    primaries.reserve(copies.size());
+    identities.reserve(copies.size());
     for (auto& c : copies) {
         if (slot<Add>(edit.value, 5)(edit.value, target.parent, c.clone->value) != OK) {
             // Nothing was submitted: the private aggregate with its queued adds is dropped with `edit`.
@@ -499,7 +526,9 @@ static void duplicate(FILE* f, unsigned long long requestId, const char* wire) {
     receipt.before = before;
     receipt.unowned = true;
     wcscpy_s(receipt.label, label);
+    const auto beforeSubmit = Clock::now();
     { audio_event_geometry::CaptureCacheSubmitPause submitPause; bridge_edit::submit(edit.value, project.value, label); }   // build 54.1: cache off during Submit
+    const auto afterSubmit = Clock::now();
 
     const auto top = active() && checkedProjectHistory(project.value, &historyError) == history &&
         !bridge_edit::groupedBlocks(bridge_edit::historyBusy(slot<Flag>(history,14)(history))) ? bridge_edit::top<Entry>(history) : nullptr;
@@ -520,6 +549,11 @@ static void duplicate(FILE* f, unsigned long long requestId, const char* wire) {
     if (complete) receipt.after = after;
     receipt.applied = receipt.entryPin != nullptr;
     receipt.unowned = !receipt.applied;
+    const auto beforeVerify = Clock::now();
+    if (complete) {
+        bindReadback(*after, byIdentity, [&](size_t i) -> CopyReading& { return copies[i].observed; });
+        if (confirm) bindReadback(check, byIdentity, [&](size_t i) -> CopyReading& { return copies[i].confirmed; });
+    }
     // Require the original clone model identity and the project-bound owner observed after stock Add.
     EffectCheck afterCheck, confirmationCheck;
     bool effect = complete;
@@ -528,15 +562,19 @@ static void duplicate(FILE* f, unsigned long long requestId, const char* wire) {
     for (size_t i = 0; effect && i < copies.size(); ++i) {
         failedCopy = i;
         afterCheck = EffectCheck{};
-        effect = duplicateEffect(*before, *after, *source, copies[i].positioned, copies[i].identity, copies[i].placement, volume, identities, afterCheck, i > 0) &&
+        effect = duplicateEffect(*before, *after, *source, copies[i].positioned, copies[i].identity, copies[i].placement, volume, identities, afterCheck, oldNode, copies[i].observed, i > 0) &&
             (!source->payload.auxiliaryModel ||
-             duplicateEffect(*before, check, *source, copies[i].positioned, copies[i].identity, copies[i].placement, volume, identities, confirmationCheck, i > 0));
+             duplicateEffect(*before, check, *source, copies[i].positioned, copies[i].identity, copies[i].placement, volume, identities, confirmationCheck, oldNode, copies[i].confirmed, i > 0));
         if (effect && afterCheck.startModeSetByHost && !hostStartMode) { hostStartMode = true; hostModeExpected = afterCheck.expectedStartMode; hostModeObserved = afterCheck.observedStartMode; }
     }
     const bool ownsEntry = audio_event_geometry::owned(project.value, history, true);
     receipt.verified = effect && ownsEntry;
     const auto settled = audio_event_geometry::settleByContent(effect, ownsEntry, complete, before.get(), complete ? after.get() : nullptr);   // build 46a
 
+    const auto verified = Clock::now();
+    const auto ms = [](Clock::time_point first, Clock::time_point last) {
+        return std::chrono::duration<double, std::milli>(last - first).count();
+    };
     fprintf(f, "\"ok\":%s,\"submitted\":true,\"submit_count\":1,\"queued_commands\":%zu,"
         "\"effect_verified\":%s,\"native_history_owned\":%s,\"complete_after\":%s,\"stability_captures\":%d,"
         "\"receipt_preserved\":%s,\"automatic_retry\":false,\"source_event_ref\":\"%llx\","
@@ -555,7 +593,7 @@ static void duplicate(FILE* f, unsigned long long requestId, const char* wire) {
     // edit_audio_event_fades:...:event_ref=${1.new_event_refs.k}:...:token=${1.new_event_state_tokens.k}
     fputs("],\"new_event_state_tokens\":[", f);
     for (size_t i = 0; i < copies.size(); ++i) {
-        const auto* a = effect ? audio_event_geometry::find(*after, copies[i].identity) : nullptr;
+        const auto* a = effect ? copies[i].observed.frame : nullptr;
         if (i) fputc(',', f);
         if (a) fprintf(f, "\"%s\"", audio_event_geometry::token(*a).c_str()); else fputs("null", f);
     }
@@ -563,10 +601,10 @@ static void duplicate(FILE* f, unsigned long long requestId, const char* wire) {
     for (size_t i = 0; i < copies.size(); ++i) fprintf(f, "%s%.17g", i ? "," : "", request.positions[i]);
     fputs("],\"after\":", f);
     audio_event_geometry::LayerGraphScope layerScope(effect ? after.get() : nullptr);
-    if (effect) audio_event_geometry::emitAudio(f, *audio_event_geometry::find(*after, copies.front().identity)); else fputs("null", f);
+    if (effect) audio_event_geometry::emitAudio(f, *copies.front().observed.frame); else fputs("null", f);
     fputs(",\"carried\":[", f);
     for (size_t i = 0; i < copies.size(); ++i) {
-        const auto* a = effect ? audio_event_geometry::find(*after, copies[i].identity) : nullptr;
+        const auto* a = effect ? copies[i].observed.frame : nullptr;
         if (i) fputc(',', f);
         fputc('{', f);
         emitCarried(f, "copy", source->payload, a ? a->payload : copies[i].positioned);
@@ -578,7 +616,7 @@ static void duplicate(FILE* f, unsigned long long requestId, const char* wire) {
                    "\"start_mode_note\":\"a copy lands on the start of the source or of another event on the same track; Cubase re-stacked it: payload +0x80 is the event priority (its layer, higher is in front); all other fields compared exactly\"",
                 hostModeExpected, hostModeObserved);
     if (hostStartMode && effect) {   // build 49: the layer the copy landed on (the host adds a copy at MaxPrio+1 = front)
-        if (const auto* c = audio_event_geometry::find(*after, copies.front().identity)) {
+        if (const auto* c = copies.front().observed.frame) {
             const auto L = audio_event_geometry::layerOf(*after, *c);
             fprintf(f, ",\"layer_set_by_host\":{\"copy_priority\":%d,\"expected\":\"copy_on_front_layer\",\"front_among_overlapping\":%s,\"rank_among_overlapping\":%u,\"overlapping\":%u,\"expectation_met\":%s}",
                     L.priority, L.front ? "true" : "false", L.rank, L.overlapping, L.front ? "true" : "false");
@@ -601,6 +639,10 @@ static void duplicate(FILE* f, unsigned long long requestId, const char* wire) {
     }
     audio_event_geometry::emitSettled(f, settled);
     audio_event_geometry::emitCaptureSteps(f);
+    fprintf(f, ",\"duplicate_timing_ms\":{\"prepare\":%.3f,\"clone\":%.3f,\"queue\":%.3f,"
+               "\"submit\":%.3f,\"readback\":%.3f,\"verify\":%.3f}",
+            ms(started, beforeClones), ms(beforeClones, beforeQueue), ms(beforeQueue, beforeSubmit),
+            ms(beforeSubmit, afterSubmit), ms(afterSubmit, beforeVerify), ms(beforeVerify, verified));
     fputc('}', f);
     audio_event_geometry::finishSettled(settled);
 }

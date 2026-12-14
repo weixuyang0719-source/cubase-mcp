@@ -174,10 +174,20 @@ def import_wav_headless(
     try:
         reply, pre = txn.write_with_retain(session, wire, retain_ref, checkpoint)
     except BridgeError as exc:
-        result.update(request_id=str(exc.request_id) if exc.request_id is not None else None, error=str(exc))
+        result.update(request_id=str(exc.request_id) if exc.request_id is not None else None, error=str(exc),
+                      outcome=exc.outcome, result_unknown=exc.outcome == "unknown")
+        if exc.pending_batch:
+            result["pending_batch"] = exc.pending_batch
         return result
 
     result["request_id"] = str(reply["id"])
+    for field in ("submitted", "pool_attachment_attempted", "effect_verified"):
+        if field in reply:
+            result[field] = reply[field]
+    if txn.outcome_unknown(reply):
+        result.update(result_unknown=True, automatic_retry_allowed=False)
+    if isinstance(reply.get("import_timing"), dict):
+        result["import_timing"] = reply["import_timing"]
     receipt_id = reply.get("receipt_id")
     count = reply.get("source_channels")
     confirmed = type(count) is int and count > 0
@@ -235,6 +245,8 @@ def import_wav_headless(
         )
         return result
     result["retain_request_id"] = str(kept["id"])
+    if isinstance(kept.get("import_timing"), dict):
+        result["retain_timing"] = kept["import_timing"]
     if kept.get("ok") is not True or kept.get("receipt_released") is not True:
         result["reconcile_operation"] = f"reconcile_wav_import:{project.wire}:receipt_id={receipt_id}"
         result["error"] = kept.get("error") or "WAV imported, but receipt was not released."

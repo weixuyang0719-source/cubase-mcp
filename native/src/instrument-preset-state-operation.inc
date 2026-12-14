@@ -37,7 +37,7 @@ static bool readPreset(const std::wstring&path,const std::string&expected,Preset
 // allowRunningTransport (deploy 18) is honoured only together with interfaceLookupOnly: a read-only interface
 // lookup for SDK metadata/value pages may observe a playing project (never a recording one); the transport is
 // then no longer required to stand still between the guard's checks. Every other caller is unchanged.
-template<class Action>static void withSession(FILE*f,const char*text,Action&&action,std::string*failure=nullptr,bool interfaceLookupOnly=false,bool allowRunningTransport=false){
+template<class Action>static void withSession(FILE*f,const char*text,Action&&action,std::string*failure=nullptr,bool interfaceLookupOnly=false,bool allowRunningTransport=false,const project_track_tree::TrackRoute* joined=nullptr){
  const bool runningOkay=interfaceLookupOnly&&allowRunningTransport;
  using namespace instrument_state_return_operation;Request req;if(!parse(text,req)||req.pid!=GetCurrentProcessId()){if(failure)*failure="canonical_current_PID_root_Instrument_track_required";if(f)reject(f,"canonical_current_PID_root_Instrument_track_required");return;}
  auto refuse=[&](const char*e){if(failure)*failure=e;if(!f)return;fputs("\"ok\":false,\"read_only\":true,\"Interpret_called\":false,\"state_setter_called\":false,\"mutation_submitted\":false,\"error\":",f);jsonString(f,e);fputc('}',f);};
@@ -47,7 +47,14 @@ template<class Action>static void withSession(FILE*f,const char*text,Action&&act
  NativeProjectActivationRuntime runtime;auto active=runtime.snapshot();if(!active.available||active.activeRoot!=req.root||active.busy||active.blocked||!brokerMatches(runtime,req.root)){refuse("stable_active_registry_and_broker_required");return;}
  const char*error=nullptr;void*history=checkedProjectHistory(p,&error);using Entry=void*(*)(void*);using Busy=bool(*)(void*);if(!history||!partLengthHistoryTransitionBinary(history)||bridge_edit::historyBusy(slot<Busy>(history,14)(history))){refuse("clean_supported_native_history_required");return;}auto undo=bridge_edit::top<Entry>(history),redo=bridge_edit::redo<Entry>(history);
  NativeTransportState transport;if(!readNativeTransport(transport,&error)){refuse("transport_unreadable_for_Instrument_state_diagnostic");return;}
- auto tree=project_track_tree::capture(p,true);uintptr_t primary=0;unsigned matches=0;for(auto&n:tree.nodes)if(n.id==req.track&&n.track&&n.type.verified&&!strcmp(n.type.type->kind,"native_instrument_track_event")){primary=n.type.primary;++matches;}if(!tree.complete||matches!=1||!primary){refuse("fresh_unique_formal_Project_InstrumentTrack_required");return;}
+ project_track_tree::TrackRoute localRoute;
+ const auto& route=joined?*joined:localRoute;
+ uintptr_t primary=0;
+ // The parameter reader already joined this channel to one and only one track.
+ // Validate that binding from the live root before using a numeric identity.
+ if((joined ? (!interfaceLookupOnly||!route.current(p))
+            : !localRoute.bind(project_track_tree::captureOwners(p),req.track))
+     ||!route.instrument(req.track,primary)){refuse("fresh_unique_formal_Project_InstrumentTrack_required");return;}
  using Lookup=Result(*)(void*,const unsigned char*,void**);if(!liveBroker||slot<Lookup>(liveBroker,3)(liveBroker,mixerID,(void**)&mixer)!=OK||!mixer){refuse("existing_formal_Mixer_service_required");return;}
  using Find=void*(*)(void*,const char*,int32_t);using Count=int32_t(*)(void*);using Child=void*(*)(void*,int32_t);using Name=const char*(*)(void*);void*root=slot<Find>(mixer,6)(mixer,"VST Mixer",0),*channels=nullptr;int rootCount=root?slot<Count>(root,10)(root):-1;unsigned groups=0;if(rootCount<0||rootCount>512){refuse("bounded_existing_Mixer_root_required");return;}for(int k=0;k<rootCount;++k){void*node=slot<Child>(root,11)(root,k);const char*name=node?slot<Name>(node,3)(node):nullptr;if(name&&!strcmp(name,"Channels")){channels=node;++groups;}}
  std::vector<uintptr_t>mixerIDs;if(groups!=1||!instrument_audio_return::mixerDirectory(channels,mixerIDs)){refuse("complete_unique_Mixer_Channels_directory_required");return;}
@@ -70,7 +77,7 @@ template<class Action>static void withSession(FILE*f,const char*text,Action&&act
   NativePluginUID cid{};vst_instrument_routing::Instrument live;std::string changed;void*resolvedNow=pluginResolveChannel(channels,0,channelIdentity);
   return resolvedChannelCanonicalMatches(resolvedNow,channelIdentity)&&readTargetCID((uintptr_t)resolvedNow,cid)&&pluginUIDEqual(cid,loadedCID)&&vst_instrument_routing::receiver(read,image,req.track,primary,live,changed)&&live==target;
  };
- auto current=[&](){auto q=currentProjectOwned();bool okay=q==p;if(q)q->release();NativeTransportState t;const char*e=nullptr;std::vector<uintptr_t>ids;auto fresh=project_track_tree::capture(p,true);return okay&&pendingCurrent()&&nativeActivationSameRegistry(active,runtime.snapshot())&&brokerMatches(runtime,req.root)&&checkedProjectHistory(p,&e)==history&&!bridge_edit::historyBusy(slot<Busy>(history,14)(history))&&bridge_edit::top<Entry>(history)==undo&&bridge_edit::redo<Entry>(history)==redo&&project_track_tree::same(tree,fresh)&&slot<Find>(mixer,6)(mixer,"VST Mixer",0)==root&&instrument_audio_return::mixerDirectory(channels,ids)&&ids==mixerIDs&&readNativeTransport(t,&e)&&(runningOkay||transportHeld(t,transport));};
+ auto current=[&](){auto q=currentProjectOwned();bool okay=q==p;if(q)q->release();NativeTransportState t;const char*e=nullptr;std::vector<uintptr_t>ids;return okay&&route.current(p)&&pendingCurrent()&&nativeActivationSameRegistry(active,runtime.snapshot())&&brokerMatches(runtime,req.root)&&checkedProjectHistory(p,&e)==history&&!bridge_edit::historyBusy(slot<Busy>(history,14)(history))&&bridge_edit::top<Entry>(history)==undo&&bridge_edit::redo<Entry>(history)==redo&&slot<Find>(mixer,6)(mixer,"VST Mixer",0)==root&&instrument_audio_return::mixerDirectory(channels,ids)&&ids==mixerIDs&&readNativeTransport(t,&e)&&(runningOkay||transportHeld(t,transport));};
  if(!current()){refuse("before_read_owner_tree_Mixer_history_transport_changed");return;}
 
  std::string processorFuid;if(!formalProcessorFuid(loadedCID,processorFuid)){refuse("formal_processor_FUID_mapping_required");return;}

@@ -22,9 +22,9 @@ static bool same(const Frame&a,const Frame&b){
  if(a.selectionRequested!=b.selectionRequested||!a.complete||!b.complete||a.nonGeneric!=b.nonGeneric||a.visited!=b.visited||a.nodes.size()!=b.nodes.size())return false;
  for(size_t i=0;i<a.nodes.size();++i){auto&x=a.nodes[i];auto&y=b.nodes[i];if(!sameSelection(x.selection,y.selection)||x.id!=y.id||x.parent!=y.parent||x.path!=y.path||x.name!=y.name||x.nameKnown!=y.nameKnown||x.track!=y.track||x.iteratorKnown!=y.iteratorKnown||x.vt!=y.vt||!project_track_type::same(x.type,y.type))return false;}return true;
 }
-static Node observeNode(BridgeUnknown* event,uintptr_t parent,const std::vector<unsigned>& path,bool root,bool selectionRequested){
+static Node observeNode(BridgeUnknown* event,uintptr_t parent,const std::vector<unsigned>& path,bool root,bool selectionRequested,bool trackConfirmed=false){
  Node node;node.id=(uintptr_t)event;node.parent=parent;node.path=path;wchar_t name[256]{};node.nameKnown=copiedEventName(event,name);if(node.nameKnown)node.name=name;
- BridgeUnknown*track=nullptr;node.track=!root&&event->query(trackCompatibleID,(void**)&track)==OK&&track;if(track)track->release();
+ BridgeUnknown*track=nullptr;node.track=trackConfirmed||(!root&&event->query(trackCompatibleID,(void**)&track)==OK&&track);if(track)track->release();
  void*vt=nullptr;if(nativePointerAt(event,0,&vt))node.vt=(uintptr_t)vt;
  node.type=project_track_type::inspect((uintptr_t)GetModuleHandleW(nullptr),node.id,node.vt,nativeWindowContextRead);
  if(selectionRequested&&node.track){node.selection=readSelection(event);if(node.type.verified&&node.selection.primary&&node.selection.primary!=node.type.primary){node.selection.known=false;node.selection.error="formal_primary_QI_and_source_class_primary_differ";}}
@@ -63,7 +63,7 @@ static void walk(BridgeUnknown*event,uintptr_t parent,std::vector<unsigned>path,
   walk(generic,(uintptr_t)event,next,f,depth+1,false,visitor,context,ownContext);if(!f.complete)break;
  }
 }
-static Frame capture(BridgeUnknown*project,bool selection=false,const ConcreteMidiPartVisitor*visitor=nullptr){
+static Frame captureFreshTree(BridgeUnknown*project,bool selection,const ConcreteMidiPartVisitor*visitor){
  Frame f;f.selectionRequested=selection;BridgeUnknown*generic=nullptr;
  if(project->query(genericEventID,(void**)&generic)!=OK||!generic){if(generic)generic->release();f.complete=false;f.error="project_generic_event_unavailable";return f;}
  MidiDynamicRef genericLease(generic);using Context=BridgeUnknown*(*)(void*,void*);
@@ -71,10 +71,110 @@ static Frame capture(BridgeUnknown*project,bool selection=false,const ConcreteMi
  if(visitor&&!context){f.complete=false;f.error="project_context_unavailable_for_MIDI_peer_capture";return f;}
  walk(generic,0,{},f,0,true,visitor,context,nullptr);return f;
 }
+// D94. Plug-in, preset, instrument, routing and editing paths all use the
+// recursive reader. Keep every observation independent: read each object anew,
+// share only page-region metadata for this single non-pumping walk. Never put
+// a caller's arbitrary MIDI visitor, getState/setState or writes in this scope.
+// Existing guarded readers own their scope; a suspended outer scope stays off.
+static Frame capture(BridgeUnknown*project,bool selection=false,const ConcreteMidiPartVisitor*visitor=nullptr){
+ if(visitor||nativeRegionCache.depth!=0)return captureFreshTree(project,selection,visitor);
+ Frame frame;
+ auto read=[&]{
+  NativeRegionCacheScope regions;
+  frame=captureFreshTree(project,selection,nullptr);
+ };
+ if(!nativeGuardedWindow(read,"project_tree_observation")){
+  frame.complete=false;
+  frame.selectionRequested=selection;
+  frame.error="track_tree_read_window_fault";
+ }
+ return frame;
+}
 static void emit(FILE*f,const Frame&frame){auto base=(uintptr_t)GetModuleHandleW(nullptr);fputs("[",f);for(size_t i=0;i<frame.nodes.size();++i){auto&n=frame.nodes[i];if(i)fputc(',',f);fprintf(f,"{\"event_ref\":\"%llx\",\"parent_event_ref\":\"%llx\",\"event_path\":[",(unsigned long long)n.id,(unsigned long long)n.parent);for(size_t j=0;j<n.path.size();++j)fprintf(f,"%s%u",j?",":"",n.path[j]);fputs("],\"name\":",f);emitRenameWideJson(f,n.nameKnown?n.name.c_str():nullptr);fprintf(f,",\"name_complete\":%s,\"formal_track_compatible\":%s,\"iterator_observed\":%s,\"native_class_rva\":",n.nameKnown?"true":"false",n.track?"true":"false",n.iteratorKnown?"true":"false");if(n.vt>=base&&n.vt-base<0x8000000)fprintf(f,"\"%llx\"",(unsigned long long)(n.vt-base));else fputs("null",f);fputs(",\"subtype\":null,\"native_concrete_class_verified\":",f);fputs(n.type.verified?"true":"false",f);fputs(",\"native_concrete_class\":",f);jsonString(f,n.type.verified?n.type.type->name:nullptr);fputs(",\"native_class_family\":",f);jsonString(f,n.type.verified?n.type.type->kind:nullptr);fputs(",\"native_primary_ref\":",f);if(n.type.verified)fprintf(f,"\"%llx\"",(unsigned long long)n.type.primary);else fputs("null",f);fputs(",\"type_evidence_error\":",f);jsonString(f,n.type.error);fputs(",\"typed_content_identity\":",f);if(n.type.verified&&!n.track&&(!strcmp(n.type.type->kind,"midi_part")||!strcmp(n.type.type->kind,"audio_event")||!strcmp(n.type.type->kind,"audio_part"))){fputs("{\"kind\":",f);jsonString(f,n.type.type->kind);fprintf(f,",\"generic_event_id\":\"%llx\",\"parent_event_ref\":\"%llx\",\"identity_only_not_payload_or_edit_eligibility\":true}",(unsigned long long)n.id,(unsigned long long)n.parent);}else fputs("null",f);fputs(",\"nontrack_payload_read\":false}",f);}fputs("]",f);}
 // Scope by complete formal Track identities without a recursion-depth limit.
 // Non-track rows stay visible but their content iterators are never invoked.
-static Frame captureTracksIteratively(BridgeUnknown* project, bool selection = false) try {
+
+// D94. Bind the selected *identity* once, not the contents of unrelated tracks.
+// Hints contain values only. Every use obtains the current project root,
+// ancestors and target again via the formal iterator, with each parent held
+// until its child has been checked. Never dereference a stored identity.
+// Any movement, deletion, rename or changed ownership on this route fails.
+// The caller separately checks project, history, transport and device state.
+struct TrackRoute {
+ std::vector<Node> chain;
+ mutable bool faulted=false;
+ bool selection=false;
+ bool bind(const Frame& first,uintptr_t track){
+  chain.clear();selection=first.selectionRequested;
+  if(first.error&&!strcmp(first.error,"track_tree_read_window_fault"))faulted=true;
+  if(faulted||!first.complete||!track||first.nodes.size()<2)return false;
+  const Node* target=nullptr;
+  for(const auto& node:first.nodes)if(node.id==track){
+   if(target||!node.track||node.path.empty()||node.path.size()>bridge_ceiling::kNestingDepth)return false;
+   target=&node;
+  }
+  if(!target)return false;
+  std::vector<Node> route;
+  uintptr_t next=target->id;
+  for(auto it=first.nodes.rbegin();it!=first.nodes.rend()&&next;++it){
+   if(it->id!=next)continue;
+   if(!route.empty()&&(it->path.size()+1!=route.back().path.size()||
+       !std::equal(it->path.begin(),it->path.end(),route.back().path.begin())))return false;
+   if(!it->iteratorKnown||(!it->path.empty()&&!it->track))return false;
+   route.push_back(*it);next=it->parent;
+  }
+  if(next||route.size()!=target->path.size()+1||route.back().id!=first.nodes.front().id)return false;
+  std::reverse(route.begin(),route.end());chain=std::move(route);
+  return true;
+ }
+ bool verify(BridgeUnknown* event,size_t depth)const{
+  using Iter=BridgeUnknown*(*)(void*);using End=bool(*)(void*);using Next=BridgeUnknown*(*)(void*);
+  const Node& expected=chain[depth];
+  if(!event||uintptr_t(event)!=expected.id)return false;
+  Node live=observeNode(event,depth?chain[depth-1].id:0,expected.path,!depth,selection);
+  if(live.parent!=expected.parent||live.vt!=expected.vt||live.track!=expected.track||
+     live.nameKnown!=expected.nameKnown||live.name!=expected.name||
+     !sameSelection(live.selection,expected.selection)||!project_track_type::same(live.type,expected.type))return false;
+  auto it=slot<Iter>(event,28)(event);MidiDynamicRef iteratorLease(it);
+  if(!it)return false;
+  if(depth+1==chain.size())return true;
+  const auto index=chain[depth+1].path[depth];
+  for(unsigned i=0;;++i){
+   if(slot<End>(it,4)(it))return false;
+   auto child=slot<Next>(it,3)(it);if(!child)return false;
+   if(i!=index)continue;
+   BridgeUnknown* generic=nullptr;
+   auto result=child->query(genericEventID,(void**)&generic);MidiDynamicRef lease(generic);
+   return result==OK&&generic&&verify(generic,depth+1);
+  }
+ }
+ bool instrument(uintptr_t track,uintptr_t& primary)const{
+  if(faulted||chain.empty())return false;
+  const auto& n=chain.back();
+  if(n.id!=track||!n.track||!n.type.verified||!n.type.type||!n.type.primary||
+     strcmp(n.type.type->kind,"native_instrument_track_event"))return false;
+  primary=n.type.primary;
+  return true;
+ }
+ bool current(BridgeUnknown* project,bool* windowFault=nullptr)const{
+  if(windowFault)*windowFault=faulted;
+  if(faulted||!project||chain.size()<2)return false;
+  bool matched=false;
+  auto observe=[&]{
+   NativeRegionCacheScope regions;
+   BridgeUnknown* root=nullptr;
+   auto result=project->query(genericEventID,(void**)&root);MidiDynamicRef lease(root);
+   matched=result==OK&&root&&verify(root,0);
+  };
+  if(!nativeGuardedWindow(observe,"instrument_owner_route")){
+   faulted=true;if(windowFault)*windowFault=true;
+  }
+  return !faulted&&matched;
+ }
+};
+
+
+static Frame captureTrackRows(BridgeUnknown* project, bool selection, bool ownersOnly=false) try {
  using Iter=BridgeUnknown*(*)(void*);using End=bool(*)(void*);using Next=BridgeUnknown*(*)(void*);
  auto release=[](BridgeUnknown* p){p->release();};
  using Lease=std::unique_ptr<BridgeUnknown,decltype(release)>;
@@ -86,7 +186,7 @@ static Frame captureTracksIteratively(BridgeUnknown* project, bool selection = f
  Lease root(raw,release);
  if(result!=OK||!root)return fail("project_generic_event_unavailable");
  f.nodes.push_back(observeNode(root.get(),0,{},true,selection));
- std::set<uintptr_t> seen{(uintptr_t)root.get()};
+ std::unordered_set<uintptr_t> seen{(uintptr_t)root.get()};
  std::vector<Cursor> stack;
  auto descend=[&](BridgeUnknown* event,size_t row){
   Lease iterator(slot<Iter>(event,28)(event),release);
@@ -107,16 +207,54 @@ static Frame captureTracksIteratively(BridgeUnknown* project, bool selection = f
   Lease generic(raw,release);
   if(qualified!=OK||!generic){++f.nonGeneric;return fail("unclassified_non_generic_child");}
   if(!seen.insert((uintptr_t)generic.get()).second)return fail("repeated_generic_event_identity_no_inferred_tree");
-  auto path=f.nodes[cursor.row].path;
-  path.push_back(cursor.next++);
+  const unsigned ordinal=cursor.next++;
   ++f.visited;
-  f.nodes.push_back(observeNode(generic.get(),f.nodes[cursor.row].id,path,false,selection));
+  if(ownersOnly){
+   // Retain the real sibling index: a track can be preceded by plain events.
+   BridgeUnknown* track=nullptr;
+   const bool qualifies=generic->query(trackCompatibleID,(void**)&track)==OK&&track;
+   if(track)track->release();
+   if(!qualifies)continue;
+  }
+  auto path=f.nodes[cursor.row].path;
+  path.push_back(ordinal);
+  f.nodes.push_back(observeNode(generic.get(),f.nodes[cursor.row].id,path,false,selection,ownersOnly));
   if(f.nodes.back().track&&!descend(generic.get(),f.nodes.size()-1)&&!iteratorlessLeaf(f.nodes.back()))return fail("formal_track_iterator_unavailable");
  }
  return f;
 }catch(const std::bad_alloc&){Frame f;f.complete=false;f.error="track_tree_allocation_failed";return f;}
  catch(const std::length_error&){Frame f;f.complete=false;f.error="track_tree_size_unrepresentable";return f;}
 
+// D92. Share only VirtualQuery region metadata during ONE synchronous observation.
+// The iterator, paths, roles, names and selection are freshly read. A callback fault
+// fails this observation; the normal fault handler resets the cache. Never wrap a
+// mutation, history transition or arbitrary MIDI visitor in this window.
+static Frame captureTracksIteratively(BridgeUnknown* project, bool selection = false) {
+ Frame result;
+ auto scan=[&]{NativeRegionCacheScope regions;result=captureTrackRows(project,selection);};
+ if(!nativeGuardedWindow(scan,"project_track_rows")){
+  result.complete=false;result.error="track_tree_read_window_fault";
+ }
+ return result;
+}
+// Private owner directory only. No event field or selection is served by
+// this projection; full callers retain their complete fresh captures.
+static Frame captureOwners(BridgeUnknown* project){
+ Frame result;
+ auto scan=[&]{NativeRegionCacheScope regions;result=captureTrackRows(project,true,true);};
+ if(!nativeGuardedWindow(scan,"instrument_owners")){
+  result.complete=false;result.error="track_tree_read_window_fault";
+ }
+ return result;
+}
+static Frame channelSettingsTree(BridgeUnknown* project) {
+ Frame result;
+ auto scan=[&]{NativeRegionCacheScope regions;result=capture(project);};
+ if(!nativeGuardedWindow(scan,"track_channel_settings_rows")){
+  result.complete=false;result.error="channel_tree_read_window_fault";
+ }
+ return result;
+}
 static void operation(FILE*f,const char*arg){unsigned pid=0;unsigned long long root=0;int n=0;
  if(!arg||sscanf(arg,"expected_pid=%u:expected_root=%llx%n",&pid,&root,&n)!=2||!n||arg[n]||!pid||!root||pid!=GetCurrentProcessId()){controlError(f,"explicit_current_PID_root_required");return;}
  auto project=currentProjectOwned();if(!project||(uintptr_t)project!=(uintptr_t)root){if(project)project->release();controlError(f,"expected_active_root_mismatch_no_tree_read");return;}

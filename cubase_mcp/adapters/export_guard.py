@@ -101,7 +101,7 @@ class _TransportSession:
         return frame
 
 
-_FIELDS = ("mute", "solo", "solo_defeat", "monitor", "record_enable", "automation_read",
+_FIELDS = ("name", "role", "mute", "solo", "solo_defeat", "monitor", "record_enable", "automation_read",
            "automation_write", "volume_db", "pan_normalized")
 
 

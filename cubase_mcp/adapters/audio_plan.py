@@ -34,10 +34,10 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..core import transaction as txn
-from ..core.mailbox import BridgeError, MailboxSession
+from ..core.mailbox import BridgeError, MailboxSession, ModalDialogUp
 from ..core.music import ProjectSeconds, ScoreGrid, resolve_tick
 from ..musical_notation import TempoMap, format_tick_position, parse_position
-from .audio_event_ops import MAX_POSITIONS_PER_EXCHANGE, _HANDLE, _TOKEN64, _replaces_fade
+from .audio_event_ops import duplicate_batch_size, _HANDLE, _TOKEN64, _replaces_fade
 
 
 def _event_gain_matches(props: dict, target_db: float) -> bool:
@@ -447,8 +447,9 @@ class AudioPlan:
             secs = [self._seconds(s)[0] for s in specs]
             c.expect.update(ref=ev.ref, seconds=secs, length=ev.end - ev.start)
             self._mark(ev, min(secs))
-            for i in range(0, len(secs), MAX_POSITIONS_PER_EXCHANGE):
-                chunk = secs[i:i + MAX_POSITIONS_PER_EXCHANGE]
+            size = duplicate_batch_size(self.project)
+            for i in range(0, len(secs), size):
+                chunk = secs[i:i + size]
                 j = t.add(f"duplicate_audio_event:{self.w}:event_id={ev.ref}:position_seconds="
                           + ",".join(f"{v:.17g}" for v in chunk) + f":token={self._token(t, ev)}")
                 self._wrote(t, ev, j, "duplicate_audio_event")
@@ -507,6 +508,7 @@ class AudioPlan:
         if self.checkpoint is not None:
             self.checkpoint()
         wire = txn.encode_transaction(t.items, undo="single", label=self.label, on_error=self.on_error)
+        self.write_started = True
         try:
             reply = self.session.call(wire, writes=True)
         except BridgeError as exc:
@@ -702,16 +704,23 @@ class AudioPlan:
         action = c.args["action"]
         if action == "duplicate":
             created, copies, carried = [], [], []
+            timings = []
             for ti, j, _ in c.items:
                 r = item(ti, j)
+                if isinstance(r.get("duplicate_timing_ms"), dict):
+                    timings.append({"first_copy": len(created) + 1, "duplicate_timing_ms": r["duplicate_timing_ms"]})
                 created += [x for x in r.get("new_event_refs") or [] if isinstance(x, str)]
                 if isinstance(r.get("carried"), list):
                     carried += r["carried"]
             secs = c.expect["seconds"]
+            source_path = self.events[c.expect["ref"]].path
+            unique = len(set(created)) == len(created)
             for ref, want in zip(created, secs):
                 row = rows.get(ref)
                 got = _first_float(row.get("project_start_seconds")) if row else None
-                rb = got is not None and abs(got - want) <= _TOL
+                path = row.get("event_path") if row else None
+                rb = (unique and ref not in self.rows_before and isinstance(path, list) and bool(path)
+                      and path[:-1] == list(source_path[:-1]) and got is not None and abs(got - want) <= _TOL)
                 pos = None
                 if got is not None and self.grid is not None and self.tempo is not None:
                     pos = format_tick_position(self.grid, self.tempo.seconds_to_tick(got))["formatted"]
@@ -724,6 +733,11 @@ class AudioPlan:
                             source_event_id=f"{pid}.{c.expect['ref']}", requested_copies=len(secs), created=len(created),
                             read_back=read_back, copies=copies, copy_fades_checked_by="duplicate reply (carried)",
                             copy_fades_same_as_source=fades_carried)
+            if timings:
+                if len(c.items) == 1:
+                    c.result["duplicate_timing_ms"] = timings[0]["duplicate_timing_ms"]
+                else:
+                    c.result["duplicate_pages"] = timings
             if copies:
                 c.result["first"], c.result["last"] = copies[0]["start_position"] or copies[0]["start_seconds"], \
                     copies[-1]["start_position"] or copies[-1]["start_seconds"]
@@ -774,6 +788,41 @@ class AudioPlan:
 
     # ---- run ---------------------------------------------------------------------------------------------------
     def run(self) -> list[dict[str, Any]]:
+        self.write_started = False
+        try:
+            return self._execute()
+        except (PlanFallback, BridgeError, ModalDialogUp, _CallInvalid) as exc:
+            if not self.write_started:
+                raise
+            # The facade retries a planning fallback call-by-call. Never replay a submitted write
+            # when the *later* observation was incomplete, even if no transaction frame arrived.
+            self.summary = {"exchanges": self.exchanges, "transactions": self.transactions,
+                            "notes": self.notes, "readback_error": str(exc), "automatic_retry_allowed": False}
+            results = []
+            for c in self.calls:
+                row = dict(c.result, status="incomplete", result_unknown=True, automatic_retry_allowed=False,
+                           error=f"Plan already started. Do not replay. {exc}", readback_error=str(exc))
+                # A later refusal is not the outcome of the preceding write.
+                if getattr(exc, "request_id", None) is not None:
+                    row["interrupted_request_id"] = str(exc.request_id)
+                if getattr(exc, "pending_batch", None) is not None:
+                    row.setdefault("pending_batch", exc.pending_batch)
+                if isinstance(exc, ModalDialogUp):
+                    row["modal_dialog_open"] = True
+                reported = []
+                for ti, j, op in c.items:
+                    answers = getattr(self, "_replies", {}).get(ti, [])
+                    if op == "duplicate_audio_event" and 0 < j <= len(answers) and isinstance(answers[j-1], dict):
+                        refs = answers[j-1].get("new_event_refs")
+                        if isinstance(refs, list):
+                            reported.extend(f"{self.project.id}.{ref}" for ref in refs
+                                            if isinstance(ref, str) and _HANDLE.fullmatch(ref))
+                if reported:
+                    row["reported_event_ids"] = reported
+                results.append(row)
+            return results
+
+    def _execute(self) -> list[dict[str, Any]]:
         self._context()
         self._state()
         self._lengthening_check()
@@ -782,6 +831,7 @@ class AudioPlan:
             # Blind r35 behaviour: a marker was asked for and the project has no Marker track: make one first.
             from ..core.track_create import TrackSpec, create_tracks
             from .transport_ops import read_marker_tracks
+            self.write_started = True
             made = create_tracks(self.session, self.project, [TrackSpec(kind="marker", name="Markers")], self.checkpoint)
             if made.get("status") != "applied":
                 raise PlanFallback(f"creating the Marker track failed: {made.get('error')}")

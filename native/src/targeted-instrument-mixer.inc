@@ -6,8 +6,8 @@ namespace targeted_instrument_mixer {
 // D84. Dispatch and both qualification trees remain independent live reads.
 // Leave registration, host commands and writes outside each read window.
 static bool captureIdentityTree(BridgeUnknown*project,project_track_tree::Frame&tree){
-    auto read=[&]{NativeRegionCacheScope regions;tree=project_track_tree::capture(project,true);};
-    return nativeGuardedWindow(read,"track_mixer_identity_tree");
+    auto read=[&]{NativeRegionCacheScope regions;tree=project_track_tree::captureTrackRows(project,true,true);};
+    return nativeGuardedWindow(read,"track_mixer_identity_tree") && tree.complete;
 }
 struct Row {
     vst_instrument_routing::Instrument receiver;

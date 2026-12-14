@@ -137,21 +137,32 @@ _READ_BATCH_BRIDGE: dict[str, bool] = {}
 _GATE = "inspect_native_project_activation_gate"
 
 
-def _bridge_key(session: MailboxSession) -> str:
-    return str(getattr(session, "request", None) or id(session))
+def _remember_batch(session: MailboxSession, supported: bool) -> None:
+    # Only a mailbox path is stable across sessions. Python can immediately
+    # recycle id(session), handing another transport the previous one's flags.
+    key = _cache_key(session)
+    if key is not None:
+        _READ_BATCH_BRIDGE[key] = supported
+    else:
+        try:
+            session._cubase_batch_supported = supported
+        except AttributeError:
+            pass  # a stateless, slotted adapter can always use standalone reads
 
 
 def _read_frames(session: MailboxSession, commands: list[str]) -> list[dict] | None:
     from . import transaction as _txn
-    key = _bridge_key(session)
-    if _txn.READ_BATCH and _READ_BATCH_BRIDGE.get(key):
+    key = _cache_key(session)
+    supported = (_READ_BATCH_BRIDGE.get(key) if key is not None
+                 else getattr(session, "_cubase_batch_supported", False))
+    if _txn.READ_BATCH and supported is True:
         reply = session.call(_txn.encode_read_batch(commands), defer=False)
         items = reply.get("items")
         if (reply.get("read_batch") is True and isinstance(items, list) and len(items) == len(commands)
                 and all(isinstance(i, dict) for i in items)):
             head = {k: reply[k] for k in ("id", "pid", "thread") if k in reply}
             return [{**head, **item} for item in items]
-        _READ_BATCH_BRIDGE[key] = False
+        _remember_batch(session, False)
     return None
 
 
@@ -292,6 +303,24 @@ def _resolve_active_project(session: MailboxSession) -> Project:
     return project
 
 
+def _bridge_capabilities(status: dict) -> frozenset[str]:
+    """Read actual operations and strictly advertised wire extensions on both paths."""
+    ops = status.get("diagnostic_operations")
+    if not isinstance(ops, list):
+        return frozenset()
+    extensions = {"audio_duplicate_batch_v2": "duplicate_audio_event",
+                  "audio_large_geometry": "inspect_audio_event_geometry",
+                  "audio_import_track_ref": "import_wav_to_track_headless"}
+    caps = {op for op in ops if isinstance(op, str) and op not in extensions}
+    # D91 ships both guarded import by ref and dynamic graph capture, but no large duplicate parser.
+    for flag, operation in extensions.items():
+        legacy = (status.get("build_id") == "bc038de974a91478" and flag not in status
+                  and flag in {"audio_large_geometry", "audio_import_track_ref"})
+        if operation in caps and (status.get(flag) is True or legacy):
+            caps.add(flag)
+    return frozenset(caps)
+
+
 def _census(session: MailboxSession, *, diagnostics: bool = False) -> tuple[dict, dict, Project | None]:
     # A previously prefetched gate must not be paired with a new status, including on legacy bridges.
     with batch_scope.fresh_reads():
@@ -300,16 +329,14 @@ def _census(session: MailboxSession, *, diagnostics: bool = False) -> tuple[dict
             frames = _read_frames(session, ["status", _GATE])
             if frames is None:
                 status = session.call("status") if diagnostics else read_bridge_status(session)
-                ops = status.get("diagnostic_operations")
-                _READ_BATCH_BRIDGE[_bridge_key(session)] = isinstance(ops, list) and "read_batch" in ops
+                _remember_batch(session, "read_batch" in _bridge_capabilities(status))
                 gate = session.call(_GATE) if diagnostics else checked(session, _GATE)
             else:
                 status, gate = frames
             if diagnostics or frames is not None:
                 read_bridge_status(session, status)
                 require_ok(gate, _GATE, writes=False)
-            ops = status.get("diagnostic_operations")
-            caps = frozenset(op for op in ops if isinstance(op, str)) if isinstance(ops, list) else frozenset()
+            caps = _bridge_capabilities(status)
             if any(k in status and status[k] != gate.get(k) for k in ("pid", "thread")):
                 raise BridgeError("Cubase changed during the active project read.")
             project = _project_from_gate(gate, status["build_id"], caps)

@@ -100,3 +100,4 @@ plugin-parameters-batch-set.inc|after,canonical,s|build 55 (item 4b): entries ar
 overview-track-pages.inc|-|Traversal uses vectors of observed nodes and bookmarks; rebuild checks every bookmark owner and previous child before advancing.
 mixer-routing-assignment-operation.inc|journalPath,key,route,path|Menu indices are stored in a vector. scanf limits route[8] to 7 and path[384] to 383 (64 five-digit path elements and 63 dots). key is one bounded send label. journalPath uses swprintf_s, independent of choice count.
 strip_cached_menu_reader.hpp|b,bytes|Routing items and paths are vectors. The instruction samples b and bytes are constant size reads with fixed field offsets. Label payload uses a separately bounded vector. Other menu profiles unchanged.
+p0_audio_event_duplicate_core.hpp|-|D92 duplicate positions are a std::vector; common wire and request ceilings. No fixed arrays indexed by number of positions.

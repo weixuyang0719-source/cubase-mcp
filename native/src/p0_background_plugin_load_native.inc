@@ -123,21 +123,17 @@ static bool sameActiveProject(const Request& request) {
 }
 
 static bool synthSlot(const Request& request, const Snapshot& observation, uintptr_t image,
-                      uintptr_t& owner, uintptr_t& device) {
+                      uintptr_t& owner, uintptr_t& device, project_track_tree::TrackRoute& route) {
     Ref project(currentProjectOwned());
     if (!project || uintptr_t(project.get()) != request.scope.root) return false;
-    auto tree = project_track_tree::capture(project.get(), true);
-    if (!tree.complete) return false;
     uintptr_t primary = 0;
-    unsigned matches = 0;
-    for (const auto& node : tree.nodes) {
-        if (node.id == request.trackRef && node.track && node.type.verified &&
-            !strcmp(node.type.type->kind, "native_instrument_track_event")) {
-            ++matches;
-            primary = node.type.primary;
-        }
+    if (!route.current(project.get()) || !route.instrument(request.trackRef, primary)) {
+        if (route.faulted) return false;
+        // A native replacement can rename or move the track. Start over from the
+        // live project, require the same unique ID and match its mixer identity below.
+        if (!route.bind(project_track_tree::captureOwners(project.get()), request.trackRef) ||
+            !route.instrument(request.trackRef, primary)) return false;
     }
-    if (matches != 1 || !primary) return false;
     vst_instrument_routing::Instrument receiver;
     auto read = [](uintptr_t address, void* output, size_t size) { return nativeWindowContextRead(address, output, size); };
     std::string error;
@@ -149,7 +145,7 @@ static bool synthSlot(const Request& request, const Snapshot& observation, uintp
     return owner != 0;
 }
 
-static bool capture(void* channels, const Request& request, Snapshot& out, const char*& error) {
+static bool capture(void* channels, const Request& request, Snapshot& out, const char*& error, project_track_tree::TrackRoute& route) {
     error = "same_active_PID_root_and_scope_required";
     if (!sameActiveProject(request)) return false;
     const auto image = uintptr_t(GetModuleHandleW(nullptr));
@@ -162,7 +158,7 @@ static bool capture(void* channels, const Request& request, Snapshot& out, const
     error = "exact_SetFx_Insert_or_Synth_receiver_required";
     const bool instrument = request.kind == TargetKind::Instrument;
     if (instrument) {
-        if (!synthSlot(request, out, image, out.slotOwner, out.device)) return false;
+        if (!synthSlot(request, out, image, out.slotOwner, out.device, route)) return false;
         out.parameter.reset(parameter(out.channel, "effectType"));
         if (out.device) out.instance.reset(pluginStandardIdentity((BridgeUnknown*)out.device));
     } else {
@@ -405,8 +401,9 @@ static void runClear(FILE* file, void* channels, unsigned long long id, const Re
         emitClear(file, request, nullptr, nullptr, "nonzero_expected_class_id_required", false, false, false, false, false);
         return;
     }
+    project_track_tree::TrackRoute route;
     Snapshot before;
-    if (!capture(channels, request, before, error)) {
+    if (!capture(channels, request, before, error, route)) {
         emitClear(file, request, nullptr, nullptr, error, false, false, false, false, false);
         return;
     }
@@ -435,7 +432,7 @@ static void runClear(FILE* file, void* channels, unsigned long long id, const Re
         return;
     }
     Snapshot confirmed;
-    if (!capture(channels, request, confirmed, error) || !before.sameState(confirmed) || owned() ||
+    if (!capture(channels, request, confirmed, error, route) || !before.sameState(confirmed) || owned() ||
         !pendingOnly(0) || !p0_insert_slots::notRecording() || foreground != GetForegroundWindow()) {
         emitClear(file, request, &before, nullptr, "SetFx_slot_transport_or_foreground_changed_before_clear",
                   false, false, false, false, false);
@@ -458,7 +455,7 @@ static void runClear(FILE* file, void* channels, unsigned long long id, const Re
     }
 
     Snapshot after;
-    const bool stable = capture(channels, request, after, error) && before.sameSlot(after);
+    const bool stable = capture(channels, request, after, error, route) && before.sameSlot(after);
     const bool verified = stable && !returned && after.empty && !after.device && !after.instance;
     const auto afterFocus = GetForegroundWindow();
     const bool focusSame = foreground == afterFocus;
@@ -584,8 +581,9 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
         return;
     }
 
+    project_track_tree::TrackRoute route;
     Snapshot before;
-    if (!capture(channels, request, before, error)) { emit(file, request, nullptr, error); return; }
+    if (!capture(channels, request, before, error, route)) { emit(file, request, nullptr, error); return; }
     NativePluginUID wanted{};
     if (loading) {
         if (!parsePluginCID(request.scope.cid, &wanted) || !categoryAccepts(before, wanted)) {
@@ -609,7 +607,7 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
                 return;
             }
             Snapshot confirmed;
-            if (!capture(channels, request, confirmed, error) || !before.sameState(confirmed) || pendingSerial() != receipt) {
+            if (!capture(channels, request, confirmed, error, route) || !before.sameState(confirmed) || pendingSerial() != receipt) {
                 emit(file, request, nullptr, "SetFx_target_changed_during_settlement");
                 return;
             }
@@ -634,7 +632,7 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
         return;
     }
     Snapshot confirmed;
-    if (!capture(channels, request, confirmed, error) || !before.sameState(confirmed) ||
+    if (!capture(channels, request, confirmed, error, route) || !before.sameState(confirmed) ||
         !pendingOnly(loading ? 0 : receipt) || !p0_insert_slots::notRecording() || foreground != GetForegroundWindow()) {
         emit(file, request, nullptr, "SetFx_slot_transport_or_foreground_changed_before_submit");
         return;
@@ -655,7 +653,7 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
     const auto returned = submit(confirmed.slotOwner, loading ? wanted : empty, !loading || record->replaced);
 
     Snapshot after;
-    bool stable = capture(channels, request, after, error) && record->original.sameSlot(after);
+    bool stable = capture(channels, request, after, error, route) && record->original.sameSlot(after);
     const bool ownInstance = stable && loading && returned && returned == after.device && after.instance &&
                              pluginUIDEqual(after.cid, wanted);
     if (ownInstance && record->loadedCode.acquire(after.instance.get())) {
@@ -669,7 +667,7 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
         switchSlotOn(slotPowerParameter(after.slotOwner));
         powerSubmitted = true;
         Snapshot powered;
-        stable = capture(channels, request, powered, error) && record->original.sameSlot(powered) && matchesLoaded(*record, powered);
+        stable = capture(channels, request, powered, error, route) && record->original.sameSlot(powered) && matchesLoaded(*record, powered);
         if (stable) after = std::move(powered);
     }
     const bool powerSettled = p0_background_plugin_load_power::settled(loading, verified, after.power());

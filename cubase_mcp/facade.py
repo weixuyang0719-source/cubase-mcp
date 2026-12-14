@@ -39,7 +39,7 @@ from .adapters.audio_event_ops import (
     edit_audio_event,
     edit_audio_event_fades,
     edit_audio_events_many,
-    MAX_POSITIONS_PER_EXCHANGE,
+    duplicate_batch_size,
     edit_audio_event_properties,
     explain_audio_edit_refusal,
     read_audio_event,
@@ -220,7 +220,7 @@ from .adapters.wav_verify_ops import TerminalSignal, WavBaselineStore, inspect_w
 from .core import transaction as _txn
 from .core import cooperation as _cooperation
 from .core import resource_pressure as _pressure
-from .core.arrangement import read_arrangement
+from .core.arrangement import read_arrangement, read_audio_starts
 from .core.audio_import import import_local_wav
 from .core.automation import (
     AutomationPointEdit,
@@ -4813,8 +4813,8 @@ class CubaseStudio:
 
         The group keeps its internal timing: the earliest event is the anchor; with repeat, every copy of the group is
         one step later (from the group's own start, or from `position` for the first copy); with a position list, the
-        group is copied to each listed position (anchor there). Each event's copies go as its own native set (16 copies
-        per exchange, one transaction beyond 16); the tool call folds them into ONE Undo step."""
+        group is copied to each listed position (anchor there). Each event's copies go as its own native set (the
+        page size follows bridge capabilities); the tool call folds them into ONE Undo step."""
         if repeat is None and position is None:
             raise ValueError("Duplicating several events needs repeat={'every': ..., 'count' or 'until'} or a "
                              "position list (the group is copied to each position).")
@@ -4874,6 +4874,7 @@ class CubaseStudio:
             "created": created, "read_back": sum(r.get("read_back") or 0 for r in results),
             "per_event": [{"source_event_id": r.get("source_event_id"), "created": r.get("created"),
                            "first": r.get("first"), "last": r.get("last"), "status": r.get("status"),
+                           **{k: r[k] for k in ("duplicate_timing_ms", "duplicate_pages") if k in r},
                            **({"error": r["error"]} if r.get("error") else {})} for r in results],
             "new_event_ids": [c["event_id"] for r in results for c in r.get("copies") or []],
             "undo_steps": 1 if created else 0,
@@ -4882,6 +4883,13 @@ class CubaseStudio:
             out["note"] = group_note
         if status != "applied":
             out["not_run_events"] = [f"{project.id}.{m[1]}" for m in members[len(results):]]
+            last = results[-1]
+            if last.get("result_unknown") or last.get("readback_error"):
+                out.update(status="incomplete", automatic_retry_allowed=False, undo_steps=None, last_event=last,
+                           error=last.get("error"))
+                if last.get("result_unknown"):
+                    out.update(result_unknown=True, request_id=last.get("request_id"))
+                return out
             out["error"] = (f"Stopped at event {len(results)} of {len(members)}: "
                             f"{results[-1].get('error') or results[-1].get('status')}. The copies listed in per_event "
                             "exist; one Undo removes everything this call made.")
@@ -4936,24 +4944,22 @@ class CubaseStudio:
                               secs: list[float] | None = None) -> dict:
         """Several copies of one Audio event in one call (a position list, or a repeat spec).
 
-        Build 32: up to 16 copies per native exchange (one Submit, one Cubase undo step); more are sent in chunks of
-        16. The first chunk that fails stops the call, and the result says exactly how many copies exist (independent
+        One native submission per page, with the legacy size on bridges without duplicate batch v2.
+        The first chunk that fails stops the call, and the result says exactly how many copies exist (independent
         re-read of the track), never that the whole request applied. Blind d6: a position list together with repeat
         starts one repeat series at each listed position."""
         grid, tempo = read_grid_and_tempo(session, project)
         axis = TimeAxis(grid, tempo)
         if secs is None and isinstance(position, list) and repeat is not None:
-            source = read_audio_event(session, project, path, ref, details=False)
-            secs = self._group_anchor_seconds(session, project, grid, tempo, float(source["project_start_seconds"]),
-                                              position, repeat)
+            # A supplied anchor never uses the source start. Its edit token is read just before the write.
+            secs = self._group_anchor_seconds(session, project, grid, tempo, 0.0, position, repeat)
         if secs is not None:
             secs = list(secs)
         elif repeat is not None:
-            source = read_audio_event(session, project, path, ref, details=False)
-            src_sec = float(source["project_start_seconds"])
             step = parse_length(repeat.every)
             if position is None:
-                first_sec, skip = src_sec, True
+                source = read_audio_event(session, project, path, ref, details=False)
+                first_sec, skip = float(source["project_start_seconds"]), True
             else:
                 first_sec, skip = self._position_seconds(session, project, position, grid), False
             until_sec = self._position_seconds(session, project, repeat.until, grid) if repeat.until is not None else None
@@ -4987,11 +4993,24 @@ class CubaseStudio:
         carried: list = []
         overlaps: list[str] = []
         retries: list[dict] = []
-        # Pass 4: on a bridge with transactions, more than 16 copies go as ONE transaction (one History entry).
+        timings = []
+        seen_ids: set[str] = set()
+
+        def uncertain(exc):
+            return {"status": "incomplete", "result_unknown": True, "error": str(exc),
+                    "request_id": getattr(exc, "request_id", None), "pending_batch": getattr(exc, "pending_batch", None)}
+
+        def safe_refusal(result):
+            return (not result.get("result_unknown") and not result.get("pending_batch")
+                    and (result.get("status") == "refused" or result.get("rolled_back")
+                         or result.get("outcome") == "not_submitted"))
+
+        # Multiple pages share one transaction when supported. Never send a large page to a legacy parser.
+        size = duplicate_batch_size(project)
         caps = set(getattr(session, "capabilities", ()) or ())
-        one_txn = (requested > MAX_POSITIONS_PER_EXCHANGE and "transaction" in caps and _txn.current() is not None
+        one_txn = (requested > size and "transaction" in caps and _txn.current() is not None
                    and _txn.writes_deferrable(bool({"transaction_receipt", "retain_transaction"} & caps)))
-        chunks = [secs[i:i + MAX_POSITIONS_PER_EXCHANGE] for i in range(0, requested, MAX_POSITIONS_PER_EXCHANGE)]
+        chunks = [secs[i:i + size] for i in range(0, requested, size)]
         prepared: list[dict] | None = None
         if one_txn:
             try:
@@ -4999,14 +5018,15 @@ class CubaseStudio:
                             duplicate_audio_event_chunks(session, project, path, ref, chunks, checkpoint)]
                 exchanges = 1
             except Exception as exc:  # noqa: BLE001
-                prepared = [{"status": "not_attempted", "error": str(exc)}]
+                prepared = [uncertain(exc)]
             if (prepared and any(r.get("rolled_back") for r in prepared)
-                    and not any(r.get("ran_alone") for r in prepared)):
+                    and not any(r.get("ran_alone") or r.get("result_unknown") or r.get("pending_batch")
+                                for r in prepared)):
                 # The one-transaction form rolled back whole because Cubase could not verify a copy (e.g. one that
                 # starts where another event starts); nothing changed, so send the chunks one by one, where each
                 # unverified chunk can be settled by reading the track back.
                 prepared, exchanges = None, 0
-        for k, first in enumerate(range(0, requested, MAX_POSITIONS_PER_EXCHANGE)):
+        for k, first in enumerate(range(0, requested, size)):
             chunk = chunks[k]
             try:
                 if prepared is not None:
@@ -5017,10 +5037,10 @@ class CubaseStudio:
                     exchanges += 1
                     res = self._duplicate_or_split_once(session, project, path, ref, "duplicate", chunk, checkpoint)
             except Exception as exc:  # noqa: BLE001 - stop and report what exists (also on cancellation)
-                res = {"status": "not_attempted" if not created else "stopped", "error": str(exc)}
+                res = uncertain(exc)
             ids = res.get("new_event_ids") or ([res.get("new_event_id")] if len(chunk) == 1 else [])
             if created and (res.get("status") != "applied" or len(ids) != len(chunk) or not all(ids)) \
-                    and res.get("status") in ("refused", "incomplete", "not_attempted", "stopped") \
+                    and safe_refusal(res) \
                     and not res.get("new_event_ids") and not res.get("new_event_id"):
                 # DeepSeek d4: a later chunk refused with nothing of it made (e.g. the previous chunk's receipt was
                 # still pending). Finish the call: send this chunk once more on its own, after the earlier ones
@@ -5032,22 +5052,30 @@ class CubaseStudio:
                     exchanges += 1
                     res = self._duplicate_or_split_once(session, project, path, ref, "duplicate", chunk, checkpoint)
                 except Exception as exc:  # noqa: BLE001
-                    res = {"status": "stopped", "error": str(exc)}
+                    res = uncertain(exc)
                 res["retried_after"] = retried_from
                 retries.append({"copy_index": first + 1, **retried_from, "retry_status": res.get("status")})
                 ids = res.get("new_event_ids") or ([res.get("new_event_id")] if len(chunk) == 1 else [])
-            if res.get("status") != "applied" or len(ids) != len(chunk) or not all(ids):
+            if isinstance(res.get("duplicate_timing_ms"), dict):
+                timings.append({"first_copy": first + 1, "duplicate_timing_ms": res["duplicate_timing_ms"]})
+            if (res.get("status") != "applied" or len(ids) != len(chunk) or not all(ids)
+                    or len(set(ids)) != len(ids) or not seen_ids.isdisjoint(ids)
+                    or f"{project.id}.{ref}" in ids):
                 stopped = {"copy_index": first + 1, "seconds": round(chunk[0], 6), "status": res.get("status"),
                            "error": res.get("user_message") or res.get("error") or "Cubase did not verify these copies.",
                            "request_id": res.get("request_id")}
+                if not safe_refusal(res):
+                    stopped.update(result_unknown=True, reported_event_ids=[i for i in ids if i],
+                                   pending_batch=res.get("pending_batch"))
                 break
+            seen_ids.update(ids)
             created += [{"event_id": i, "seconds": s, "request_id": res.get("request_id")} for i, s in zip(ids, chunk)]
             got = res.get("carried")
             carried += got if isinstance(got, list) else [got]
             overlaps += [o for o in res.get("overlaps") or [] if o not in overlaps]
         alone = bool(retries) or any(r.get("ran_alone") for r in prepared or [])
         undone_copies = None
-        if stopped is not None and created:
+        if stopped is not None and created and not stopped.get("result_unknown"):
             # DeepSeek d4: never strand part of a request. The copies this call made are removed again (one delete),
             # so the call is all-or-nothing; if that fails too, the result names every copy that remains.
             try:
@@ -5065,7 +5093,15 @@ class CubaseStudio:
                 undone_copies = {"status": "failed", "error": str(exc)}
         # Independent read-back: the track's events as Cubase lists them now.
         track_id = f"{project.id}.{node.get('parent_event_ref')}"
-        found = self._track_audio_starts(session, project, track_id)
+        found, readback_error = {}, None
+        if created and not (stopped and stopped.get("result_unknown")):
+            try:
+                if "inspect_audio_event_geometry" in caps or "audio_duplicate_batch_v2" in caps:
+                    found = read_audio_starts(session, project, track_id, seen_ids)
+                else:
+                    found = self._track_audio_starts(session, project, track_id)
+            except Exception as exc:  # noqa: BLE001 - already written; keep IDs and never replay the edit
+                readback_error = str(exc)
         rows = []
         for c in created:
             got = found.get(c["event_id"])
@@ -5079,11 +5115,19 @@ class CubaseStudio:
             "status": "applied" if stopped is None and read_back == requested else ("incomplete" if created else "refused"),
             "source_event_id": f"{project.id}.{ref}", "requested_copies": requested, "created": len(created),
             "read_back": read_back, "copies": rows,
-            # Build 32: up to 16 copies per native exchange = one Cubase undo step each.
+            # Each standalone page is a native undo step, grouped pages share one.
             "undo_steps": ((1 if created else 0) if one_txn and not alone
-                           else -(-len(created) // MAX_POSITIONS_PER_EXCHANGE)),
+                           else -(-len(created) // size)),
             "native_exchanges": exchanges,
         }
+        if readback_error is not None:
+            out.update(status="incomplete", readback_error=readback_error, automatic_retry_allowed=False)
+        if timings:
+            # Only stages measured by native duplicate, not RPC latency or the independent second observation.
+            if len(chunks) == 1:
+                out["duplicate_timing_ms"] = timings[0]["duplicate_timing_ms"]
+            else:
+                out["duplicate_pages"] = timings
         if retries:
             out["chunks_retried"] = retries
         if undone_copies is not None:
@@ -5096,7 +5140,13 @@ class CubaseStudio:
             out["first"], out["last"] = rows[0].get("start_position") or rows[0]["start_seconds"], rows[-1].get("start_position") or rows[-1]["start_seconds"]
         if stopped is not None:
             out["stopped_at"] = stopped
-            if created:
+            if stopped.get("result_unknown"):
+                out.update(status="incomplete", result_unknown=True, automatic_retry_allowed=False,
+                           request_id=stopped.get("request_id"), undo_steps=None,
+                           error=f"Unconfirmed copy {stopped['copy_index']}: {stopped['error']} Inspect before retrying.")
+                if stopped.get("pending_batch"):
+                    out["pending_batch"] = stopped["pending_batch"]
+            elif created:
                 out["error"] = (f"Stopped at copy {stopped['copy_index']} of {requested}: {stopped['error']} "
                                 f"{len(created)} copies were made and remain (removing them again failed: "
                                 f"{(undone_copies or {}).get('error') or (undone_copies or {}).get('status')}; remove "
@@ -5130,16 +5180,8 @@ class CubaseStudio:
 
     @staticmethod
     def _track_audio_starts(session: MailboxSession, project: Project, track_id: str) -> dict[str, float]:
-        """event id -> project start seconds for every Audio event directly on the track (paged arrangement read)."""
-        out: dict[str, float] = {}
-        offset: int | None = 0
-        while offset is not None:
-            page = read_arrangement(session, project, [track_id], offset, 64)
-            for item in page["items"]:
-                if item.get("kind") == "audio_event" and type(item.get("project_start_seconds")) in (int, float):
-                    out[item["id"]] = float(item["project_start_seconds"])
-            offset = page.get("next_offset")
-        return out
+        """Verified project starts for direct Audio children, observed on one fresh tree."""
+        return read_audio_starts(session, project, track_id)
 
     def audio_events_delete(self, events: list[str], *, checkpoint: Callable[[], None] | None = None) -> dict:
         """Delete audio events by IDs or unique names."""
@@ -7244,7 +7286,10 @@ class CubaseStudio:
                 out["inserts"] = read_insert_slots(session, project, ch_id)
             if kind in ("instruments", "both"):
                 try:
-                    out["instruments"] = read_instrument_slots(session, project, ch_id)
+                    if ch_id is None and _removal.enabled(session):
+                        out["instruments"] = read_instrument_slots(session, project, read_windows=_removal.windows)
+                    else:
+                        out["instruments"] = read_instrument_slots(session, project, ch_id)
                 except BridgeError as exc:
                     if kind == "instruments":
                         raise
@@ -7729,7 +7774,18 @@ class CubaseStudio:
                 return cand, rows
         inst_refs = [n["event_ref"] for n in tree
                      if n.get("native_class_family") == "native_instrument_track_event" and isinstance(n.get("event_ref"), str)]
-        resolved = self._resolve_track_channels_batch(session, project, inst_refs)
+        # A mixer ID can be bound to multiple differently named project tracks.
+        # Only a name the caller explicitly supplied can disambiguate a track.
+        # Never infer a requested track name from the mixer or its name cache.
+        named = channel != ch_id and not _MIXER_CHANNEL_ID.fullmatch(channel) and channel not in _CHANNEL_ID_REMAP
+        with _batch_scope.fresh_reads():
+            if named:
+                candidates = [n["event_ref"] for n in tree
+                              if n.get("native_class_family") == "native_instrument_track_event"
+                              and isinstance(n.get("event_ref"), str) and n.get("name") == channel]
+                if len(candidates) == 1 and resolve_track_mixer_channel_id(session, project, candidates[0]) == ch_id:
+                    return candidates[0], rows
+            resolved = _removal.channel_ids(session, project, inst_refs)
         matching = [ref for ref in inst_refs if resolved.get(ref) == ch_id]
         if len(matching) != 1:
             raise BridgeError("Cubase could not verify a unique Instrument track bound to this mixer channel for silent loading.")
@@ -8005,10 +8061,32 @@ class CubaseStudio:
     ) -> dict:
         with self.mailbox.session() as session:
             project = active_project(session)
-            plugin_id, refreshed = self._current_plugin_id(session, project, plugin_id)
+            # Each page checks project, channel, slot, node AND controller. For
+            # an exact registered ID that is stronger evidence than first asking
+            # for every mixer channel. Keep the original repair path on failure.
+            parsed = _PLUGIN_ID_RE.fullmatch(plugin_id or "")
+            direct = (parsed and plugin_id in _PLUGIN_REGISTRY and plugin_id not in _PLUGIN_ID_ALIAS
+                      and parsed["ch"] not in _CHANNEL_ID_REMAP and parsed["ch"].startswith(f"{project.id}."))
+            plugin_id, refreshed = (plugin_id, None) if direct else self._current_plugin_id(session, project, plugin_id)
+            sample = []
+
+            def search():
+                sample.clear()
+                return dict(search_plugin_parameters(session, project, plugin_id, query=query,
+                            automatable_only=automatable_only, include_hidden=include_hidden,
+                            offset=offset, limit=limit, title_sample=sample))
+
             try:
-                out = dict(search_plugin_parameters(session, project, plugin_id, query=query, automatable_only=automatable_only,
-                                                    include_hidden=include_hidden, offset=offset, limit=limit))
+                try:
+                    out = search()
+                except BridgeError:
+                    if not direct:
+                        raise
+                    current_id, refreshed = self._current_plugin_id(session, project, plugin_id)
+                    if current_id == plugin_id:
+                        raise
+                    plugin_id = current_id
+                    out = search()
             except BridgeError as exc:
                 # Blind r32: a plugin_id whose last part was guessed. Same instance in that slot -> answer for it.
                 # Deploy 33: any failure - the same instance is also looked for in other slots / a re-issued channel.
@@ -8019,9 +8097,8 @@ class CubaseStudio:
                 refreshed = {**(refreshed or {}), "plugin_id_resolved": {
                     "requested": plugin_id, "used": same, "reason": "same plug-in instance (found by its identity)"}}
                 plugin_id = same
-                out = dict(search_plugin_parameters(session, project, plugin_id, query=query, automatable_only=automatable_only,
-                                                    include_hidden=include_hidden, offset=offset, limit=limit))
-            titles = [str(p.get("title") or "") for p in out.get("parameters") or []]
+                out = search()
+            titles = [str(p.get("title") or "") for p in out.get("parameters") or []] or sample
             if not titles:
                 try:
                     peek = search_plugin_parameters(session, project, plugin_id, query="", automatable_only=False,
@@ -8049,6 +8126,7 @@ class CubaseStudio:
             project = active_project(session)
             plugin_id, refreshed = self._current_plugin_id(session, project, plugin_id)
             from .adapters.plugin_ops import _published_parameters
+            listing = None
             if any(isinstance(_parameter_ref(p.parameter_id), str) for p in parameters):
                 # Deploy 28 (blind r36c): parameters may be named; the full listing resolves names to ids.
                 listing = _published_parameters(session, project, plugin_id, None)
@@ -8069,7 +8147,7 @@ class CubaseStudio:
             # Deploy 33 (sweep): no parameter listing before the write - Cubase refuses an unknown or read-only id
             # itself before writing it. Kept (owner decision): a parameter whose lane has points while Read is on is not
             # written statically ("automation curve has priority, ask the user").
-            conflicts = self._plugin_automation_conflicts(session, project, plugin_id, wanted, None)
+            conflicts = self._plugin_automation_conflicts(session, project, plugin_id, wanted, listing)
             if conflicts:
                 return {**_automation_priority_answer(conflicts), **(refreshed or {})}
             try:
@@ -8537,8 +8615,8 @@ class CubaseStudio:
                                      parameter_ids: list[int], published: dict | None = None) -> list[dict]:
         """Requested parameters whose plugin lane holds points while the plugin's track has Read on.
 
-        Costs one Read-switch read; only with Read on, the lane rows of the requested parameters (one short request
-        each when their SDK index is known from `published`), else one paged lane inventory of the plugin."""
+        With Read on, query the requested SDK indices in adjacent runs when known,
+        else fall back to the paged lane inventory of this plugin."""
         if not project.supports("inspect_plugin_automation_lanes"):
             return []
         try:
@@ -9489,6 +9567,7 @@ class CubaseStudio:
                     checkpoint=checkpoint,
                     profile=prof,
                     keep_browser_open=keep_browser_open,
+                    slot=slot if slot.get("state") == "loaded" else None,
                 )
                 out["preset_path"] = str(src_path.resolve())
                 out["preset_name"] = src_path.stem
@@ -9561,11 +9640,15 @@ class CubaseStudio:
             out["cleanup_error"] = str(exc)
 
     def _load_by_browser(self, track: str, name: str, *, foreground: str = "auto", checkpoint=None,
-                         profile: dict | None = None, keep_browser_open: bool = False) -> dict:
+                         profile: dict | None = None, keep_browser_open: bool = False,
+                         slot: dict | None = None) -> dict:
         """Deploy 30: type name into the track instrument's own preset browser and load the first result."""
         from .adapters.plugin_browser import load_by_browser, profile_for, why_not_profiled
-        project, native, track_ref, cid = self._drop_target(track)
-        slot = ((self.plugins_read_slots(channel=track, kind="instruments").get("instruments") or {}).get("slots") or [{}])[0]
+        # One snapshot per target resolution. A preceding instrument load
+        # invalidates it and the caller passes None to obtain a new one.
+        if slot is None:
+            slot = ((self.plugins_read_slots(channel=track, kind="instruments").get("instruments") or {}).get("slots") or [{}])[0]
+        project, native, track_ref, cid = self._drop_target(track, slot=slot)
         if slot.get("state") != "loaded":
             return {"status": "not_loadable", "written": False, "route": "plugin_browser", "track": track,
                     "why_not": "The track has no instrument loaded; load one with plugin_load first."}
@@ -9621,7 +9704,8 @@ class CubaseStudio:
                 if previous:
                     out["replaced_instrument"] = previous | {"settings_kept": False}
             res = self._load_by_browser(track, query_for(profile, sound["name"]), foreground=foreground,
-                                        checkpoint=checkpoint, profile=profile, keep_browser_open=keep_browser_open)
+                                        checkpoint=checkpoint, profile=profile, keep_browser_open=keep_browser_open,
+                                        slot=slot if slot.get("state") == "loaded" and current == cid else None)
         except (BridgeError, ValueError, OSError) as exc:
             res = {"status": "failed", "error": str(exc)}
             if isinstance(exc, BridgeError) and getattr(exc, "outcome", None) == "unknown":
@@ -9748,9 +9832,10 @@ class CubaseStudio:
                                                keep_browser_open=keep_browser_open)
         return self._load_sound_preset(sound, public, track, checkpoint)
 
-    def _drop_target(self, track: str) -> tuple[Project, str, str, str]:
+    def _drop_target(self, track: str, *, slot: dict | None = None) -> tuple[Project, str, str, str]:
         """(project, native track id, track_ref, instrument class) of an Instrument track's Synth slot."""
-        slot = ((self.plugins_read_slots(channel=track, kind="instruments").get("instruments") or {}).get("slots") or [{}])[0]
+        if slot is None:
+            slot = ((self.plugins_read_slots(channel=track, kind="instruments").get("instruments") or {}).get("slots") or [{}])[0]
         with self.mailbox.session() as session:
             project = active_project(session)
             rows = checked(session, f"{TRACK_ROWS}:{project.wire}")
@@ -10181,9 +10266,9 @@ class CubaseStudio:
         conflicts: list[dict] = []
         if not wanted or not project.supports("inspect_channel_automation_lane"):
             return conflicts
-        for ch_id, label, key in wanted:
+        for view, (ch_id, label, key) in _removal.channel_lane_reads(session, project, wanted):
             try:
-                lane = read_channel_automation_lane(session, project, ch_id, key, include_preview=False)
+                lane = read_channel_automation_lane(view, project, ch_id, key, include_preview=False)
             except BridgeError:
                 continue
             points = lane.get("points") or []
@@ -11494,7 +11579,7 @@ class CubaseStudio:
         Deploy 28 (blind r36c): Cubase's headless import never converts (it refuses the convert flags and any rate but
         the project's, before writing). A file in another rate or encoding is converted here into the project's Audio
         folder (24-bit PCM, project rate) and that copy is imported; the result says so. No track -> a new Audio track
-        named after the file is created (and removed again if the import fails)."""
+        named after the file is created (and removed again on a confirmed pre-import refusal)."""
         if media_id is None and source_path is None:
             raise ValueError("Provide either media_id (from media_search) or source_path (absolute local .wav path).")
         if source_path is None and isinstance(media_id, str) and not media_id.strip().startswith("wav-"):
@@ -11511,11 +11596,25 @@ class CubaseStudio:
                                                 checkpoint=checkpoint)
         finally:
             if created:
-                if out.get("status") == "imported":
+                if out.get("status") == "imported" or not self._wav_refused_before_attach(out):
                     out["created_track"] = created
                 else:
                     self._drop_created_track(created, out)
         return out
+
+    @staticmethod
+    def _wav_refused_before_attach(result: dict) -> bool:
+        # Preserve a converted Pool dependency and the track even when only the retain reply was lost.
+        if any(result.get(k) for k in ("event_id", "submitted", "pool_attachment_attempted",
+                                      "project_audio_copy_created", "pending_batch", "result_unknown",
+                                      "pool_clip_retained", "reconcile_operation", "effect_verified")):
+            return False
+        if result.get("receipt_id") and not result.get("receipt_released"):
+            return False
+        if result.get("outcome") == "unknown":
+            return False
+        return ((result.get("submitted") is False and result.get("pool_attachment_attempted") is False)
+                or result.get("error") == "WAV_sample_rate_differs_from_active_project_and_conversion_not_supported")
 
     _CONVERTIBLE = re.compile(r"(?i)(-bit samples|format code|WAVE_FORMAT_EXTENSIBLE|non-16-byte fmt)")
 
@@ -11539,7 +11638,7 @@ class CubaseStudio:
                 res["conversion"] = "not needed: the file already has the project's sample rate and a 16/24-bit PCM encoding"
             return res
         err = str(res.get("error") or "")
-        if reason is None and "sample_rate_differs" in err:
+        if reason is None and "sample_rate_differs" in err and self._wav_refused_before_attach(res):
             reason = "sample_rate"
         if reason is None:
             return res
@@ -11569,8 +11668,9 @@ class CubaseStudio:
                 return {**first, "error": f"{first.get('error')} Converting it failed: {exc}. Nothing was imported."}
             try:
                 res = once(conv["file"], False)
-            except (ValueError, BridgeError) as exc:
-                res = {"status": "incomplete", "error": str(exc)}
+            except (ValueError, BridgeError, ModalDialogUp) as exc:
+                res = {"status": "incomplete", "error": str(exc), "result_unknown": True,
+                       "request_id": getattr(exc, "request_id", None), "pending_batch": getattr(exc, "pending_batch", None)}
             if res.get("status") == "imported":
                 res["converted"] = {"reason": "the file's sample rate differs from the project's" if reason == "sample_rate"
                                     else "Cubase imports only 16/24-bit PCM WAVs", **conv,
@@ -11579,11 +11679,13 @@ class CubaseStudio:
                                f"{conv['from']['format']} -> {rate} Hz 24-bit PCM) saved in the project's Audio folder.")
                 return res
             refused = "sample_rate_differs" in str(res.get("error"))
-            if refused or res.get("status") != "imported":
-                Path(conv["file"]).unlink(missing_ok=True)
             trials.append({"rate": rate, "error": res.get("error")})
+            if not self._wav_refused_before_attach(res):
+                return {**res, "status": "incomplete", "converted": conv, "conversion_trials": trials,
+                        "conversion_file_preserved": True, "automatic_retry_allowed": False}
+            Path(conv["file"]).unlink(missing_ok=True)
             if not refused:
-                break
+                return {**res, "status": "incomplete", "conversion_trials": trials}
         return {**first, "status": "incomplete", "conversion_trials": trials,
                 "error": f"{first.get('error')} Converted copies were refused too; nothing was imported."}
 
@@ -11605,9 +11707,17 @@ class CubaseStudio:
                 if track is None:
                     raise ValueError("Headless WAV import requires an explicit Audio track ID or unique name (no selected-track fallback).")
                 resolved_path = source_path if source_path is not None else str(self._media_path(media_id))
-                rows, grid = project_track_grid(session, project, isinstance(parsed_pos, Position))
-                track_id = self._resolve_track_id(project, rows, track, allowed_families=("native_audio_track_event",))
-                track_ref = track_id[len(project.id) + 1 :]
+                # An exact current-project ID already names the native Add owner. The importer
+                # checks current root, attached Audio type and owner before any Pool/file write.
+                prefix = project.id + "."
+                direct = (track.startswith(prefix) and HEX_HANDLE.fullmatch(track[len(prefix):]) is not None
+                          and "audio_import_track_ref" in (getattr(project, "capabilities", ()) or ()))
+                if direct:
+                    track_ref, grid = track[len(prefix):], None
+                else:
+                    rows, grid = project_track_grid(session, project, isinstance(parsed_pos, Position))
+                    track_id = self._resolve_track_id(project, rows, track, allowed_families=("native_audio_track_event",))
+                    track_ref = track_id[len(prefix):]
                 snapped = None
                 if isinstance(parsed_pos, ProjectSeconds):
                     pos_sec = parsed_pos.project_seconds
@@ -11618,6 +11728,8 @@ class CubaseStudio:
                     if tempo_map is not None:
                         pos_sec, snapped = snap_seconds_to_native_tick(
                             pos_sec, tempo_map, lambda tick: map_project_ticks(session, project, (tick,))[0])
+                elif direct:
+                    pos_sec = self._position_seconds(session, project, parsed_pos, None)
                 else:
                     pos_sec = map_project_ticks(session, project, (resolve_tick(parsed_pos, grid),))[0]
                 imported = import_wav_headless(
@@ -11635,12 +11747,14 @@ class CubaseStudio:
                     imported["position_seconds_snapped_to_native_tick"] = snapped
                 if imported.get("status") == "imported":
                     from .core.channel_configuration import describe_import
-                    describe_import(session, project, imported, track_ref, resolved_path)
                     s0, s1 = imported.get("start_seconds"), imported.get("end_seconds")
-                    if type(s0) in (int, float) and type(s1) in (int, float) and math.isfinite(s0) and math.isfinite(s1):
+                    timed = (type(s0) in (int, float) and type(s1) in (int, float)
+                             and math.isfinite(s0) and math.isfinite(s1))
+                    grid_frame = describe_import(session, project, imported, track_ref, resolved_path, include_grid=timed)
+                    if timed:
                         imported["duration_seconds"] = round(float(s1) - float(s0), 6)
                         try:
-                            g_imp, t_imp = read_grid_and_tempo(session, project)
+                            g_imp, t_imp = read_grid_and_tempo(session, project, time_grid_frame=grid_frame)
                             t0 = t_imp.seconds_to_tick(float(s0))
                             t1 = t_imp.seconds_to_tick(float(s1))
                             dt = max(0, int(round(t1 - t0)))
@@ -11730,7 +11844,10 @@ class CubaseStudio:
 
     def _midi_track_sound_channel(self, name: str) -> str:
         """The mixer channel a MIDI track sounds through: the Instrument track of its current output destination."""
-        routing = self.midi_routing_read(name)
+        return self._one_midi_instrument(name, self.midi_routing_read(name))
+
+    @staticmethod
+    def _one_midi_instrument(name, routing):
         avail = {(r.get("port_ref") or r.get("destination_ref") or r.get("ref")): r
                  for r in routing.get("available_destinations") or [] if isinstance(r, dict)}
         tracks = []
@@ -12050,7 +12167,7 @@ class CubaseStudio:
             return None
         return rates.pop() if len(rates) == 1 else None
 
-    def _project_folder(self) -> Path | None:
+    def _project_folder(self, binding: dict | None = None) -> Path | None:
         """Folder of the active project's .cpr (None when unsaved/unknown)."""
         try:
             with self.mailbox.session() as session:
@@ -12060,6 +12177,8 @@ class CubaseStudio:
             return None
         if doc.get("ok") is not True or doc.get("native_path_verified") is not True or not doc.get("path"):
             return None
+        if binding is not None:
+            binding["project_id"] = project.id
         return Path(doc["path"]).parent
 
     def _track_names(self) -> list[str]:
@@ -12078,6 +12197,7 @@ class CubaseStudio:
         sample_rate: int = 48000,
         bit_depth: ExportBitDepth = "24",
         channel: str | None = None,
+        channels: list[str] | str | None = None,
         start: ProjectPositionSpec | None = None,
         end: ProjectPositionSpec | None = None,
         start_seconds: float | None = None,
@@ -12088,7 +12208,7 @@ class CubaseStudio:
         project_id: str | None = None,
         expect_sound: bool | None = None,
         track: str | None = None,
-        render_type: RenderInPlaceType = "dry",
+        render_type: RenderInPlaceType | None = None,
         mute_source_events: bool = True,
         auto_retain: bool = True,
         receipt: int | None = None,
@@ -12099,6 +12219,19 @@ class CubaseStudio:
         from .adapters.export_guard import ExportGuard, signal_report
         from .adapters.mixdown_status import observing_export, studio_observation
 
+        from .adapters import mixdown_channels as stems
+        batch_deadline = stems.deadline() if channels is not None else None
+        if channels is not None and action != "mixdown_start":
+            raise ValueError("Use channels with action='mixdown_start'.")
+        if action == "mixdown_start":
+            if sum(x is not None for x in (channels, channel, track)) > 1:
+                raise ValueError("Choose channel, track or channels=[names or IDs, ...] for this mixdown.")
+            if render_type is not None:
+                if render_type not in self._RENDER_TYPE_SIGNAL_PATH:
+                    raise ValueError("Choose a render_type from " + ", ".join(self._RENDER_TYPE_SIGNAL_PATH))
+                _signal_path = self._RENDER_TYPE_SIGNAL_PATH[render_type]
+        elif action == "render_in_place" and render_type is None:
+            render_type = "dry"
         if action == "mixdown_status":
             return studio_observation(self, project_id, status_token)
         if action in ("mixdown_start", "render_in_place"):
@@ -12117,14 +12250,23 @@ class CubaseStudio:
             if isinstance(out, dict):
                 out["track_from_channel"] = channel
             return out
-        if (action == "render_in_place" and track and not directory) or (action == "mixdown_start" and not (directory and file_stem)):
+        if (action == "render_in_place" and track and not directory) or (
+                action == "mixdown_start" and (not directory or (channels is None and track is None and not file_stem))):
             # Constraint audit: a missing folder/name is not a reason to refuse - use the project's own folder
             # (Rendered for prints, Mixdown for exports; inside the project folder, so the usual folder rule holds).
-            folder = self._project_folder()
+            binding = {}
+            folder = self._project_folder(binding) if action == "mixdown_start" else self._project_folder()
+            if binding:
+                if project_id is not None and project_id != binding["project_id"]:
+                    raise ValueError(f"Nothing was written: project_id {project_id!r} is not the active project.")
+                project_id = binding["project_id"]
             if folder is not None and not directory:
                 directory = defaults["directory"] = str(folder / ("Rendered" if action == "render_in_place" else "Mixdown"))
-                Path(directory).mkdir(exist_ok=True)
-            if action == "mixdown_start" and not file_stem:
+                # A multi-channel selection can outlive a project switch. Create its
+                # directory in the bound rendering session after validating project_id.
+                if action != "mixdown_start" or (channels is None and track is None):
+                    Path(directory).mkdir(exist_ok=True)
+            if action == "mixdown_start" and channels is None and track is None and not file_stem:
                 base = re.sub(r'[\\/:*?"<>|]+', "_", channel or (folder.name if folder else "") or "Mixdown").strip() or "Mixdown"
                 file_stem, n = base, 2
                 while directory and (Path(directory) / f"{file_stem}.wav").exists():
@@ -12133,7 +12275,7 @@ class CubaseStudio:
         if defaults:
             out = self.audio_export_render(
                 action, directory=directory, file_stem=file_stem, sample_rate=sample_rate, bit_depth=bit_depth,
-                channel=channel, start=start, end=end, start_seconds=start_seconds, length_seconds=length_seconds,
+                channel=channel, channels=channels, start=start, end=end, start_seconds=start_seconds, length_seconds=length_seconds,
                 auto_verify=auto_verify, job_id=job_id, status_token=status_token, project_id=project_id, track=track,
                 expect_sound=expect_sound,
                 render_type=render_type, mute_source_events=mute_source_events, auto_retain=auto_retain,
@@ -12191,7 +12333,7 @@ class CubaseStudio:
             if out.get("terminal") is True and pending is not None and pending.guard is not None:
                 pending.guard.finish_late(out, self, pending.project_id)
             return out
-        if project_id is not None:
+        if project_id is not None and action != "mixdown_start":
             # Blind r26: harmless when it names the active project; checked, then ignored.
             with self.mailbox.session() as session:
                 current = active_project(session).id
@@ -12206,6 +12348,9 @@ class CubaseStudio:
         rip_rate = self._project_audio_folder_rate() if action == "render_in_place" else None
         with self.mailbox.session() as session:
             project = active_project(session)
+            if project_id is not None and project.id != project_id:
+                raise ValueError(f"Nothing was written: project_id {project_id!r} is not the active project ({project.id!r}). "
+                                 "Resume the export in its original project.")
             if action == "mixdown_poll":
                 if job_id is None:
                     raise ValueError("action='mixdown_poll' requires job_id.")
@@ -12263,7 +12408,7 @@ class CubaseStudio:
                                                      "applies to action='mixdown_start')"} if rip_rate != sample_rate else {})}
                 return rip
             # mixdown_start
-            if not directory or not file_stem:
+            if not directory or (channels is None and track is None and not file_stem):
                 raise ValueError("action='mixdown_start' requires directory and file_stem.")
             created_directory = self._ensure_export_directory(session, project, directory)
             _batch_scope.forget("inspect_mixer_channel_state")
@@ -12276,11 +12421,6 @@ class CubaseStudio:
                     "inspect_headless_audio_export_signal_path",
                     "transport_status",
                 )
-            # Constraint audit 2 (item 3): an explicit file name that already exists -> the next free name
-            # ('<stem> 2', same scheme as the default stem); the export still never overwrites a file.
-            requested_stem, file_stem = file_stem, free_export_stem(directory, file_stem)
-            renamed = renamed_output(directory, requested_stem, file_stem)
-
             # Resolve start_seconds / length_seconds from explicit seconds, musical start/end, OR active Cubase Locators!
             eff_start = start_seconds
             eff_len = length_seconds
@@ -12341,13 +12481,17 @@ class CubaseStudio:
             from .core.mixer_temporary import observe
             mixer = read_mixer_state(session, project)
             observe(self, project, mixer, mixer_raw_of(mixer))
-            if channel is None:
+            notes = {}
+            if channels is not None or track is not None:
+                targets, notes = stems.resolve(self, session, project, mixer, channels, track)
+                ch_id = targets[0][0]["id"]
+            elif channel is None:
                 outputs = [c for c in mixer["channels"] if c.get("role") == "OutputChannel"]
-                if len(outputs) == 1:
-                    ch_id = outputs[0]["id"]
-                else:
+                if len(outputs) != 1:
                     raise ValueError("Specify channel (e.g. 'Stereo Out') for mixdown_start.")
+                ch_id = outputs[0]["id"]
             else:
+                stems.exact_id(channel, {ch["id"] for ch in mixer["channels"]})
                 ch_id = self._resolve_channel_id(session, project, channel, mixer=mixer)
             ch_row = next((c for c in mixer["channels"] if c["id"] == ch_id), None)
             if ch_row is None or not ch_row.get("role"):
@@ -12360,64 +12504,102 @@ class CubaseStudio:
                 except BridgeError:
                     pins = {}
                 if pins.get("signal_path_supported") is True:
-                    signal_path = "complete_master_fx" if ch_row.get("role") == "OutputChannel" else "complete"
-                    if _signal_path in ("wet", "dry", "complete", "complete_master_fx"):
-                        signal_path = _signal_path  # render_in_place render_type on an Instrument print
-            # Group/FX paths render once the bus has channels (deploy21 round 3); refuse only paths through buses
-            # without a channel configuration (silent everywhere).
+                    signal_path = _signal_path or "auto"
+            path_mode = signal_path
             guard = ExportGuard(mixer)
-            guard.prepare(session, project, checkpoint)
-            try:
-                fx_channels = self._refuse_export_into_bus(session, project, mixer, ch_row, checkpoint)
-                # An export prepares the strip modules it renders; see _STRIP_EXPORT_FREEZE_NOTE.
-                _EXPORTED_CHANNELS.setdefault(project.id, set()).add("*" if ch_row.get("role") == "OutputChannel" else ch_id)
-                serial = int(ch_id.rsplit("-", 1)[1])
-                with observing_export(self, project.id, status_token) as token:
-                    started = start_audio_export_headless(
-                        session, project, directory, file_stem, sample_rate, bit_depth, serial, str(ch_row["role"]),
-                        eff_start, eff_len, checkpoint, status_token=token, signal_path=signal_path,
-                        expect_sound=expect_sound, guard=guard,
-                    )
-            except (ValueError, BridgeError) as exc:
-                if guard.stopped and getattr(exc, "outcome", None) != "unknown":
-                    guard.finish({}, self, session, project, checkpoint)
-                raise
-            if signal_path is not None and isinstance(started.get("signal_path"), dict) \
-                    and started["signal_path"].get("applied") is not True:
-                started["incomplete_signal_path"] = True
-                started["warning"] = ("Cubase did not confirm the complete signal path for this export "
-                                      f"({started['signal_path'].get('error')}); Group/FX paths may be missing from the file.")
-            if auto_verify and started.get("ok") is True and isinstance(started.get("job_id"), int):
+            prepared = False
+
+            def render(ch_row, requested_stem, last):
+                nonlocal prepared
+                ch_id = ch_row["id"]
+                file_stem = free_export_stem(directory, requested_stem)
+                renamed = renamed_output(directory, requested_stem, file_stem)
+                signal_path = path_mode
+                if path_mode == "auto":
+                    signal_path = "complete_master_fx" if ch_row.get("role") == "OutputChannel" else "complete"
+                if not prepared:
+                    guard.prepare(session, project, checkpoint)
+                    prepared = True
                 try:
-                    started["verified_poll"] = poll_audio_export_headless(session, project, int(started["job_id"]))
-                except (BridgeError, MemoryError) as exc:
-                    low = isinstance(exc, MemoryError) or isinstance(exc.__cause__, MemoryError)
-                    started["verified_poll_error"] = "insufficient_memory" if low else str(exc)
-            if fx_channels:
-                # Sends are not read per slot (cost); an FX bus without channels passes nothing (measured).
-                started["incomplete_signal_path"] = True
-                started["warning"] = (f"FX channels without a channel configuration ({', '.join(fx_channels[:6])}) pass no "
-                                      "audio, so anything sent to them is missing here (and in playback). "
-                                      + self._SILENT_BUS_FIX)
-            if created_directory:
-                started["created_directory"] = created_directory
-            if renamed:
-                started["renamed_output"] = renamed
-                started["note"] = (f"{Path(renamed['requested']).name!r} already existed. "
-                                   f"The selected export target was {Path(renamed['used']).name!r}.")
-            guard.finish(started, self, session, project, checkpoint)
-            signal_report(started, expect_sound)
-            if (started.get("signal", {}).get("silent") is True and expect_sound is not False
-                    and ch_row.get("role") == "Synth" and started.get("active_project_unchanged") is not False):
-                try:
-                    diag = self._silent_instrument_diagnosis(session, project, ch_id, ch_row)
-                    started["silence_hint"], started["silence_cause"] = diag["next_step"], diag["cause"]
-                except (BridgeError, ValueError, OSError, MemoryError) as exc:
-                    low = isinstance(exc, MemoryError) or isinstance(exc.__cause__, MemoryError)
-                    started["diagnosis_error"] = "insufficient_memory" if low else str(exc)
-            if range_defaults:
-                started["range_defaults"] = range_defaults
-            return started
+                    fx_channels = self._refuse_export_into_bus(session, project, mixer, ch_row, checkpoint)
+                    # An export prepares the strip modules it renders; see _STRIP_EXPORT_FREEZE_NOTE.
+                    _EXPORTED_CHANNELS.setdefault(project.id, set()).add("*" if ch_row.get("role") == "OutputChannel" else ch_id)
+                    serial = int(ch_id.rsplit("-", 1)[1])
+                    with observing_export(self, project.id, status_token) as token, stems.budget(session, batch_deadline):
+                        started = start_audio_export_headless(
+                            session, project, directory, file_stem, sample_rate, bit_depth, serial, str(ch_row["role"]),
+                            eff_start, eff_len, checkpoint, status_token=token, signal_path=signal_path,
+                            expect_sound=expect_sound, guard=guard,
+                        )
+                except (ValueError, BridgeError) as exc:
+                    if guard.stopped and getattr(exc, "outcome", None) != "unknown":
+                        guard.finish({}, self, session, project, checkpoint)
+                    raise
+                if signal_path is not None and started.get("status") == "completed":
+                    path_read = started.get("signal_path") or {}
+                    if path_read.get("applied") is not True or path_read.get("after", signal_path) != signal_path:
+                        started["incomplete_signal_path"] = True
+                        started["warning"] = f"Cubase did not confirm signal path {signal_path!r} ({path_read.get('error')})."
+                if auto_verify and started.get("ok") is True and isinstance(started.get("job_id"), int):
+                    try:
+                        started["verified_poll"] = poll_audio_export_headless(session, project, int(started["job_id"]))
+                    except (BridgeError, MemoryError, OSError, ValueError, ModalDialogUp) as exc:
+                        if isinstance(exc, ModalDialogUp):
+                            started.update(busy=True, reason="modal_dialog_open", dialogs=exc.names,
+                                           collaboration={"pause": True, "reasons": ["modal_dialog_open"]})
+                        low = isinstance(exc, MemoryError) or isinstance(exc.__cause__, MemoryError)
+                        started["verified_poll_error"] = "insufficient_memory" if low else str(exc)
+                if fx_channels:
+                    # Sends are not read per slot (cost); an FX bus without channels passes nothing (measured).
+                    started["incomplete_signal_path"] = True
+                    started["warning"] = (f"FX channels without a channel configuration ({', '.join(fx_channels[:6])}) pass no "
+                                          "audio, so anything sent to them is missing here (and in playback). "
+                                          + self._SILENT_BUS_FIX)
+                if created_directory:
+                    started["created_directory"] = created_directory
+                if renamed:
+                    started["renamed_output"] = renamed
+                    started["note"] = (f"{Path(renamed['requested']).name!r} already existed. "
+                                       f"The selected export target was {Path(renamed['used']).name!r}.")
+                # An intermediate observation compares the mixer and transport but does not
+                # restart playback. A batch owns at most one stop and one conditional resume.
+                if signal_path is None and _signal_path is not None:
+                    started.update(incomplete_signal_path=True, warning="This bridge did not confirm the requested signal path.")
+                if render_type is not None:
+                    started.update(requested_render_type=render_type,
+                                   processing_note="Native signal-path readback does not prove the acoustic result.")
+                if channels is None:
+                    guard.finish(started, self, session, project, checkpoint)
+                else:
+                    stems.verify(started, ch_row, Path(directory) / (file_stem + ".wav"), auto_verify)
+                signal_report(started, expect_sound)
+                if (started.get("signal", {}).get("silent") is True and expect_sound is not False
+                        and ch_row.get("role") == "Synth" and started.get("active_project_unchanged") is not False):
+                    try:
+                        diag = self._silent_instrument_diagnosis(session, project, ch_id, ch_row)
+                        started["silence_hint"], started["silence_cause"] = diag["next_step"], diag["cause"]
+                    except (BridgeError, ValueError, OSError, MemoryError, ModalDialogUp) as exc:
+                        if isinstance(exc, ModalDialogUp):
+                            started.update(busy=True, reason="modal_dialog_open", dialogs=exc.names,
+                                           collaboration={"pause": True, "reasons": ["modal_dialog_open"]})
+                        low = isinstance(exc, MemoryError) or isinstance(exc.__cause__, MemoryError)
+                        started["diagnosis_error"] = "insufficient_memory" if low else str(exc)
+                if channels is not None and not started.get("busy"):
+                    # Read as late as possible, after potentially expensive WAV or plug-in observations.
+                    defer = not last and stems.can_continue(started) and not stems.out_of_time(batch_deadline)
+                    guard.finish(started, self, session, project, checkpoint, late=defer)
+                if range_defaults:
+                    started["range_defaults"] = range_defaults
+                return started
+
+            if channels is not None:
+                return stems.run(targets, notes, render, batch_deadline, dict(
+                    action=action, project_id=project.id, directory=directory, file_stem=file_stem,
+                    sample_rate=sample_rate, bit_depth=bit_depth, start_seconds=eff_start, length_seconds=eff_len,
+                    auto_verify=auto_verify, expect_sound=expect_sound, render_type=render_type))
+            answer = render(ch_row, file_stem or stems._stem(None, ch_row), True)
+            answer.update(channel_id=ch_id, channel_name=ch_row.get("name"), **notes)
+            return answer
 
     _SILENT_BUS_FIX = ("Fix: create a new one with tracks_create (new Group/FX channels get Cubase's Stereo configuration), "
                        "route the sources to it with routing_set, and remove the old one.")

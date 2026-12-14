@@ -950,39 +950,49 @@ class PluginAutomationInventory(TypedDict):
 
 def read_plugin_automation_rows(session: MailboxSession, project: Project, plugin_id: str,
                                 indices: dict[int, int]) -> list[AutomatedPluginParameter] | None:
-    """The automation-lane rows of only the given parameters ({parameter_id: sdk_index}), one short request per
-    parameter instead of paging every parameter of the plugin (performance: a 2,000-parameter insert took nine
-    ~0.2 s pages). Same native op and the same checks as read_plugin_automation_lanes, plus each row must be the
-    requested parameter_id. None when a row cannot be verified (callers then fall back to the full listing)."""
+    """Read adjacent requested indices in the same native page. Do not scan gaps.
+
+    Every requested ID is checked at its expected SDK index. An unstable or
+    incomplete packet returns None so callers can use the full lane inventory.
+    """
     if not project.supports(_PLUGIN_INVENTORY) or not indices:
         return None
     native, section, slot, node, controller = _parameter_address(project, plugin_id)
+    if any(type(i) is not int or not 0 <= i <= 65535 for i in indices.values()):
+        return None
+    groups = []
+    for pid, index in sorted(indices.items(), key=lambda item: item[1]):
+        if not groups or len(groups[-1]) == _INVENTORY_PAGE or index != groups[-1][-1][1] + 1:
+            groups.append([])
+        groups[-1].append((pid, index))
     automated: list[AutomatedPluginParameter] = []
-    for parameter_id, index in sorted(indices.items(), key=lambda item: item[1]):
-        if type(index) is not int or not 0 <= index <= 65535:
-            return None
+    count = None
+    for group in groups:
+        offset = group[0][1]
         reply = session.call(f"{_PLUGIN_INVENTORY}:{project.wire}:track_id={native}:section={section}:slot={slot}:"
-                             f"offset={index}:limit=1")
+                             f"offset={offset}:limit={len(group)}")
         rows, total = reply.get("rows"), reply.get("parameter_count")
         if (reply.get("ok") is not True or reply.get("read_only") is not True or reply.get("create_called") is not False
                 or reply.get("pid") != project.pid or reply.get("thread") != project.thread
-                or reply.get("section") != section or reply.get("slot") != slot or reply.get("offset") != index
+                or reply.get("section") != section or reply.get("slot") != slot or reply.get("offset") != offset
                 or reply.get("two_complete_scans_agree") is not True or reply.get("instance_unchanged") is not True
                 or reply.get("node_identity") != node or reply.get("controller_identity") != controller
-                or type(total) is not int or not index < total <= 65536 or not isinstance(rows, list) or len(rows) != 1):
+                or type(total) is not int or not offset + len(group) <= total <= 65536
+                or (count is not None and count != total) or not isinstance(rows, list) or len(rows) != len(group)):
             return None
-        row = rows[0]
-        if (not isinstance(row, dict) or row.get("sdk_index") != index or row.get("parameter_id") != parameter_id
-                or row.get("lane") not in _LANE_STATES or row["lane"] == "owner_key_unavailable"):
-            return None
-        if row["lane"] == "present":
-            points = row.get("point_count")
-            automated.append({
-                "parameter_id": parameter_id,
-                "title": row.get("title") if row.get("title_complete") is True and isinstance(row.get("title"), str) else None,
-                "point_count": points if type(points) is int and points >= 0 else None,
-                "writer_eligible": row.get("writer_eligible") is True,
-            })
+        count = total
+        for (parameter_id, index), row in zip(group, rows):
+            if (not isinstance(row, dict) or row.get("sdk_index") != index or row.get("parameter_id") != parameter_id
+                    or row.get("lane") not in _LANE_STATES or row["lane"] == "owner_key_unavailable"):
+                return None
+            if row["lane"] == "present":
+                points = row.get("point_count")
+                automated.append({
+                    "parameter_id": parameter_id,
+                    "title": row.get("title") if row.get("title_complete") is True and isinstance(row.get("title"), str) else None,
+                    "point_count": points if type(points) is int and points >= 0 else None,
+                    "writer_eligible": row.get("writer_eligible") is True,
+                })
     return automated
 
 

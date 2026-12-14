@@ -1,4 +1,4 @@
-"""One-shot, read-only packets for Remove Selected Tracks. No state survives a packet."""
+"""One-shot, read-only packets for tracks and mixer controls. No state survives a packet."""
 from __future__ import annotations
 
 from ..core import instruments, plugins, routing, transaction
@@ -55,6 +55,11 @@ def check_fallback(view):
         raise view.fallback_error
 
 
+def _lane_key_mismatch(wire, item):
+    return (wire.startswith(lanes._P0_INSPECT + ":") and "parameter_key" in item
+            and item["parameter_key"] != wire.rpartition(":parameter_key=")[2])
+
+
 def _incomplete(wire, item):
     if (item.get("ok") is not True or item.get("reply_truncated")
             or item.get("executed") in (False, "unknown")):
@@ -65,7 +70,7 @@ def _incomplete(wire, item):
         return (item.get("join_is_native_identity") is not True or item.get("channel_handle_verified") is not True
                 or not isinstance(item.get("channel_track_id"), str))
     if wire.startswith(lanes._P0_INSPECT + ":"):
-        return (type(item.get("lane_present")) is not bool
+        return (_lane_key_mismatch(wire, item) or type(item.get("lane_present")) is not bool
                 or item["lane_present"] and (item.get("points_complete") is not True
                                               or not isinstance(item.get("points"), list)))
     return False
@@ -104,6 +109,8 @@ def packet(session, project, commands):
         if wire not in answers:
             item = session.call(wire, defer=False)
             _check_host(item, project)
+            if _lane_key_mismatch(wire, item):
+                raise BridgeError("Cubase returned a different automation parameter.", request_id=item.get("id"))
             if item.get("reply_truncated") or item.get("truncated") is True:
                 raise BridgeError("Cubase returned a truncated track read.", request_id=item.get("id"))
             answers[wire] = item
@@ -138,6 +145,24 @@ def channel_ids(session, project, refs):
             if cid:
                 result[ref] = cid
     return result
+
+
+def channel_lane_reads(session, project, targets):
+    """MixConsole lane conflicts, one verified parser per target in short read-only packets."""
+    if len(targets) < 2 or not enabled(session):
+        for target in targets:
+            yield session, target
+        return
+
+    def wires(target):
+        channel_id, _, key = target
+        native, _ = plugins._channel_address(project, channel_id)
+        return [f"{lanes._P0_INSPECT}:{lanes._scope_wire(project, native, key)}"]
+
+    for view, chunk in windows(session, project, targets, wires):
+        for target in chunk:
+            yield view, target
+        check_fallback(view)
 
 
 def output_window(session, project, rows):

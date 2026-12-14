@@ -1317,7 +1317,15 @@ def _copy_model_refusal(reply: dict, result: dict[str, Any]) -> None:
 # the old fade refusals are gone. What is left about the source itself:
 PAYLOAD_REFUSAL = "source_payload_unreadable_or_time_stretched_or_not_sample_domain"
 CUT_OUTSIDE = "cut_must_be_at_least_point_0001_project_seconds_inside_qualified_audio_event"
-MAX_POSITIONS_PER_EXCHANGE = 16
+MAX_POSITIONS_PER_EXCHANGE = 16  # legacy bridge command/position buffer
+_DUPLICATE_PAGE = 512  # split larger inputs to limit wire, receipt and host-turn work
+
+
+def duplicate_batch_size(project: Project) -> int:
+    caps = getattr(project, "capabilities", ()) or ()
+    return _DUPLICATE_PAGE if "audio_duplicate_batch_v2" in caps else MAX_POSITIONS_PER_EXCHANGE
+
+
 _MODEL_REFUSALS = (
     "source_audio_duplicate_requires_exact_owned_empty_volume_curve_model",
     "source_audio_split_requires_exact_owned_empty_volume_curve_model",
@@ -1361,14 +1369,15 @@ def duplicate_audio_event(
     *,
     alone: bool = False,
 ) -> dict[str, Any]:
-    """Duplicate an audio event onto the same track at one position or at up to 16 positions in ONE native exchange
+    """Duplicate one audio event onto the same track at one or more positions in ONE native exchange
     (build 32: one Submit, one Cubase undo step for all copies; fades/lock/group/snap are copied and reported as
     "carried"). Copies that overlap or stack on other events are made and reported (overlaps), never refused."""
     if not _HANDLE.fullmatch(event_ref):
         raise ValueError("Invalid audio event reference.")
     positions = [float(v) for v in (position_seconds if isinstance(position_seconds, (list, tuple)) else [position_seconds])]
-    if not positions or len(positions) > MAX_POSITIONS_PER_EXCHANGE:
-        raise ValueError(f"Give 1..{MAX_POSITIONS_PER_EXCHANGE} positions per native duplicate.")
+    size = duplicate_batch_size(project)
+    if not positions or len(positions) > size:
+        raise ValueError(f"Give 1..{size} positions per native duplicate.")
     if any(not math.isfinite(v) or not 0.0 <= v <= 1_000_000.0 for v in positions):
         raise ValueError("position_seconds must be finite and in [0, 1000000].")
 
@@ -1395,15 +1404,16 @@ def duplicate_audio_event_chunks(
     chunks: list[list[float]],
     checkpoint: Callable[[], None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Pass 4: more than 16 copies in ONE transaction (bridge with transactions): one Duplicate op per 16 positions,
+    """Several pages of copies in ONE transaction (bridge with transactions): one Duplicate op per page,
     each with its receipt retain, each waiting for the previous one; one History entry for all of them. A refused
     chunk rolls the whole call back (nothing stays). Returns one result per chunk, as duplicate_audio_event."""
     if not _HANDLE.fullmatch(event_ref):
         raise ValueError("Invalid audio event reference.")
+    size = duplicate_batch_size(project)
     for chunk in chunks:
-        if not chunk or len(chunk) > MAX_POSITIONS_PER_EXCHANGE or any(
+        if not chunk or len(chunk) > size or any(
                 not math.isfinite(v) or not 0.0 <= v <= 1_000_000.0 for v in chunk):
-            raise ValueError(f"Each chunk takes 1..{MAX_POSITIONS_PER_EXCHANGE} finite positions in [0, 1000000].")
+            raise ValueError(f"Each chunk takes 1..{size} finite positions in [0, 1000000].")
     peers: list[dict[str, Any]] = []
     detail = read_audio_event(session, project, event_path, event_ref, require_edit_token=True, peers=peers)
     queued: list[tuple[list[float], Any, Any, dict[str, Any] | None, dict[str, Any]]] = []
@@ -1423,8 +1433,9 @@ def duplicate_audio_event_chunks(
             prev = None
             if res.get("status") != "applied":
                 break
-            peers = []
-            detail = read_audio_event(session, project, event_path, event_ref, require_edit_token=True, peers=peers)
+            if len(queued) < len(chunks):
+                peers = []
+                detail = read_audio_event(session, project, event_path, event_ref, require_edit_token=True, peers=peers)
             continue
         kept = txn.pre_retain(session, reply, lambda f: (
             f"{_DUP_RETAIN}:{project.wire}:expected_entry={f('owned_entry')}"
@@ -1568,11 +1579,20 @@ def _dup_result(session: MailboxSession, project: Project, event_path: list[int]
         "status": "incomplete",
     }
     if isinstance(reply, BridgeError):
-        result.update(request_id=str(reply.request_id) if reply.request_id is not None else None, error=str(reply))
+        result.update(request_id=str(reply.request_id) if reply.request_id is not None else None, error=str(reply),
+                      outcome=reply.outcome, result_unknown=reply.outcome == "unknown")
+        if reply.pending_batch:
+            result["pending_batch"] = reply.pending_batch
         return result
 
     result["request_id"] = str(reply["id"]) if reply.get("id") is not None else None
+    if txn.outcome_unknown(reply):
+        result["result_unknown"] = True
+    elif reply.get("submitted") is False and reply.get("ok") is False:
+        result["outcome"] = "not_submitted"
     _copy_model_refusal(reply, result)
+    if isinstance(reply.get("duplicate_timing_ms"), dict):
+        result["duplicate_timing_ms"] = reply["duplicate_timing_ms"]
     refs = reply.get("new_event_refs") if isinstance(reply.get("new_event_refs"), list) else [reply.get("new_event_ref")]
     ids = [f"{project.id}.{r}" if isinstance(r, str) and _HANDLE.fullmatch(r) else None for r in refs]
     result["new_event_id"] = ids[0] if ids else None

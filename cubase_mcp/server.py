@@ -759,7 +759,11 @@ def _compact_timing(started_ns: int, rows: list[dict]) -> dict[str, Any]:
 
 def _run(fn, *args, **kwargs):
     id_notes: list[dict] = []
-    if _facade._CHANNEL_ID_REMAP or _facade._PLUGIN_ID_ALIAS:
+    # A mixdown and its untouched remainder bind to the captured IDs. A channel reissued
+    # under the same name during an activation cycle may belong to a different project.
+    exact_export = getattr(fn, "__name__", "") == "audio_export_render" and (
+        args[0] if args else kwargs.get("action")) == "mixdown_start"
+    if not exact_export and (_facade._CHANNEL_ID_REMAP or _facade._PLUGIN_ID_ALIAS):
         try:
             args = tuple(_translate_ids(fn, a, id_notes) for a in args)
             kwargs = {k: _translate_ids(fn, v, id_notes) for k, v in kwargs.items()}
@@ -2460,6 +2464,7 @@ Only return/print/statuses shown. Script stops on error (try/except ToolFailed).
         sample_rate: Annotated[int, Field(ge=8000, le=768000)] = 48000,
         bit_depth: ExportBitDepth = "24",
         channel: str | None = None,
+        channels: list[str] | str | None = None,
         start: ProjectPositionSpec | None = None,
         end: ProjectPositionSpec | None = None,
         start_seconds: Annotated[float, Field(ge=0.0)] | None = None,
@@ -2470,12 +2475,12 @@ Only return/print/statuses shown. Script stops on error (try/except ToolFailed).
         project_id: Annotated[str, Field(pattern=f"^{PROJECT_ID_PATTERN}$")] | None = None,
         expect_sound: bool | None = None,
         track: str | None = None,
-        render_type: Annotated[RenderInPlaceType, Field(description="dry: no inserts/strip, 0 dB fader (restored after a print)")] = "dry",
-        mute_source_events: Annotated[bool, Field(description="Mute source events (MIDI: notes, else channel)")] = True,
+        render_type: RenderInPlaceType | None = None,
+        mute_source_events: Annotated[bool, Field(description="RIP only. Mute source events (MIDI notes, else channel)")] = True,
         auto_retain: bool = True,
         receipt: Annotated[int, Field(ge=1)] | None = None,
     ) -> dict[str, Any]:
-        """Mixdown or Render in Place. start/end (no start = bar 1), start_seconds+length_seconds, none = locators. WAV verified, never overwritten. Watch via mixdown_status. running -> mixdown_poll(job_id). expect_sound=true flags silence. RIP uses the project rate. RIP of a non-Audio track prints its channel to a new Audio track. channel_settings includes inserts, strip, fader, pan, no tail."""
+        """Mixdown WAV. channel or channels=[IDs/names], 'selected' (Project tracks) or 'all' for separate stems without Mute/Solo edits. render_type selects processing. start/end (no start = bar 1), seconds, none = locators. Verified, no overwrite. Watch mixdown_status. running -> mixdown_poll(job_id). Resume with remaining_args. expect_sound flags silence. RIP uses the project rate, defaults dry. RIP of a non-Audio track prints its channel to a new Audio track."""
         if action == "mixdown_status":
             # No _run here: a purely observational query can run while the
             # writer owns the gate, tool lock, transaction and mailbox.
@@ -2491,7 +2496,7 @@ Only return/print/statuses shown. Script stops on error (try/except ToolFailed).
             file_stem=file_stem,
             sample_rate=sample_rate,
             bit_depth=bit_depth,
-            channel=channel,
+            channel=channel, channels=channels,
             start=start,
             end=end,
             start_seconds=start_seconds,

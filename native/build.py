@@ -53,8 +53,9 @@ def main():
         run([sys.executable, "-B", "check_raw_memory_gate.py"])
         common = ["cl.exe", "/nologo", "/MT", "/EHsc", "/bigobj", "/W4", "/utf-8", "/std:c++17"]
         run(common + ["/LD", "multi_bridge.cpp", "user32.lib", "winmm.lib", "/link", "/OUT:" + DLL])
-        run(common + [str(ROOT / "tests" / "checks.cpp"), "/I.", "/Fe:checks.exe"])
-        run([str(tree / "checks.exe")])
+        for test in ("checks", "audio_copy"):
+            run(common + [str(ROOT / "tests" / f"{test}.cpp"), "/I.", f"/Fe:{test}.exe"])
+            run([str(tree / f"{test}.exe")])
         blob = (tree / DLL).read_bytes()
         if (metadata["build_id"].encode("ascii") not in blob or bytes.fromhex(HOST_SHA) not in blob
                 or blob[int.from_bytes(blob[60:64], "little") + 4:][:2] != b"\x64\x86"):

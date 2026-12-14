@@ -4551,7 +4551,7 @@
   },
   {
     "name": "audio_export_render",
-    "description": "Mixdown or Render in Place. start/end (no start = bar 1), start_seconds+length_seconds, none = locators. WAV verified, never overwritten. Watch via mixdown_status. running -> mixdown_poll(job_id). expect_sound=true flags silence. RIP uses the project rate. RIP of a non-Audio track prints its channel to a new Audio track. channel_settings includes inserts, strip, fader, pan, no tail.",
+    "description": "Mixdown WAV. channel or channels=[IDs/names], 'selected' (Project tracks) or 'all' for separate stems without Mute/Solo edits. render_type selects processing. start/end (no start = bar 1), seconds, none = locators. Verified, no overwrite. Watch mixdown_status. running -> mixdown_poll(job_id). Resume with remaining_args. expect_sound flags silence. RIP uses the project rate, defaults dry. RIP of a non-Audio track prints its channel to a new Audio track.",
     "inputSchema": {
       "properties": {
         "action": {
@@ -4590,6 +4590,19 @@
         },
         "channel": {
           "type": "string"
+        },
+        "channels": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "string"
+            }
+          ]
         },
         "start": {
           "type": "string",
@@ -4630,8 +4643,6 @@
           "type": "string"
         },
         "render_type": {
-          "default": "dry",
-          "description": "dry: no inserts/strip, 0 dB fader (restored after a print)",
           "enum": [
             "dry",
             "channel_settings",
@@ -4642,7 +4653,7 @@
         },
         "mute_source_events": {
           "default": true,
-          "description": "Mute source events (MIDI: notes, else channel)",
+          "description": "RIP only. Mute source events (MIDI notes, else channel)",
           "type": "boolean"
         },
         "auto_retain": {

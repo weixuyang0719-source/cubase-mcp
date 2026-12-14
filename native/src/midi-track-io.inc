@@ -24,7 +24,7 @@ static bool channelWorkerPinned(uintptr_t image) {
 
 static bool capture(BridgeUnknown* project, uintptr_t track, Frame& out) {
     const auto image=(uintptr_t)GetModuleHandleW(nullptr);
-    const auto tree=project_track_tree::capture(project,true);
+    const auto tree=project_track_tree::captureOwners(project);
     uintptr_t primary=0;
     for (const auto& node:tree.nodes) {
         if (node.id==track && node.track && node.type.verified &&

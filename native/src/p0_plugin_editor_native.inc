@@ -269,8 +269,9 @@ static void runEditorOpen(FILE* file, void* channels, unsigned long long id, con
     if (plugin_file_drop::disabledVisibleRoots()) { refuse("host_modal_state_or_disabled_window_present"); return; }
     NativePluginUID expected{};
     if (!parsePluginCID(request.scope.cid, &expected) || pluginUIDZero(expected)) { refuse("nonzero_expected_class_id_required"); return; }
+    project_track_tree::TrackRoute ownerRoute;
     Snapshot before;
-    if (!capture(channels, request, before, error)) { refuse(error); return; }
+    if (!capture(channels, request, before, error, ownerRoute)) { refuse(error); return; }
     if (before.empty || !before.device || !before.instance || !pluginUIDEqual(before.cid, expected)) { refuse("slot_does_not_hold_the_expected_plugin_class", &before); return; }
     if (!before.editorKnown) { refuse("slot_editor_member_unreadable", &before); return; }
     if (before.editorOpen) { refuse("editor_already_open_not_opened_by_bridge", &before); return; }
@@ -290,7 +291,7 @@ static void runEditorOpen(FILE* file, void* channels, unsigned long long id, con
     record->foregroundBefore = GetForegroundWindow();
     if (!editorJournal(*record, id, "before_open", nullptr)) { refuse("durable_editor_write_ahead_required", &before, named); return; }
     Snapshot confirmed;
-    if (!capture(channels, request, confirmed, error) || !before.sameState(confirmed) || plugin_file_drop::disabledVisibleRoots()) {
+    if (!capture(channels, request, confirmed, error, ownerRoute) || !before.sameState(confirmed) || plugin_file_drop::disabledVisibleRoots()) {
         refuse("slot_or_modal_state_changed_before_editor_open", &before, named); return;
     }
     record->original = std::move(confirmed);  // the receipt keeps the confirmed pre-write slot identity
@@ -301,7 +302,7 @@ static void runEditorOpen(FILE* file, void* channels, unsigned long long id, con
         return;
     }
     Snapshot after;
-    const bool stable = capture(channels, request, after, error) && before.sameSlot(after) && after.device == before.device;
+    const bool stable = capture(channels, request, after, error, ownerRoute) && before.sameSlot(after) && after.device == before.device;
     const auto fresh = plugin_file_drop::newlyVisible(record->visibleBefore);
     if (fresh.size() == 1) record->window = fresh[0];
     bool activeRestored = false, foregroundChanged = false, foregroundRestored = false;
@@ -339,8 +340,9 @@ static void runEditorClose(FILE* file, void* channels, unsigned long long id, co
     // Deploy 30: never while an input sequence drives this editor (or a plug-in dialog).
     if (plugin_editor_input::running()) { refuse("an_input_sequence_is_still_running_inspect_plugin_editor_input"); return; }
     if (plugin_file_drop::disabledVisibleRoots()) { refuse("host_modal_state_or_disabled_window_present_close_after_answering_it"); return; }
+    project_track_tree::TrackRoute ownerRoute;
     Snapshot before;
-    if (!capture(channels, request, before, error) || !record->original.sameSlot(before) || before.device != record->original.device) {
+    if (!capture(channels, request, before, error, ownerRoute) || !record->original.sameSlot(before) || before.device != record->original.device) {
         refuse(error ? error : "slot_changed_since_editor_open", nullptr); return;
     }
     plugin_file_activity::stop("editor_close");   // deploy 31: no import slot of this plug-in stays redirected
@@ -361,7 +363,7 @@ static void runEditorClose(FILE* file, void* channels, unsigned long long id, co
         return;
     }
     Snapshot after;
-    const bool stable = capture(channels, request, after, error) && before.sameSlot(after);
+    const bool stable = capture(channels, request, after, error, ownerRoute) && before.sameSlot(after);
     const bool closed = stable && after.editorKnown && !after.editorOpen;
     const bool windowGone = editorWindowGone(record->window);
     bool activeRestored = false, foregroundChanged = false, foregroundRestored = false;

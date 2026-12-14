@@ -1053,6 +1053,8 @@ if body.count(_build_id_marker) != 1:
 # A token that cannot be confused with the JSON it sits inside removes the whole class.
 _build_id_placeholder = '\\"build_id\\":\\"__BRIDGE_BUILD_ID__\\",' \
                         '\\"source_fingerprint\\":\\"__BRIDGE_SOURCE_FINGERPRINT__\\",'
+# D92: protocol feature, not another advertised operation. Older clients still send chunks of 16.
+_build_id_placeholder += '\\"audio_duplicate_batch_v2\\":true,\\"audio_large_geometry\\":true,\\"audio_import_track_ref\\":true,'
 body = body.replace(_build_id_marker, _build_id_marker + _build_id_placeholder, 1)
 
 

@@ -10,7 +10,7 @@
 python -B -m unittest discover -s tests -v
 ```
 
-当前共 32 项。工具清单测试在进程内注册 `core`、`full`，用模拟对象检查枚举时没有调用宿主。其余测试使用构造的音符、拍号、路由菜单和 MediaBay 返回值。无需启动 Cubase、连接桥接邮箱或准备插件。通过这些用例只能说明 Python 层行为符合预期。
+当前共 78 项。工具清单测试在进程内注册 `core`、`full`，用模拟对象检查枚举时没有调用宿主。其余测试使用构造的音符、拍号、路由菜单和 MediaBay 返回值。无需启动 Cubase、连接桥接邮箱或准备插件。通过这些用例只能说明 Python 层行为符合预期。
 
 | 文件 | 重点 |
 | --- | --- |
@@ -18,6 +18,11 @@ python -B -m unittest discover -s tests -v
 | `test_part_copy.py` | 踏板松开丢失或被重复踩下替代、读回前换工程、写入结果未知 |
 | `test_tool_contracts.py` | 工具可见性、批量参数、同名编组和过期菜单 |
 | `test_mediabay.py` | 搜索短暂忙、旧列表、多语言路径、用户改变选择或打开弹窗 |
+| `test_d92_audio_batch.py` | 大编排读回、文件导入、批量复制、跨工程及提交结果不明 |
+| `test_d93_channels.py` | 按通道导出、通道去重、真实选区语义、任务中断和用户改动 |
+| `test_d94_interaction.py` | 轨道身份歧义、参数改名、跨页一致性与自动化读回 |
+
+优先按[响应速度与多通道导出](INTERACTION.md)做大小工程对照。
 
 ## 实机测试前
 

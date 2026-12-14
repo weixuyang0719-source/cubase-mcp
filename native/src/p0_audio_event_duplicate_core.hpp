@@ -3,6 +3,10 @@
 #include <cmath>
 #include <limits>
 #include <vector>
+#include <unordered_map>
+#include <unordered_set>
+
+#include "bridge-collection-ceiling.hpp"
 
 #include "audio-event-payload.hpp"
 #include "p0_audio_event_core.hpp"
@@ -14,8 +18,8 @@ struct Request {
     uintptr_t root = 0;
     uintptr_t event = 0;
     double positionSeconds = 0;
-    // Deploy 32: duplicate_audio_event accepts position_seconds=a,b,c (up to 16 copies in ONE submit / one history
-    // entry); positions[0] == positionSeconds. split_audio_event takes exactly one.
+    // A single ordered batch uses one native aggregate. Split still needs exactly one position.
+    // The common mailbox and allocation ceilings apply, not a second private wire budget.
     std::vector<double> positions;
     std::string stateToken;
 };
@@ -25,7 +29,7 @@ static bool parse(std::string_view wire, Request& request) {
     using p0_audio_event::take;
     std::string_view field;
     constexpr std::string_view tokenKey = "token=";
-    if (wire.size() > 640 ||
+    if (wire.size() >= bridge_ceiling::kWireBytes ||
         !take(wire, "expected_pid=", field) || !number(field, request.pid, 10) ||
         !take(wire, "expected_root=", field) || !number(field, request.root, 16) ||
         !take(wire, "event_id=", field) || !number(field, request.event, 16) ||
@@ -43,8 +47,8 @@ static bool parse(std::string_view wire, Request& request) {
         if (converted.ec != std::errc{} || converted.ptr != one.data() + one.size() || !std::isfinite(value) || value > 1000000) {
             return false;
         }
+        if (request.positions.size() >= size_t(bridge_ceiling::kRequestItems)) return false;
         request.positions.push_back(value);
-        if (request.positions.size() > 16) return false;
         if (comma == std::string_view::npos) break;
         rest = rest.substr(comma + 1);
     }
@@ -80,6 +84,20 @@ static bool oneAddition(const Graph& before, const Graph& after, uintptr_t addit
     return true;
 }
 
+// Attach readbacks to the requested slots by identity, not enumeration order (equal starts can restack).
+// The caller keeps both graphs alive and each pass writes to a distinct set of slots.
+template<class Graph, class Slot>
+static void bindReadback(const Graph& graph, const std::unordered_map<uintptr_t, size_t>& index, Slot slotFor) {
+    for (const auto& node : graph.nodes) {
+        const auto it = index.find(node.id);
+        if (it != index.end()) slotFor(it->second).node = &node;
+    }
+    for (const auto& row : graph.audio) {
+        const auto it = index.find(row.id);
+        if (it != index.end()) slotFor(it->second).frame = &row;
+    }
+}
+
 // Deploy 32: N copies in one submit -- exactly these N identities were added, every peer unchanged.
 template<class Graph, class Same>
 static bool additions(const Graph& before, const Graph& after, const std::vector<uintptr_t>& added, Same same,
@@ -89,8 +107,31 @@ static bool additions(const Graph& before, const Graph& after, const std::vector
     if (added.empty()) return fail("added_event_identity");
     if (after.audio.size() != before.audio.size() + added.size()) return fail("audio_event_count");
     if (after.nodes.size() != before.nodes.size() + added.size()) return fail("project_node_count");
+    if (added.size() == 1) {
+        if (!added.front()) return fail("added_event_projection");
+        return oneAddition(before, after, added.front(), same, failure);
+    }
+    // One stable projection per graph. Validate BOTH per-ID counts, not just total counts:
+    // two rows for one identity cannot compensate for another missing identity.
+    std::unordered_map<uintptr_t, unsigned> matches;
+    matches.reserve(added.size());
+    for (auto id : added)
+        if (!id || !matches.emplace(id, 0u).second) return fail("added_event_projection");
     Graph peers = after;
-    for (auto id : added) if (!id || !p0_audio_event::removeExpected(peers, {{id, {}}})) return fail("added_event_projection");
+    bool repeated = false;
+    const auto drop = [&](uintptr_t id, unsigned bit) {
+        const auto it = matches.find(id);
+        if (it == matches.end()) return false;
+        if (it->second & bit) repeated = true;
+        it->second |= bit;
+        return true;
+    };
+    peers.audio.erase(std::remove_if(peers.audio.begin(), peers.audio.end(),
+        [&](const auto& row) { return drop(row.id, 1u); }), peers.audio.end());
+    peers.nodes.erase(std::remove_if(peers.nodes.begin(), peers.nodes.end(),
+        [&](const auto& row) { return row.audio && drop(row.id, 2u); }), peers.nodes.end());
+    if (repeated || std::any_of(matches.begin(), matches.end(), [](const auto& kv) { return kv.second != 3u; }))
+        return fail("added_event_projection");
     if (!same(before, peers)) return fail("peer_graph_changed");
     return true;
 }

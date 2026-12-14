@@ -326,6 +326,9 @@ class MailboxSession:
         self.identity: HostIdentity | None = None
         self.last_id = 0
 
+    # Optional absolute response deadline for one synchronous job in a multi-channel export.
+    # When reached the request remains observable through its own archive and status token.
+    export_deadline: float | None = None
     capabilities: frozenset = frozenset()  # set by host.active_project from the status reply
     build52 = False  # host.active_project: midi_caps.engine52 (build-52-only deferrable writes, transaction.LIVE_WRITES_52)
     _queue = None
@@ -450,6 +453,9 @@ class MailboxSession:
         request_id = self.last_id
         payload = f"{request_id} {command}\n".encode("ascii")
         deadline = monotonic() + self.timeout
+        export_deadline = self.export_deadline if command.startswith("start_headless_audio_export:") else None
+        if export_deadline is not None:
+            deadline = min(deadline, export_deadline)
         staged = None
         published = False
         zero_effect = False
@@ -497,6 +503,8 @@ class MailboxSession:
             # lane busy with exactly this id) is waited for instead of being reported as "outcome unknown" after
             # the normal timeout (measured live: edit_audio_event_fades 26 s on a 40-event project). Hard cap below.
             hard_deadline = monotonic() + max(self.timeout, RUNNING_REQUEST_CAP_SECONDS)
+            if export_deadline is not None:
+                hard_deadline = min(hard_deadline, export_deadline)
             # Deploy 29 D4: most replies land within ~80 ms (DLL 50 ms timer + handler); poll finely for the first
             # 150 ms, then every 25 ms as before.
             fine_until = monotonic() + 0.15
@@ -539,7 +547,7 @@ class MailboxSession:
                                           outcome="unknown" if writes else "not_submitted", request_id=request_id)
                 if now >= deadline:
                     if now < hard_deadline and self._main_lane_running(request_id):
-                        deadline = now + 1.0
+                        deadline = min(hard_deadline, now + 1.0) if export_deadline is not None else now + 1.0
                     else:
                         break
                 if events is not None:

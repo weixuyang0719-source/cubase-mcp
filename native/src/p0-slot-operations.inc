@@ -410,7 +410,7 @@ static bool instrumentDevice(const Scope& scope, const InstrumentLoadRefs& refs,
     if (!root) return false;
     struct Release { BridgeUnknown* p; ~Release() { p->release(); } } release{root};
     if (uintptr_t(root) != scope.root || !pluginSameProject(refs.project)) return false;
-    const auto tree = project_track_tree::capture(root, true);
+    const auto tree = project_track_tree::captureOwners(root);
     if (!tree.complete) return false;
     auto read = [](uintptr_t p, void* result, size_t size) { return nativeWindowContextRead(p, result, size); };
     const auto image = uintptr_t(GetModuleHandleW(nullptr));

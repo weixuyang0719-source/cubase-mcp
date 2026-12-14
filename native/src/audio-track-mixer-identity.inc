@@ -23,7 +23,7 @@ static bool audioOwner(const project_track_tree::Node& node, Row& out, const cha
  return true;
 }
 static bool captureRows(BridgeUnknown*project,UnifiedTrackFresh&mixer,uintptr_t ref,project_track_tree::Frame&tree,Row&out,const char*&error){
- tree=project_track_tree::capture(project);const project_track_tree::Node*node=nullptr;
+ tree=project_track_tree::captureTrackRows(project,false,true);const project_track_tree::Node*node=nullptr;
  for(auto&n:tree.nodes)if(n.id==ref){if(node){error="duplicate_project_track_identity";return false;}node=&n;}
  if(!tree.complete){error="fresh_verified_MAudioTrackEvent_required";return false;}if(!node){error="track_ref_not_in_project_track_tree";return false;}if(!node->track){error="track_ref_is_not_a_track";return false;}if(!node->type.verified||!node->type.type){error="track_type_unverified";return false;}if(strcmp(node->type.type->name,"MAudioTrackEvent")){error="track_is_not_an_Audio_track";return false;}
  if(!audioOwner(*node,out,error)||!mixer.mixerCurrent())return false;

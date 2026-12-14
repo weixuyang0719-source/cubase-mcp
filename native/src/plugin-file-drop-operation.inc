@@ -368,6 +368,9 @@ static void drop(FILE* f, unsigned long long id, const char* text) {
                 p.beforeKnown = true; p.beforeComponentOnly = !s.state.controllerComplete;
                 p.beforeComp = s.state.component; if (s.state.controllerComplete) p.beforeCont = s.state.controller;
             }
+            // A plug-in may not expose a baseline. A lost owner or a failed
+            // read window during getState must not queue a drop to a stale editor.
+            if (!ops.current()) { p = Pending{}; refuse(f, "instrument_owner_changed_nothing_queued"); return; }
             if (!journalDurable("queued_stateless", p, p.beforeKnown ? "reference_state_read" : "reference_state_unreadable") || !ensureMessageWindow()) {
                 p = Pending{}; refuse(f, "durable_drop_journal_or_message_window_unavailable_nothing_queued"); return;
             }

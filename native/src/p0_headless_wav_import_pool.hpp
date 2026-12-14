@@ -91,7 +91,18 @@ static bool metadata(uintptr_t image, uintptr_t clip, const Input& input,
 // Independently traverse only the actual Audio branch from native Pool, using
 // the same iterator and selector mode as native duplicate-source search.
 // A same name without matching bound path/metadata is never a hit.
-static bool find(uintptr_t image, const State& p, const Input& input, Match& out) {
+// D92. Diagnostics are scoped to one run on the bridge thread. No addresses,
+// event payload or media paths survive a read window in this telemetry.
+struct ReadCost {
+    double treeMs=0, poolMs=0;
+    unsigned trees=0, pools=0;
+    unsigned long long queries=0, hits=0, ticks=0;
+    std::chrono::steady_clock::time_point start;
+};
+// Only the owning bridge thread reads this. Keep numbers by value: an SEH
+// exit through the outer dispatcher must never leave a pointer to a dead stack.
+static ReadCost currentCost{};
+static bool scanPool(uintptr_t image, const State& p, const Input& input, Match& out) {
     struct Iterator {
         uintptr_t image;
         alignas(8) unsigned char bytes[0x50]{};
@@ -122,6 +133,18 @@ static bool find(uintptr_t image, const State& p, const Input& input, Match& out
         out = {clip, row};
     }
     return true;
+}
+
+static bool find(uintptr_t image, const State& p, const Input& input, Match& out) {
+    // Never keep a scan or cached region across attach(), submit, or another find.
+    const auto start=std::chrono::steady_clock::now();
+    bool ok=false;
+    auto scan=[&]{NativeRegionCacheScope regions; ok=scanPool(image,p,input,out);};
+    const bool safe=nativeGuardedWindow(scan,"audio_import_pool_rows");
+    ++currentCost.pools;
+    currentCost.poolMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+    if(!safe || !ok) out={};
+    return safe && ok;
 }
 
 static bool joined(uintptr_t image, const State& state, const Input& input, uintptr_t clip) {

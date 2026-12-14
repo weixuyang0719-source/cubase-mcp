@@ -47,7 +47,7 @@ struct PhaseClock{int i;std::chrono::steady_clock::time_point t=std::chrono::ste
 // every event fresh at least once; the scope clears on every exit. Lite (read-only) captures never use it.
 struct CachedAudio{uintptr_t id=0,parent=0;Audio audio;};
 struct CachedMidi{uintptr_t id=0,parent=0;std::shared_ptr<DynamicNormalLeftFrame>frame;};
-struct CaptureCache{bool enabled=false;uintptr_t fresh[2]{};std::vector<CachedAudio>audio;std::vector<CachedMidi>midi;std::vector<Graph>steps;std::unordered_map<uintptr_t,size_t>audioAt,midiAt;/*build 45 (R39): id -> row, was a linear scan per node*/};
+struct CaptureCache{bool enabled=false;uintptr_t fresh[2]{};std::unordered_set<uintptr_t> freshCopies;std::vector<CachedAudio>audio;std::vector<CachedMidi>midi;std::vector<Graph>steps;std::unordered_map<uintptr_t,size_t>audioAt,midiAt;/*build 45 (R39): id -> row, was a linear scan per node*/};
 static CaptureCache captureCache;
 static void invalidateCaptureCache(){captureCache.audio.clear();captureCache.midi.clear();captureCache.audioAt.clear();captureCache.midiAt.clear();clearNativeRegionCache();}
 struct CaptureCacheScope{
@@ -65,7 +65,7 @@ struct CaptureCacheSubmitPause{
  ~CaptureCacheSubmitPause(){invalidateCaptureCache();captureCache.enabled=wasEnabled;nativeRegionCache.suspended=regionsWereSuspended;}
  CaptureCacheSubmitPause(const CaptureCacheSubmitPause&)=delete;CaptureCacheSubmitPause&operator=(const CaptureCacheSubmitPause&)=delete;
 };
-static bool cacheUsable(uintptr_t id){return captureCache.enabled&&captureMode.midiContent&&!captureMode.onlyAudio&&id&&id!=captureCache.fresh[0]&&id!=captureCache.fresh[1];}
+static bool cacheUsable(uintptr_t id){return captureCache.enabled&&captureMode.midiContent&&!captureMode.onlyAudio&&id&&id!=captureCache.fresh[0]&&id!=captureCache.fresh[1]&&!captureCache.freshCopies.count(id);}
 static Audio audio(BridgeUnknown*g,BridgeUnknown*parent,BridgeUnknown*own,const std::vector<int>&path,const unsigned char*h){Audio a;std::unique_ptr<PhaseClock>clock(new PhaseClock(0));a.id=(uintptr_t)g;a.path=path;if(!copiedEventName(g,a.name)){a.error="bounded_Audio_name_unreadable";return a;}
  a.payload=audio_event_payload::capture(read,nullptr,a.id,(uintptr_t)h);if(!a.payload.complete){a.error=a.payload.error;return a;}
  clock.reset(new PhaseClock(1));if(!audio_context_probe::secondsContext(parent,h)){a.error="qualified_parent_project_seconds_context_required";return a;}

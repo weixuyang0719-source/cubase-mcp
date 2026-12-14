@@ -12,7 +12,7 @@ static bool mixerInstrumentParameterAcquireBound(void*channels,const StripStanda
  BridgeUnknown*canonical=pluginStandardIdentity((BridgeUnknown*)channel);BridgeUnknown*project=currentProjectOwned();
  struct Release{BridgeUnknown*a,*b;~Release(){if(a)a->release();if(b)b->release();}}release{canonical,project};
  if(!canonical||!project)return fail("formal_project_and_channel_identity_required");
- auto tree=project_track_tree::capture(project,true);if(!tree.complete)return fail("complete_typed_Instrument_track_directory_required");
+ auto tree=project_track_tree::captureOwners(project);if(!tree.complete)return fail("complete_typed_Instrument_track_directory_required");
  auto read=[](uintptr_t a,void*d,size_t n){return nativeWindowContextRead(a,d,n);};auto image=(uintptr_t)GetModuleHandleW(nullptr);
  uintptr_t track=0;unsigned matches=0;
  for(auto&n:tree.nodes)if(n.track&&n.type.verified&&!strcmp(n.type.type->kind,"native_instrument_track_event")){
@@ -22,6 +22,8 @@ static bool mixerInstrumentParameterAcquireBound(void*channels,const StripStanda
   bool same=identity==canonical;identity->release();if(same){if(receiver.empty)return fail("formal_Instrument_slot_is_empty");track=n.id;++matches;}
  }
  if(matches!=1)return fail("unique_formal_Instrument_to_Mixer_identity_join_required");
+ project_track_tree::TrackRoute route;
+ if(!route.bind(tree,track))return fail("formal_Instrument_owner_path_required");
  char scope[180]{};sprintf_s(scope,"expected_pid=%u:expected_root=%llx:track_ref=%llx",GetCurrentProcessId(),(unsigned long long)(uintptr_t)project,(unsigned long long)track);
  bool acquired=false;std::string reason;
  instrument_preset_state_native::withSession(nullptr,scope,[&](auto&,const vst_instrument_routing::Instrument&target,BridgeUnknown*ownedProject,auto&current,auto&memory,uintptr_t base,uint64_t){
@@ -41,7 +43,7 @@ static bool mixerInstrumentParameterAcquireBound(void*channels,const StripStanda
    else binding->inputError=why.empty()?"formal_input_directory_unqualified":why;
   }
 
- },&reason,true,allowRunningTransport);
+ },&reason,true,allowRunningTransport,&route);
  if(!acquired)return fail(reason.empty()?"formal_Instrument_parameter_session_unavailable":reason.c_str());
  if(error)*error=nullptr;return true;
 }

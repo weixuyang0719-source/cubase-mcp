@@ -15,12 +15,13 @@ struct Target {
   return root && root==rhs.root && generic==rhs.generic && trackPrimary==rhs.trackPrimary && owner==rhs.owner && path==rhs.path;
  }
 };
-static bool capture(P project, uintptr_t expectedRoot, uintptr_t trackRef,
-                    const unsigned char* image, Target& out) {
+// Called synchronously with the tree from this exact check. Walk the live path
+// and qualify the event and both primary interfaces again; do not keep the tree.
+static bool captureFromFrame(P project, uintptr_t expectedRoot, uintptr_t trackRef,
+                    const unsigned char* image, const project_track_tree::Frame& frame, Target& out) {
  out=Target{};
  if(!project || (uintptr_t)project!=expectedRoot || !trackRef || !image ||
     !audioContextProbeBinary(image) || !normalLeftProfile(image)) return false;
- auto frame=project_track_tree::captureTracksIteratively(project);
  if(!frame.complete) return false;
  const project_track_tree::Node* node=nullptr;
  for(const auto& n:frame.nodes) if(n.id==trackRef) {
@@ -81,5 +82,13 @@ static bool capture(P project, uintptr_t expectedRoot, uintptr_t trackRef,
  out.root=expectedRoot;out.generic=trackRef;out.trackPrimary=contextTrack;out.owner=role.owner_id;
  out.path=node->path;out.event=std::move(event);out.context=std::move(context);
  return true;
+}
+[[maybe_unused]] static inline bool capture(P project, uintptr_t expectedRoot, uintptr_t trackRef,
+                    const unsigned char* image, Target& out) {
+ out=Target{};
+ if(!project || (uintptr_t)project!=expectedRoot || !trackRef || !image ||
+    !audioContextProbeBinary(image) || !normalLeftProfile(image)) return false;
+ const auto frame=project_track_tree::captureTracksIteratively(project);
+ return captureFromFrame(project,expectedRoot,trackRef,image,frame,out);
 }
 }

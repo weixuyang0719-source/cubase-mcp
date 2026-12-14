@@ -155,14 +155,13 @@ _FIRST_PAGE = 256
 
 
 _PUBLISHED_CACHE: dict[str, dict[int, PluginParameter]] = {}
-_PUBLISHED_COMPLETE: set[str] = set()   # d54.1 d7: plugin_ids whose cached listing is the whole list
 
 
 def _remember_published(plugin_id: str, known: dict[int, PluginParameter]) -> None:
     merged = {**_PUBLISHED_CACHE.pop(plugin_id, {}), **known}
     _PUBLISHED_CACHE[plugin_id] = merged
     while len(_PUBLISHED_CACHE) > 32:
-        _PUBLISHED_CACHE.pop(next(iter(_PUBLISHED_CACHE)))
+        forget_published(next(iter(_PUBLISHED_CACHE)))
 
 
 def _instrument_id(plugin_id: str) -> bool:
@@ -171,9 +170,9 @@ def _instrument_id(plugin_id: str) -> bool:
 
 def forget_published(plugin_id: str) -> None:
     _PUBLISHED_CACHE.pop(plugin_id, None)
-    _PUBLISHED_COMPLETE.discard(plugin_id)
 
 
+@fresh_reads()
 def _published_parameters(session: MailboxSession, project: "Project", plugin_id: str,
                           wanted: list[int] | None = None) -> dict[int, PluginParameter] | None:
     """Parameters the plugin publishes, keyed by id; None when the list cannot be read (preflight is skipped).
@@ -182,10 +181,13 @@ def _published_parameters(session: MailboxSession, project: "Project", plugin_id
     of parameter_ids_error cannot change after that); a missing or read-only id still reads the whole list so the
     message can name the full count. The first page is small so the common case (low ids) is one short request."""
     want = set(wanted or ())
-    cached = _PUBLISHED_CACHE.get(plugin_id) if _instrument_id(plugin_id) or not want else None
+    # The same node/controller can change parameter names anywhere in its
+    # listing on program change. Never resolve names from cached pages, even
+    # inside an outer batch. Numeric instrument IDs retain the fast preflight.
+    cached = _PUBLISHED_CACHE.get(plugin_id) if want and _instrument_id(plugin_id) else None
     if want and cached and want <= cached.keys() and not any(cached[pid].get("read_only") for pid in want):
-        # Performance (deploy 23): the published list of one plugin instance (plugin_id carries its node and controller
-        # identity) is static metadata. Reusing it only skips this best-effort preflight page (~0.8 s on an
+        # Performance (deploy 23): the plugin_id carries the node and controller.
+        # Reusing indices only skips this best-effort preflight page (~0.8 s on an
         # instrument); the native write still validates each parameter id, and the automation-row lookup checks that
         # every row it reads by index is the requested parameter_id (else it falls back to the full listing).
         # Instruments only: their write wire carries the node and controller identity, so a swapped instrument is
@@ -194,20 +196,33 @@ def _published_parameters(session: MailboxSession, project: "Project", plugin_id
     try:
         known: dict[int, PluginParameter] = {}
         offset: int | None = 0
+        queue = []
+        count = None
         for _ in range(256):
-            page = read_plugin_parameters(session, project, plugin_id, offset, _FIRST_PAGE if offset == 0 else 256)
+            if not queue and not want and offset and type(count) is int and offset + 256 < count:
+                # A full name lookup needs all pages anyway. Short packets
+                # amortize exchanges without prefetching past an ID lookup.
+                offsets = list(range(offset, min(count, offset + 4 * 256), 256))
+                queue = _parameter_pages(session, project, plugin_id, offsets)
+            page = queue.pop(0) if queue else read_plugin_parameters(
+                session, project, plugin_id, offset, _FIRST_PAGE if offset == 0 else 256)
+            if count is not None and page.get("parameter_count") != count:
+                forget_published(plugin_id)
+                return None
+            count = page.get("parameter_count")
             rows = {row["parameter_id"]: row for row in page["parameters"]}
-            if (offset == 0 and not want and cached and plugin_id in _PUBLISHED_COMPLETE and rows
-                    and all(cached.get(pid, {}).get("title") == row.get("title") for pid, row in rows.items())):
-                # d54.1 d7 (Vital, 2,855 parameters: ~6 s per full listing, twice per call): the whole list of this
-                # instance is known; the first page still checks the instance (same ids and titles), the rest is reused.
-                return {**cached, **rows}
+            if known.keys() & rows.keys():
+                # A repeated ID across pages means the listing is inconsistent.
+                forget_published(plugin_id)
+                return None
             known.update(rows)
             offset = page["next_offset"]
             if offset is None or (want and want <= known.keys() and not any(known[pid].get("read_only") for pid in want)):
-                _remember_published(plugin_id, known)
                 if offset is None:
-                    _PUBLISHED_COMPLETE.add(plugin_id)
+                    # A complete listing supersedes old metadata, including
+                    # parameters that disappeared after a program change.
+                    forget_published(plugin_id)
+                _remember_published(plugin_id, known)
                 return known
         return None
     except Exception:  # noqa: BLE001 - preflight is best effort; the native write still validates each parameter
@@ -605,6 +620,7 @@ def search_plugin_parameters(
     include_hidden: bool = False,
     offset: int = 0,
     limit: int = 40,
+    title_sample: list[str] | None = None,
 ) -> SearchPluginParamsResult:
     """Read and filter a plugin's SDK parameters across all pages in one MCP tool call."""
     if offset < 0 or not 1 <= limit <= 200:
@@ -635,18 +651,31 @@ def search_plugin_parameters(
     all_matched: list[PluginParameter] = []
     partial: list[tuple[int, PluginParameter]] = []   # d54.1 d7: rows matching some of the words
     terms = needle.split()
-    total = 0
+    total = None
+    seen_ids = set()
     stopped_early = False
     # d53c (live, HALion 7 with 9,793 parameters): a bindings page costs ~70 ms in Cubase whatever its size and holds at
     # most 256 rows, so pages are full (was 128: 77 pages, 8.4 s) and, after the first, go 16 per exchange (read_batch).
     queue: list[PluginParameters] = [read_plugin_parameters(session, project, plugin_id, 0, 256)]
     while queue:
         page = queue.pop(0)
+        if total is not None and page["parameter_count"] != total:
+            forget_published(plugin_id)
+            raise BridgeError("The plugin parameter count changed during the search. Read the parameters again.")
         total = page["parameter_count"]
         for param in page["parameters"]:
+            # Validate the complete page before filtering, including hidden rows.
+            if param["parameter_id"] in seen_ids:
+                forget_published(plugin_id)
+                raise BridgeError("Cubase returned a repeated parameter ID across pages. Read the parameters again.")
+            seen_ids.add(param["parameter_id"])
             _annotate_unit(param)
             if not include_hidden and param["hidden"]:
                 continue
+            # The empty-result HALion hint uses the first six visible titles.
+            # Take them from this exact read, before filtering, even across pages.
+            if title_sample is not None and len(title_sample) < 6:
+                title_sample.append(str(param.get("title") or ""))
             if automatable_only and not param["can_automate"]:
                 continue
             if needle:

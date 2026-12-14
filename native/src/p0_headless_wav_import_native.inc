@@ -106,7 +106,10 @@ static bool editableTrack(uintptr_t host, const ticket3_audio_owner::Target& tar
 }
 
 static bool capture(Host& host, Frame& tree) {
+    const auto start=std::chrono::steady_clock::now();
     tree = project_track_tree::captureTracksIteratively(host.project.value);
+    ++pool_native::currentCost.trees;
+    pool_native::currentCost.treeMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
     return tree.complete && tree.nodes.size() <= 8192;
 }
 
@@ -153,7 +156,7 @@ static bool observedEvent(Host& host, Receipt& r, const Frame& tree) {
     if (!audio_context_probe::resolve(host.project.value, {r.scope.pid, r.scope.root, std::move(path)}, item) ||
         (uintptr_t)item.event != r.event || !audio_context_probe::eventRole(item.event, host.h)) return false;
     ticket3_audio_owner::Target parent;
-    if (!ticket3_audio_owner::capture(host.project.value, r.scope.root, r.track, host.h, parent)) return false;
+    if (!ticket3_audio_owner::captureFromFrame(host.project.value, r.scope.root, r.track, host.h, tree, parent)) return false;
     const auto po = probeMidiTimeContext(item.parent, host.h);
     if (po.error || po.owner_id != parent.owner || !audio_context_probe::secondsContext(item.parent, host.h))
         return false;
@@ -173,12 +176,22 @@ static bool observedEvent(Host& host, Receipt& r, const Frame& tree) {
 }
 
 static void emit(FILE* f, const Receipt* r, const char* error, bool ok, bool undone = false,
-        bool released = false, bool unchanged = false) {
+        bool released = false, bool unchanged = false, bool includeTiming = true) {
     fprintf(f, "\"ok\":%s,\"submitted\":%s,\"effect_verified\":%s,\"pool_attachment_attempted\":%s,"
         "\"timeline_event_undone\":%s,\"receipt_released\":%s,\"file_deleted\":false,"
         "\"headless\":true,\"native_dialog_invoked\":false,\"automatic_retry\":false,\"prior_redo_present\":%s,",
         tf(ok), tf(r && r->submit), tf(ok && r && r->verified), tf(r && r->poolAttempted),
         tf(undone), tf(released), tf(r && r->previousRedo));
+    if(includeTiming){
+        const auto& cost=pool_native::currentCost;
+        LARGE_INTEGER hz{}; QueryPerformanceFrequency(&hz);
+        const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-cost.start).count();
+        fprintf(f,"\"import_timing\":{\"until_reply_ms\":%.3f,\"tree_scans\":%u,\"tree_ms\":%.3f,"
+            "\"pool_scans\":%u,\"pool_ms\":%.3f,\"virtual_queries\":%llu,\"virtual_query_hits\":%llu,\"virtual_query_ms\":%.3f},",
+            elapsed,cost.trees,cost.treeMs,cost.pools,cost.poolMs,
+            nativeVirtualQueryCount-cost.queries,nativeVirtualQueryHits-cost.hits,
+            hz.QuadPart ? double(nativeVirtualQueryTicks-cost.ticks)*1000.0/double(hz.QuadPart) : 0.);
+    }
     fputs("\"pool_clip_state\":", f);
     jsonString(f, r && r->poolConfirmed ? (r->poolCreated ? "created" : "reused") : nullptr);
     fputs(",\"dest_audio_path\":", f);
@@ -245,7 +258,7 @@ static void import(FILE* f, uint64_t id, const char* wire) {
     }
     ticket3_audio_owner::Target target;
     if (!capture(host, plan.before) ||
-        !ticket3_audio_owner::capture(host.project.value, op.root, op.track, host.h, target)) {
+        !ticket3_audio_owner::captureFromFrame(host.project.value, op.root, op.track, host.h, plan.before, target)) {
         fail("literal_existing_Audio_track_reference_required_no_fallback"); return;
     }
     if (!editableTrack(host.runtime.image, target)) {
@@ -254,9 +267,9 @@ static void import(FILE* f, uint64_t id, const char* wire) {
     const auto fresh = [&]() {
         ticket3_audio_owner::Target freshTarget;
         Frame check;
-        return ticket3_audio_owner::capture(host.project.value, op.root, op.track, host.h, freshTarget) &&
+        return capture(host, check) && samePeers(plan.before, check) &&
+            ticket3_audio_owner::captureFromFrame(host.project.value, op.root, op.track, host.h, check, freshTarget) &&
             target.sameIdentity(freshTarget) && editableTrack(host.runtime.image, freshTarget) &&
-            capture(host, check) && samePeers(plan.before, check) &&
             host.poolMatches(plan) && originalHistory(host, plan) && source.stable();
     };
     if (!fresh() || host.otherPending()) { fail("active_Audio_target_or_project_changed_before_import"); return; }
@@ -464,9 +477,13 @@ static void control(FILE* f, const char* wire, Action action) {
 
 static void run(FILE* f, uint64_t id, const char* wire, Action action) try {
     if (!liveBroker || !bridgeThread || GetCurrentThreadId() != bridgeThread || busy) {
-        emit(f, nullptr, "owning_native_project_thread_required", false); return;
+        emit(f, nullptr, "owning_native_project_thread_required", false, false, false, false, false); return;
     }
     struct Execution { Execution() { busy = true; } ~Execution() { busy = false; } } execution;
+    auto& cost=pool_native::currentCost;
+    cost={};
+    cost.queries=nativeVirtualQueryCount; cost.hits=nativeVirtualQueryHits; cost.ticks=nativeVirtualQueryTicks;
+    cost.start=std::chrono::steady_clock::now();
     if (action == Action::Import) import(f, id, wire);
     else control(f, wire, action);
 } catch (const std::bad_alloc&) {

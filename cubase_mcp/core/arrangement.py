@@ -17,7 +17,8 @@ if TYPE_CHECKING:
 ClipKind = Literal["midi_part", "audio_event", "audio_part"]
 _CLIP_CLASSES = {"midi_part": "MMidiPartEvent", "audio_event": "MAudioEvent", "audio_part": "MAudioPartEvent"}
 _NATIVE_PART_BATCH_SIZE = 8
-_NATIVE_AUDIO_GRAPH_NODE_LIMIT = 512
+_LEGACY_AUDIO_GRAPH_NODE_LIMIT = 512
+_CONTEXT_READ_PAGE = 8  # bound work per host turn on the targeted fallback only
 
 
 class ArrangementItem(TypedDict):
@@ -209,13 +210,47 @@ def _audio_start_length(reply: dict, project: "Project", clip: _Clip) -> tuple[f
     return None
 
 
+def _context_replies(session: MailboxSession, project: "Project", commands: list[str]):
+    """Return answers in wire order. Each context row still has to verify identity and both reads."""
+    batch = (transaction.READ_BATCH and "read_batch" in (getattr(session, "capabilities", ()) or ())
+             and transaction.read_batchable("inspect_audio_event_context_comparison"))
+    for group in batched(commands, _CONTEXT_READ_PAGE):
+        if batch and len(group) > 1:
+            try:
+                envelope = session.call(transaction.encode_read_batch(list(group)), defer=False)
+            except BridgeError:
+                envelope = {}
+            items = envelope.get("items")
+            if (envelope.get("read_batch") is True and _same_host(envelope, project)
+                    and isinstance(items, list) and len(items) == len(group)):
+                for answer in items:
+                    yield ({"pid": envelope["pid"], "thread": envelope["thread"], **answer}
+                           if isinstance(answer, dict) else {})
+                continue
+            if envelope.get("read_batch") is True:
+                # Do not substitute a new snapshot for a partial or wrong-host batch.
+                yield from ({} for _ in group)
+                continue
+        for command in group:
+            yield _read(session, command)
+
+
 def _read_audio(session: MailboxSession, project: "Project", page: list[tuple[_Clip, ArrangementItem]],
-                can_read_graph: bool) -> None:
+                node_count: int) -> None:
     rows = {}
-    if can_read_graph:
+    large = node_count > _LEGACY_AUDIO_GRAPH_NODE_LIMIT
+    caps = getattr(project, "capabilities", ()) or ()
+    # D91 graph capture is dynamic. Legacy parsers keep the old 512-node boundary.
+    if not large or "audio_large_geometry" in caps:
         seed, _ = page[0]
         command = f"inspect_audio_event_geometry:{project.wire}:event_path={seed.wire_path}:event_id={seed.ref}"
-        rows = _audio_geometry_rows(_read(session, command), project, seed)
+        try:
+            # Do not wrap a whole-project geometry response in a size-limited transaction.
+            snapshot = session.call(command, defer=False) if large else _read(session, command)
+            rows = _audio_geometry_rows(snapshot, project, seed)
+        except BridgeError:
+            pass
+    missing = []
     for clip, item in page:
         row = rows.get(clip.ref, {})
         bounds = _audio_seconds(row, clip)
@@ -225,14 +260,42 @@ def _read_audio(session: MailboxSession, project: "Project", page: list[tuple[_C
             if isinstance(muted := row.get("muted"), bool):
                 item["muted"] = muted
             continue
-        command = f"inspect_audio_event_context_comparison:{project.wire}:event_path={clip.wire_path}"
-        start_length = _audio_start_length(_read(session, command), project, clip)
+        missing.append((clip, item))
+    commands = [f"inspect_audio_event_context_comparison:{project.wire}:event_path={clip.wire_path}"
+                for clip, _ in missing]
+    for (clip, item), reply in zip(missing, _context_replies(session, project, commands), strict=True):
+        start_length = _audio_start_length(reply, project, clip)
         if start_length is None:
             item["timing_issue"] = "Cubase could not verify the Audio event's project timing."
         else:
             start, duration = start_length
             item.update(timing_status="partial", project_start_seconds=start, project_duration_seconds=duration,
                         timing_issue="Cubase verified the start and duration. The exact end is unavailable.")
+
+
+def read_audio_starts(session: MailboxSession, project: "Project", track_id: str,
+                      event_ids: set[str] | None = None) -> dict[str, float]:
+    """Read back direct audio children once. Never hydrate unrelated mutes, Parts, or other pages."""
+    from . import batch_scope
+    from .host import HEX_HANDLE
+
+    prefix = project.id + "."
+    if not track_id.startswith(prefix) or not HEX_HANDLE.fullmatch(track_id[len(prefix):]):
+        raise ValueError("Use a current project track ID from project_overview.")
+    with batch_scope.fresh_reads():
+        nodes = _tree_nodes(_read(session, f"inspect_project_track_tree:{project.wire}"), project)
+        if nodes is None:
+            return {}
+        if not any(n.get("formal_track_compatible") is True and prefix + n["event_ref"] == track_id for n in nodes):
+            # The user may have removed the track just after a successful write. Report unconfirmed IDs.
+            return {}
+        clips, _ = _clip_inventory(nodes, project, [track_id])
+        audio = [(c, ArrangementItem(id=prefix + c.ref, track_id=track_id, name=c.name, kind=c.kind,
+                                     timing_status="unavailable")) for c in clips if c.kind == "audio_event"
+                 and (event_ids is None or prefix + c.ref in event_ids)]
+        if audio:
+            _read_audio(session, project, audio, len(nodes))
+        return {item["id"]: item["project_start_seconds"] for _, item in audio if "project_start_seconds" in item}
 
 
 def _read_audio_mutes(session: MailboxSession, project: "Project", page: list[tuple[_Clip, ArrangementItem]]) -> None:
@@ -311,8 +374,7 @@ def read_arrangement(session: MailboxSession, project: "Project", track_ids: lis
         # d54.1 live: marker events (formal_track_compatible false) switched this off, yet the graph read qualified
         # with them present; the fallback then cost one ~250 ms exchange per Audio event (12.9 s for 51). The reply is
         # checked strictly (_audio_geometry_rows), so a graph that does not qualify still falls back, for one exchange.
-        can_read_graph = len(nodes) <= _NATIVE_AUDIO_GRAPH_NODE_LIMIT
-        _read_audio(session, project, audio, can_read_graph)
+        _read_audio(session, project, audio, len(nodes))
         _read_audio_mutes(session, project, audio)
     page["timing_complete"] = all(item["timing_status"] == "verified" for item in page["items"])
     return page

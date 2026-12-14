@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
 from .mailbox import BridgeError, MailboxSession
 from .mixer import MixerChannel, read_mixer_state
-from .plugins import _CID, _RECEIPT, _channel_address, _integer, _parameter_page, _scan_cache
+from .plugins import _CID, _RECEIPT, _channel_address, _integer, _page_wire, _parameter_page, _scan_cache
 
 if TYPE_CHECKING:
     from .host import Project
@@ -120,7 +120,7 @@ def _instrument_rows(frame: dict, project: "Project", native: str | None) -> tup
 
 
 def read_instrument_slots(session: MailboxSession, project: "Project",
-                          channel_id: str | None = None) -> InstrumentSlots:
+                          channel_id: str | None = None, *, read_windows: Callable | None = None) -> InstrumentSlots:
     native, serial = _channel_address(project, channel_id) if channel_id is not None else (None, None)
     before = read_mixer_state(session, project)
     candidates = {row["id"]: row for row in before["channels"] if row["role"] == "Synth"}
@@ -149,18 +149,26 @@ def read_instrument_slots(session: MailboxSession, project: "Project",
         by_id[key] = (row if key not in by_id and _integer(observed_serial, 1, 0xffff_ffff)
                       and track_id.partition("-")[2] == str(observed_serial) else {})
     slots = [_slot(channel, by_id.get(key, {}) if key in candidates else {}) for key, channel in channels.items()]
-    for slot in slots:
-        if slot["state"] != "loaded":
-            continue
-        try:
-            channel_wire, _ = _channel_address(project, slot["channel_id"])
-            _, identity = _parameter_page(session, project, channel_wire, 0, 0, 1, section="Instrument")
-        except BridgeError as exc:
-            slot["parameter_read_error"] = str(exc)
-            continue
-        slot["plugin_id"] = (
-            f"{slot['slot_id']}.0.{identity['node_identity_token']}.{identity['controller_identity_token']}"
-        )
+    # Inventory every occupied instrument through the same identity parser.
+    # The facade supplies short, single-use read packets on capable bridges.
+    loaded = [(slot, _channel_address(project, slot["channel_id"])[0])
+              for slot in slots if slot["state"] == "loaded"]
+
+    def identity_wire(item):
+        return [_page_wire(item[1], 0, 0, 1, "Instrument")]
+
+    groups = (read_windows(session, project, loaded, identity_wire)
+              if read_windows is not None and len(loaded) > 1 else [(session, loaded)])
+    for view, group in groups:
+        for slot, channel_wire in group:
+            try:
+                _, identity = _parameter_page(view, project, channel_wire, 0, 0, 1, section="Instrument")
+            except BridgeError as exc:
+                slot["parameter_read_error"] = str(exc)
+                continue
+            slot["plugin_id"] = (
+                f"{slot['slot_id']}.0.{identity['node_identity_token']}.{identity['controller_identity_token']}"
+            )
     complete = channel_id is not None or (before["complete"] and after["complete"]
                                          and reported == before["total_channels"] == after["total_channels"] == total
                                          and candidates.keys() == channels.keys())

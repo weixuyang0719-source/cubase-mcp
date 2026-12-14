@@ -206,9 +206,10 @@ static void step(FILE* f, const char* arg, bool redo) {
     }
     const char* command = redo ? kRedo : kUndo;
     ChannelsLease lease;
+    project_track_tree::TrackRoute ownerRoute;
     p0_background_plugin_load::Snapshot slotBefore, slotAfter;
     const char* slotError = nullptr;
-    if (verify.on && (!channelsLease(lease) || !p0_background_plugin_load::capture(lease.channels, verify.request, slotBefore, slotError))) {
+    if (verify.on && (!channelsLease(lease) || !p0_background_plugin_load::capture(lease.channels, verify.request, slotBefore, slotError, ownerRoute))) {
         service->release(); refuse(slotError ? slotError : "verify_slot_unreadable_no_dispatch"); return;
     }
     // R48 (build 46a): with a slot clause the step is the undo of a REPLACE in that slot, so the slot must hold the
@@ -246,13 +247,13 @@ static void step(FILE* f, const char* arg, bool redo) {
         for (;;) {
             p0_background_plugin_load::Snapshot now;
             const char* e = nullptr;
-            if (p0_background_plugin_load::capture(lease.channels, verify.request, now, e)) {
+            if (p0_background_plugin_load::capture(lease.channels, verify.request, now, e, ownerRoute)) {
                 const bool match = !now.empty && pluginUIDEqual(now.cid, verify.expected);
                 slotRead = true; slotAfter = std::move(now);
                 if (match) { slotVerified = true; break; }
             }
             waited = GetTickCount() - start;
-            if (waited >= kVerifyBudgetMs || bridge_edit::fault().any) break;
+            if (ownerRoute.faulted || waited >= kVerifyBudgetMs || bridge_edit::fault().any) break;
             editPumpFor(50);
         }
         waited = GetTickCount() - start;
