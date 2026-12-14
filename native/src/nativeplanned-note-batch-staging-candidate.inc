@@ -1,0 +1,46 @@
+#pragma once
+#include "fixed-anchor-duration-native.hpp"
+static GrowVec<FixedAnchorDurationMetadata> nativePlannedCanonicalMetadata;   // build 45: was [64]
+// Include after production native duration planner and existing batch helpers.
+static bool applyNativePlannedStagingItem(const MidiNoteBatchItem&desired,const NativeDurationPlan&plan,MidiNoteBatchItem&staged){staged=desired;if(desired.move&&!desired.length)return false;if(!desired.length)return true;if(!plan.available||!std::isfinite(plan.stagingSeconds)||plan.stagingSeconds<=0||!plan.endpointIdentityAccepted)return false;staged.duration=plan.stagingSeconds;return true;}
+
+static bool prepareNativePlannedBatchStaging(const MidiNoteBatchItem*desired,BridgeUnknown*const*events,int count,BridgeUnknown*context,const unsigned char*h,const MidiUnifiedSnapshot&before,MidiNoteBatchItem*staged,NativeDurationPlan*plans,const char**error,bool canonicalizeFixedAnchor=false,MidiNoteBatchItem*accepted=nullptr){
+ *error="invalid_nativeplanned_batch_scope";if(!desired||!events||!context||!staged||!plans||!before.complete||count<1||count>midiNoteBatchCap)return false;
+ // Current contract requires explicit canonical duration when moving across tempo.
+ // This avoids silently preserving physical seconds when a native move preserves musical length.
+ for(int i=0;i<count;++i){if(desired[i].move&&!desired[i].length){*error="nativeplanned_move_requires_explicit_canonical_duration";return false;}if(!events[i]||(uintptr_t)events[i]!=desired[i].eventId){*error="nativeplanned_event_identity_mismatch";return false;}for(int j=0;j<i;++j)if(desired[i].eventId==desired[j].eventId){*error="duplicate_nativeplanned_target";return false;}}
+ unsigned char iid[16];if(!readableNative(h+0x7794438,16)){*error="context_iid_unreadable";return false;}memcpy(iid,h+0x7794438,16);BridgeUnknown*primary=nullptr;if(context->query(iid,(void**)&primary)!=OK||!primary){if(primary)primary->release();*error="retained_primary_context_required";return false;}
+ bool ok=true;for(int i=0;i<count;++i){staged[i]=desired[i];plans[i]=NativeDurationPlan{};nativePlannedCanonicalMetadata[i]={};if(!desired[i].length)continue;const MidiNoteRow*row=nullptr;for(int j=0;j<before.read.count;++j)if(before.read.rows[j].eventId==desired[i].eventId){row=&before.read.rows[j];break;}
+  if(!row||!row->vtableMatchesNoteClass||(uintptr_t)events[i]<0x20){*error="fresh_stored_note_and_before_start_required";ok=false;break;}double start=desired[i].move?desired[i].start:row->start,end=start+desired[i].duration;
+  if(canonicalizeFixedAnchor){if(!accepted||desired[i].move||desired[i].pitch||desired[i].velocity){*error="canonical_fixed_anchor_trim_requires_duration_only";ok=false;break;}plans[i]=planCanonicalFixedAnchorDuration((uintptr_t)primary,(uintptr_t)events[i]-0x20,h,row->start,desired[i].duration,nativePlannedCanonicalMetadata[i]);if(plans[i].available){accepted[i]=desired[i];accepted[i].duration=nativePlannedCanonicalMetadata[i].target.acceptedDuration;}}
+  else{plans[i]=planVerifiedNativeDuration((uintptr_t)primary,(uintptr_t)events[i]-0x20,h,row->start,start,end,accepted!=nullptr);   // build 50: snap to the host's canonical seconds
+   if(plans[i].available&&plans[i].snapped&&accepted){accepted[i]=desired[i];if(desired[i].move)accepted[i].start=plans[i].desiredStart;accepted[i].duration=plans[i].desiredEnd-plans[i].desiredStart;}}
+  if(!plans[i].available){*error=plans[i].error;ok=false;break;}
+  // ONLY stage vector is compensated; original desired vector remains exact readback target.
+  if(!applyNativePlannedStagingItem((canonicalizeFixedAnchor||(plans[i].snapped&&accepted))?accepted[i]:desired[i],plans[i],staged[i])){*error="nativeplanned_staging_assignment_rejected";ok=false;break;}
+ }
+ primary->release();if(ok)*error=nullptr;return ok;
+}
+static void emitNativePlannedStagingSummary(FILE*f,const MidiNoteBatchItem*desired,const NativeDurationPlan*plans,int count){fputs(",\"native_duration_plans\":[",f);for(int i=0;i<count;++i){if(i)fputc(',',f);fprintf(f,"{\"event_id\":\"%llx\",\"planned_duration\":%s",(unsigned long long)desired[i].eventId,plans[i].available?"true":"false");if(plans[i].snapped)fprintf(f,",\"snapped_to_canonical\":true,\"requested_start_seconds\":%.17g,\"requested_end_seconds\":%.17g",plans[i].requestedStart,plans[i].requestedEnd);if(plans[i].available)fprintf(f,",\"desired_start_seconds\":%.17g,\"desired_end_seconds\":%.17g,\"desired_duration_seconds\":%.17g,\"before_start_seconds\":%.17g,\"internal_staging_duration_seconds\":%.17g,\"desired_native_length\":%.17g,\"native_staged_length\":%.17g,\"raw_native_length_exact\":%s,\"canonical_endpoint_identity_accepted\":%s",plans[i].desiredStart,plans[i].desiredEnd,desired[i].duration,plans[i].beforeStart,plans[i].stagingSeconds,plans[i].desiredNativeLength,plans[i].stagedNativeLength,plans[i].stagedNativeLength==plans[i].desiredNativeLength?"true":"false",plans[i].endpointIdentityAccepted?"true":"false");if(nativePlannedCanonicalMetadata[i].requested){auto&m=nativePlannedCanonicalMetadata[i];fprintf(f,",\"fixed_stored_anchor_verified\":%s,\"observed_getter_start_seconds\":%.17g,\"stored_local_start\":%.17g,\"stored_native_length_before\":%.17g,\"canonical_anchor_seconds\":%.17g,\"requested_duration_seconds\":%.17g,\"requested_end_seconds\":%.17g,\"accepted_end_seconds\":%.17g,\"accepted_duration_seconds\":%.17g,\"duration_delta_seconds\":%.17g,\"accepted_end_verified\":%s,\"canonicalization_source\":\"native_tempo_map_roundtrip_not_GUI_Snap_or_Quantize\",\"canonicalization_unit\":\"project_seconds\",\"canonicalization_error\":",m.storedAnchorVerified?"true":"false",m.observedGetterStart,m.storedLocalStart,m.storedNativeLength,m.canonicalAnchorScalar,m.target.requestedDuration,m.target.requestedEnd,m.target.acceptedEnd,m.target.acceptedDuration,m.target.deltaSeconds,m.target.available?"true":"false");jsonString(f,m.error);fprintf(f,",\"observed_to_canonical_start_representation_delta_seconds\":%.17g,\"stored_start_before_bits\":\"%016llx\",\"stored_start_after_read\":%s,\"stored_start_bits_preserved\":%s,\"stored_start_after_bits\":",m.canonicalAnchorScalar-m.observedGetterStart,(unsigned long long)native_time_endpoint::bits(m.storedLocalStart),plans[i].storedNativeRead?"true":"false",m.storedStartBitsPreserved?"true":"false");if(plans[i].storedNativeRead)fprintf(f,"\"%016llx\"",(unsigned long long)native_time_endpoint::bits(plans[i].storedLocalStart));else fputs("null",f);}fputc('}',f);}fputs("],\"native_plan_policy\":\"canonical endpoint identity exact; target span and actual staged length reported separately; raw stored length requires independent readback; move-only rejected; compensated staging only; desired seconds readback preserved\"",f);}
+
+static PartStartFrame nativePlannedStoredEndpointFrame;
+static bool verifyNativePlannedStoredEndpoints(BridgeUnknown*project,uintptr_t part,const unsigned char*host,const MidiUnifiedSnapshot&expected,const MidiNoteBatchItem*items,NativeDurationPlan*plans,int count){
+ bool applicable=false;for(int i=0;i<count;++i)applicable=applicable||items[i].length;if(!applicable)return true;
+ if(!capturePartStartFrame(project,part,host,nativePlannedStoredEndpointFrame)||!midiUnifiedEqual(expected,nativePlannedStoredEndpointFrame.all))return false;
+ auto calls=nativeTimeVerifiedCalls((uintptr_t)host);bool all=true;
+ for(int i=0;i<count;++i){if(!items[i].length)continue;auto&p=plans[i];int at=-1;
+  for(int j=0;j<nativePlannedStoredEndpointFrame.all.read.count;++j)if(nativePlannedStoredEndpointFrame.all.read.rows[j].eventId==items[i].eventId){at=j;break;}
+  if(at<0||!nativePlannedStoredEndpointFrame.all.read.rows[at].vtableMatchesNoteClass||!p.available||!p.endpointIdentityAccepted){all=false;continue;}
+  p.storedLocalStart=nativePlannedStoredEndpointFrame.childNativeStart[at];p.storedNativeLength=nativePlannedStoredEndpointFrame.childNativeLength[at];p.storedNativeRead=true;
+  void*map=(void*)(uintptr_t)p.effective.descriptor.payload8;
+  p.storedEndpointAccepted=native_endpoint_identity::verifyStoredReadback(p.endpointInput,p.storedLocalStart,p.storedNativeLength,[&](double s){return calls.fromScalar(map,s);},[&](double n){return calls.toScalar(map,n);});if(nativePlannedCanonicalMetadata[i].requested){auto&m=nativePlannedCanonicalMetadata[i];m.storedStartBitsPreserved=! compat_pins::compare(&m.storedLocalStart,&p.storedLocalStart,sizeof(double));p.storedEndpointAccepted=p.storedEndpointAccepted&&m.storedStartBitsPreserved;}all=all&&p.storedEndpointAccepted;
+ }
+ return all;
+}
+static void emitNativePlannedStoredEndpoints(FILE*f,const MidiNoteBatchItem*items,const NativeDurationPlan*plans,int count){
+ fputs(",\"stored_native_endpoints\":[",f);bool comma=false;
+ for(int i=0;i<count;++i){if(!items[i].length)continue;if(comma)fputc(',',f);comma=true;const auto&p=plans[i];
+  fprintf(f,"{\"event_id\":\"%llx\",\"read\":%s,\"canonical_endpoint_identity_verified\":%s,\"stored_local_start\":%.17g,\"stored_native_length\":%.17g,\"stored_length_equals_staged\":%s}",(unsigned long long)items[i].eventId,p.storedNativeRead?"true":"false",p.storedEndpointAccepted?"true":"false",p.storedLocalStart,p.storedNativeLength,p.storedNativeRead&&p.storedNativeLength==p.stagedNativeLength?"true":"false");
+ }
+ fputc(']',f);
+}

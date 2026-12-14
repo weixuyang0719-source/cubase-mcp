@@ -1,0 +1,74 @@
+"""Build only. All generated sources, objects and compiler logs stay outside src."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parent
+HOST_SHA = "8da1ef82ab0d005ca87568308212629eb55fa4a0ae01ef0aefc720eccf373763"
+DLL = "CodexMultiBridge.dll"
+MANIFEST = "multi_bridge.manifest.json"
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, default=ROOT / "build", help="Output directory")
+    args = parser.parse_args()
+    out = args.out.resolve()
+    if sys.flags.optimize or sys.version_info < (3, 12):
+        raise SystemExit("Use Python 3.12+ without -O.")
+    if os.name != "nt" or not shutil.which("cl.exe") or not shutil.which("link.exe"):
+        raise SystemExit("Run in an x64 Native Tools Command Prompt for Visual Studio with the Windows SDK.")
+    if os.environ.get("VSCMD_ARG_TGT_ARCH", "x64").lower() not in ("amd64", "x64"):
+        raise SystemExit("Use the x64 compiler target.")
+    if out.is_relative_to(ROOT / "src"):
+        raise SystemExit("Keep outputs outside src.")
+    out.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="CubaseMCP-build-") as tmp:
+        tree = Path(tmp) / "src"
+        shutil.copytree(ROOT / "src", tree, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        env = dict(os.environ, TMP=tmp, TEMP=tmp, PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
+        for key in ("CL", "_CL_", "LINK", "_LINK_", "PYTHONOPTIMIZE", "PYTHONPATH"):
+            env.pop(key, None)
+
+        def run(cmd):
+            subprocess.run(cmd, cwd=tree, env=env, check=True)
+
+        run([sys.executable, "-B", "prepare_multi_bridge.py"])
+        metadata = json.loads((tree / MANIFEST).read_text(encoding="utf-8"))
+        for group in ("inputs", "generated"):
+            for rel, expected in metadata[group].items():
+                p = (tree / rel).resolve()
+                if not p.is_relative_to(tree) or sha(p)[:16] != expected:
+                    raise SystemExit("Generation mismatch: " + rel)
+        run([sys.executable, "-B", "check_raw_memory_gate.py"])
+        common = ["cl.exe", "/nologo", "/MT", "/EHsc", "/bigobj", "/W4", "/utf-8", "/std:c++17"]
+        run(common + ["/LD", "multi_bridge.cpp", "user32.lib", "winmm.lib", "/link", "/OUT:" + DLL])
+        run(common + [str(ROOT / "tests" / "checks.cpp"), "/I.", "/Fe:checks.exe"])
+        run([str(tree / "checks.exe")])
+        blob = (tree / DLL).read_bytes()
+        if (metadata["build_id"].encode("ascii") not in blob or bytes.fromhex(HOST_SHA) not in blob
+                or blob[int.from_bytes(blob[60:64], "little") + 4:][:2] != b"\x64\x86"):
+            raise SystemExit("Compiled DLL identity, architecture or host digest mismatch.")
+        record = {
+            "build_id": metadata["build_id"], "host_sha256": HOST_SHA,
+            "dll_sha256": sha(tree / DLL), "manifest_sha256": sha(tree / MANIFEST),
+        }
+        (tree / "build.json").write_text(json.dumps(record, indent=2) + "\n", encoding="ascii")
+        for name in (DLL, MANIFEST, "build.json"):
+            shutil.copyfile(tree / name, out / name)
+        print(json.dumps(record, indent=2))
+        print("Output:", out)
+
+
+if __name__ == "__main__":
+    main()

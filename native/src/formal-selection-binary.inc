@@ -1,0 +1,41 @@
+// Actual installed PE only. All native call sites require this gate.
+static bool formalSelectionWriterBinary(const unsigned char*h){if(!h)return false;
+ {static constexpr const auto& b = ::compat_pins::tokens.k272;if(!readableNative(h+0x1aaff30,sizeof(b))|| compat_pins::compare(h+0x1aaff30,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k273;if(!readableNative(h+0x1ab94d0,sizeof(b))|| compat_pins::compare(h+0x1ab94d0,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k274;if(!readableNative(h+0x19e6e80,sizeof(b))|| compat_pins::compare(h+0x19e6e80,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k275;if(!readableNative(h+0x374d4f0,sizeof(b))|| compat_pins::compare(h+0x374d4f0,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k276;if(!readableNative(h+0x374d550,sizeof(b))|| compat_pins::compare(h+0x374d550,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k277;if(!readableNative(h+0x478d8b0,sizeof(b))|| compat_pins::compare(h+0x478d8b0,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k278;if(!readableNative(h+0x478d8d0,sizeof(b))|| compat_pins::compare(h+0x478d8d0,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k279;if(!readableNative(h+0x478d6d0,sizeof(b))|| compat_pins::compare(h+0x478d6d0,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k280;if(!readableNative(h+0x478d6f0,sizeof(b))|| compat_pins::compare(h+0x478d6f0,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k204;if(!readableNative(h+0x31a5bb0,sizeof(b))|| compat_pins::compare(h+0x31a5bb0,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k281;if(!readableNative(h+0x39c19a0,sizeof(b))|| compat_pins::compare(h+0x39c19a0,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k282;if(!readableNative(h+0x39c19c0,sizeof(b))|| compat_pins::compare(h+0x39c19c0,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k283;if(!readableNative(h+0x1bb2560,sizeof(b))|| compat_pins::compare(h+0x1bb2560,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k284;if(!readableNative(h+0x1bb4d72,sizeof(b))|| compat_pins::compare(h+0x1bb4d72,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k8;if(!readableNative(h+0x1bb4b41,sizeof(b))|| compat_pins::compare(h+0x1bb4b41,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k9;if(!readableNative(h+0x1bb46f2,sizeof(b))|| compat_pins::compare(h+0x1bb46f2,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k10;if(!readableNative(h+0x1bb5562,sizeof(b))|| compat_pins::compare(h+0x1bb5562,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k285;if(!readableNative(h+0x1ab4a20,sizeof(b))|| compat_pins::compare(h+0x1ab4a20,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k286;if(!readableNative(h+0x374d7b0,sizeof(b))|| compat_pins::compare(h+0x374d7b0,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k287;if(!readableNative(h+0x37915e0,sizeof(b))|| compat_pins::compare(h+0x37915e0,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k288;if(!readableNative(h+0x37d8b20,sizeof(b))|| compat_pins::compare(h+0x37d8b20,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k289;if(!readableNative(h+0x3825520,sizeof(b))|| compat_pins::compare(h+0x3825520,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k290;if(!readableNative(h+0x47d23c0,sizeof(b))|| compat_pins::compare(h+0x47d23c0,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k291;if(!readableNative(h+0x39c19c0,sizeof(b))|| compat_pins::compare(h+0x39c19c0,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k292;if(!readableNative(h+0x19e75f0,sizeof(b))|| compat_pins::compare(h+0x19e75f0,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k293;if(!readableNative(h+0x374d4b0,sizeof(b))|| compat_pins::compare(h+0x374d4b0,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k294;if(!readableNative(h+0x478d840,sizeof(b))|| compat_pins::compare(h+0x478d840,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k295;if(!readableNative(h+0x4580eb0,sizeof(b))|| compat_pins::compare(h+0x4580eb0,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k296;if(!readableNative(h+0x4553a00,sizeof(b))|| compat_pins::compare(h+0x4553a00,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k297;if(!readableNative(h+0x4581fe0,sizeof(b))|| compat_pins::compare(h+0x4581fe0,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k298;if(!readableNative(h+0x39c18f0,sizeof(b))|| compat_pins::compare(h+0x39c18f0,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k169;if(!readableNative(h+0x4580e70,sizeof(b))|| compat_pins::compare(h+0x4580e70,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k299;if(!readableNative(h+0x47d2250,sizeof(b))|| compat_pins::compare(h+0x47d2250,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k300;if(!readableNative(h+0x478d920,sizeof(b))|| compat_pins::compare(h+0x478d920,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k301;if(!readableNative(h+0x31baa00,sizeof(b))|| compat_pins::compare(h+0x31baa00,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k302;if(!readableNative(h+0x31baa20,sizeof(b))|| compat_pins::compare(h+0x31baa20,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k202;if(!readableNative(h+0x1baea10,sizeof(b))|| compat_pins::compare(h+0x1baea10,b,sizeof(b)))return false;}
+ {static constexpr const auto& b = ::compat_pins::tokens.k203;if(!readableNative(h+0x1bb29d0,sizeof(b))|| compat_pins::compare(h+0x1bb29d0,b,sizeof(b)))return false;}
+ return true;}

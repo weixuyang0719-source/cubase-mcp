@@ -1,0 +1,8 @@
+#pragma once
+#include "supported-dialog-cancel.hpp"
+namespace supported_dialog_accept {
+struct Result{bool ownerPinned=false,applyConstructed=false,ownerNotified=false,ownerVeto=false,okConstructed=false,scopeHandled=false,closeAttempted=false,closeReturned=false,accepted=false;int ownerResult=0;const char*error=nullptr;};
+template<class Ops>Result accept(const supported_dialog_cancel::Request&r,Ops&ops){Result out;supported_dialog_cancel::Fresh before,again;
+ if(!ops.profile()||!ops.acceptProfile()){out.error="unsupported_formal_accept_profile";return out;}if(!ops.fresh(before)||!supported_dialog_cancel::matches(r,before)){out.error="fresh_supported_import_binding_required";return out;}if(!ops.pinOwner(before)){out.error="formal_owner_pin_failed";return out;}out.ownerPinned=true;
+ auto work=[&]{if(!ops.fresh(again)||!supported_dialog_cancel::same(before,again)){out.error="binding_changed_before_apply";return;}if(!ops.constructNamed("modal apply")){out.error="apply_message_constructor_failed";return;}out.applyConstructed=true;out.ownerNotified=true;out.ownerResult=ops.notify(before);ops.destroyMessage();if(out.ownerResult==-1){out.ownerVeto=true;out.error="owner_apply_veto";return;}if(!ops.fresh(again)||!supported_dialog_cancel::same(before,again)){out.error="binding_changed_after_apply";return;}if(!ops.constructNamed("modal ok")){out.error="ok_message_constructor_failed";return;}out.okConstructed=true;out.scopeHandled=ops.scopeOk(before)==1;ops.destroyMessage();if(!out.scopeHandled){out.error="formal_scope_ok_unhandled";return;}out.closeAttempted=true;ops.acceptClose(before);out.closeReturned=true;out.accepted=true;};work();ops.releaseOwner();return out;}
+}

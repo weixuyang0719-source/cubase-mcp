@@ -1,0 +1,22 @@
+#pragma once
+#include <vector>
+#include <cstdint>
+#include <string>
+#include "unified-track-color-profile.hpp"
+namespace unified_track_color {
+struct Palette {bool available=false;uintptr_t project=0,object=0;std::vector<uint32_t>colors;const char*error="not_read";};
+inline bool same(const Palette&a,const Palette&b){return a.available&&b.available&&a.project==b.project&&a.object==b.object&&a.colors==b.colors&&!a.colors.empty()&&a.colors.size()<=512;}
+inline uint64_t token(const Palette&p,unsigned pid,uintptr_t root){uint64_t h=1469598103934665603ULL;auto add=[&](uint64_t v){for(int i=0;i<8;++i){h^=(v>>(i*8))&255;h*=1099511628211ULL;}};add(pid);add(root);add(p.project);add(p.object);add(p.colors.size());for(auto v:p.colors)add(v);return h;}
+struct Index {bool available=false;int value=-1;bool customColorPresent=false,overridePresent=false;};
+struct Apply {bool ok=false;Index before,after;unsigned setterCalls=0,overrideClearCalls=0;const char*error="not_applied";};
+template<class Runtime>Apply applyDetached(Runtime&rt,const Palette&expected,uint64_t expectedToken,unsigned pid,uintptr_t root,void*generic,int index){Apply a;if(index<0||index>511||!expected.available||(size_t)index>=expected.colors.size()||token(expected,pid,root)!=expectedToken){a.error="explicit_fresh_palette_choice_required";return a;}auto now=rt.palette();if(!same(expected,now)||!rt.detached(generic)){a.error="palette_or_detached_target_changed_no_setter";return a;}a.before=rt.get(generic);rt.set(generic,index);++a.setterCalls;rt.clearOverride(generic);++a.overrideClearCalls;a.after=rt.get(generic);a.ok=a.after.available&&a.after.value==index&&!a.after.customColorPresent&&!a.after.overridePresent&&same(expected,rt.palette())&&rt.detached(generic);a.error=a.ok?nullptr:"detached_color_readback_or_scope_unverified_cancel_aggregate";return a;}
+#ifndef UNIFIED_TRACK_COLOR_CORE_ONLY
+// Production adapter: only existing project UColorSet. DO NOT call 37f17f0:
+// its fallback writes the palette into the project property map.
+static Palette readOnce(uintptr_t primary){Palette out;out.project=primary;if(!primary)return out;auto image=(uintptr_t)GetModuleHandleW(nullptr);using Property=BridgeUnknown*(*)(void*,uint32_t,bool);using IsA=bool(*)(void*,const char*,bool);uint32_t key=0;if(!nativeWindowContextRead(image+0x75f7fa8,&key,4)){out.error="palette_property_key_unreadable";return out;}auto*palette=((Property)(image+0x19cf980))((void*)(primary+0x28),key,false);if(!palette){out.error="existing_project_palette_unavailable_no_fallback_or_creation";return out;}if(!slot<IsA>(palette,7)(palette,(const char*)(image+0x5fdddf0),true)){out.error="existing_palette_UColorSet_role_unverified";return out;}palette->addRef();out.object=(uintptr_t)palette;using Count=int(*)(void*);using At=const uint32_t*(*)(void*,int);int count=((Count)(image+0x4755650))(palette);if(count<1||count>512){out.error="palette_count_outside_bound";palette->release();return out;}auto*list=(unsigned char*)palette+0x18;bool valid=true;for(int i=0;i<count;++i){auto*ptr=slot<At>(list,10)(list,i);uint32_t value=0;if(!ptr||!nativeWindowContextRead((uintptr_t)ptr,&value,4)){valid=false;break;}out.colors.push_back(value);}valid=valid&&((Count)(image+0x4755650))(palette)==count;palette->release();out.available=valid;out.error=valid?nullptr:"palette_elements_or_count_changed";return out;}
+static Palette capture(uintptr_t primary){auto a=readOnce(primary),b=readOnce(primary);if(!same(a,b)){a.available=false;a.error=a.error?a.error:b.error?b.error:"palette_changed_during_read";}return a;}
+static Index readPrimary(void*primary){Index out;using Getter=bool(*)(void*,int*);auto image=(uintptr_t)GetModuleHandleW(nullptr);out.available=((Getter)(image+readIndexRva))(primary,&out.value);using Find=int(*)(void*,uint32_t);uint32_t customKey=0,overrideKey=0;if(!nativeWindowContextRead(image+0x75ed6f8,&customKey,4)||!nativeWindowContextRead(image+0x75ed6fc,&overrideKey,4)){out.available=false;return out;}out.customColorPresent=((Find)(image+0x19cf8b0))((unsigned char*)primary+0x28,customKey)>=0;out.overridePresent=((Find)(image+0x19cf8b0))((unsigned char*)primary+0x28,overrideKey)>=0;return out;}
+static void setPrimary(void*primary,int value){using Setter=void(*)(void*,int);((Setter)((uintptr_t)GetModuleHandleW(nullptr)+writeIndexRva))(primary,value);}
+static void clearPrimaryOverride(void*primary){using Clear=void(*)(void*,bool);((Clear)((uintptr_t)GetModuleHandleW(nullptr)+clearOverrideRva))(primary,false);}
+#endif
+}

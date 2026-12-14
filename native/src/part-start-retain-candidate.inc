@@ -1,0 +1,15 @@
+#include "bridge-edit-ambient.hpp"
+// Include after existing Part start transaction. Native history/content never modified here.
+static const char* partStartRetainDecision(bool valid,bool knownAfter,bool knownAfterComplete,bool ownedBefore,bool read,bool matches,bool ownedAfter){if(!valid)return "no_owned_part_start_receipt";if(!knownAfter||!knownAfterComplete)return "complete_known_part_after_required";if(!ownedBefore)return "owned_part_start_not_current_top";if(!read||!matches)return "part_changed_since_receipt_or_read_incomplete";if(!ownedAfter)return "project_or_history_changed_during_retention_read";return nullptr;}
+// Dispatch retain_midi_part_start with no arguments. It is NOT project Save or native Undo.
+static void retainMidiPartStart(FILE*f){using Entry=void*(*)(void*);using Flag=bool(*)(void*);auto&r=partStartReceipt;
+ auto reject=[&](const char*e){fprintf(f,"\"ok\":false,\"retained\":false,\"error\":");jsonString(f,e);fprintf(f,",\"receipt_preserved\":%s,\"tool_undo_available\":%s,\"native_content_changed\":false,\"save_called\":false}",r.valid?"true":"false",r.valid?"true":"false");};
+ const char*early=partStartRetainDecision(r.valid,r.afterComplete,r.after.all.complete,true,true,true,true);if(early){reject(early);return;}
+ auto project=currentProjectOwned();const char*error=nullptr;void*h=project?checkedProjectHistory(project,&error):nullptr;
+ auto owned=[&](){auto fresh=currentProjectOwned();bool same=fresh&&project&&fresh==project&&(uintptr_t)fresh==r.project;const char*e=nullptr;void*fh=fresh?checkedProjectHistory(fresh,&e):nullptr;void*top=fh?bridge_edit::top<Entry>(fh):nullptr;
+ bool ok=same&&fh==h&&(uintptr_t)fh==r.history&&top&&(uintptr_t)top==r.entry&&(uintptr_t)top!=r.previous&&supportedHistoryEntry(top)&&ownedHistoryLabel(top,r.label)&&!slot<Flag>(fh,14)(fh);if(fresh)fresh->release();return ok;};
+ bool before=owned();bool read=false,matches=false,after=false;if(before){auto host=(const unsigned char*)GetModuleHandleW(nullptr);read=capturePartStartFrame(project,r.part,host,partStartQueued);matches=read&&partStartFramesEqual(r.after,partStartQueued);after=owned();}
+ const char*failure=partStartRetainDecision(r.valid,r.afterComplete,r.after.all.complete,before,read,matches,after);if(project)project->release();if(failure){reject(failure);return;}
+ uintptr_t part=r.part,entry=r.entry;double start=r.after.all.partStart;int children=r.after.all.read.count;clearPartStartReceipt();
+ fprintf(f,"\"ok\":true,\"retained\":true,\"independent_fresh_readback\":true,\"complete_part_native_child_match\":true,\"owned_unique_history_top\":true,\"native_history_unchanged\":true,\"native_content_changed\":false,\"tool_receipt_cleared\":true,\"tool_undo_available\":false,\"native_undo_entry_preserved\":true,\"part_id\":\"%llx\",\"entry_token\":\"%llx\",\"retained_start_seconds\":%.17g,\"children\":%d,\"save_called\":false,\"persistence\":\"unassessed\",\"policy\":\"retain known complete native after state; does not certify original requested target or project persistence\"}",(unsigned long long)part,(unsigned long long)entry,start,children);
+}

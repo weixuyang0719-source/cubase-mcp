@@ -1,0 +1,165 @@
+# Build 52 stack-bound review (check_stack_bounds.py, rules R1/R3). One line per reviewed site: file|array|reason.
+# Each entry was read by hand in build 52. R2 (request-derived count indexing a fixed array) can never be listed here.
+# A new fixed array subscripted by a variable without a visible bound fails the build until it is bounded or reviewed.
+channel_automation_keys_readonly_v8.inc|rows|emitted=min(count,cap); inner j<i<emitted
+channel_parameters.inc|name|length>SCOPE_NAME_LIMIT refused on entry, then memcpy(length) and name[length]=0
+domain_scan.inc|names|names[i] for i<domainScanCount, filled only while domainScanCount<domainScanMaxDomains
+editor-owned-views.hpp|nodes|out.count refused above 128 before the walk; j<i<out.count
+logical_presets.inc|text|copy refused at >=sizeof(text); consumed from %n is <= strlen(text)
+marker_commands.inc|beforePositions|slot in 1..cycleSweepSlots (constant 9) < markerSlotCap
+marker_commands.inc|beforeOk|slot in 1..cycleSweepSlots (constant 9) < markerSlotCap
+marker_commands.inc|afterPositions|slot in 1..cycleSweepSlots (constant 9) < markerSlotCap
+marker_commands.inc|afterOk|slot in 1..cycleSweepSlots (constant 9) < markerSlotCap
+midi_notes_read.inc|text|copy refused at >=sizeof(text); consumed from %n is <= strlen(text)
+mixdown-formal-values-native.inc|bytes|n/2>=2048 refused on entry
+modern_time_context.hpp|nodes|host count refused above 512 before the walk; j<i<count (host collection, not request)
+p0_plugin_editor_native.inc|path|GetModuleFileNameW bounded by MAX_PATH
+p0_smf.hpp|encoded|MIDI variable-length quantity of a 28-bit value: at most 4 bytes
+p1_channel_meter_checks.cpp|bytes|bytes[sizeof(T)] filled from a T: i<sizeof(T)
+part-layer.hpp|buf|i<n-1 with n the caller's out size <= 48 (pinned string read of 48 bytes)
+piano-inspector-operation.inc|keys|count refused at 4 in the parser; order.low/high are 0..count-1
+piano-inspector-operation.inc|targets|count refused at 4 in the parser; order.low/high are 0..count-1
+piano-inspector-operation.inc|swap|keys[] entries are %63 scanned into [64]; swap[64]
+piano-named-operation.inc|order|restoreCount <= count <= 8 (parser refuses a 9th)
+plugin-editor-input.hpp|ks|a.vk is a BYTE virtual-key code (0..255) into the 256-entry keyboard state
+plugin-iat-hooks.hpp|all|total=min(needed/sizeof(HMODULE),1024)
+project-repeat-qualified-history.inc|label|length/2>=countof(label) refused before the decode
+quantize-command-probe.inc|rows|2 commands x 3 recipients = 6
+quantize-performance-operation.inc|value|text getter called with capacity 1024 (NUL-terminated within it)
+quantize-settings-operation.inc|value|text getter called with capacity 1024 (NUL-terminated within it)
+quantize_grid_project_probe.inc|histRva|filled only while histDistinct<quantizeGridProjectHistogramMax; slot<histDistinct
+quantize_grid_project_probe.inc|histCount|filled only while histDistinct<quantizeGridProjectHistogramMax; slot<histDistinct
+strip_eq_alias_provider.inc|expected|5 + length of a static band name (< 16) < 64
+strip_module_options_operation_candidate.inc|transformed|op refused above 768 bytes; prefix(32)+body(<=768)+suffix(16) < 1024
+strip_module_options_operation_candidate.inc|copy|op refused above 768 bytes before strcpy_s into [1024]
+strip_empty_module_operation.inc|copy|op refused above 768 bytes before strcpy_s into [1024]
+tempo_map.inc|seen|tempoWalkCapture(..., TEMPO_MAP_ROOT_CAP*2) returns at most its capacity
+tempo_map.inc|distinct|distinctCount <= collected <= TEMPO_MAP_ROOT_CAP*2
+tempo_map.inc|counts|distinctCount <= collected <= TEMPO_MAP_ROOT_CAP*2
+tempo_windows.inc|wide|source<written where written is bounded by countof(wide)
+window_context.hpp|nodes|host count refused above 512 before the walk; j<i<count (host collection, not request)
+host_menu.inc|text|take=min(length,hostMenuRecordStringChars)
+midi_cc_census.inc|local|strlen(payload)>=sizeof(local) refused just before the copy (512 / 384)
+midi_family_edit_pressure_corrected_candidate.inc|section|n>=sizeof(selection) (4096) refused; section is [4096]
+midi_note_insert.inc|buffer|end-begin>=64 refused on entry
+mixer-routing-provider.inc|canonical|strlen(op)>512 refused before strcpy_s into [513]
+mixer_automation_binding_operation_candidate.inc|body|strlen(op)>768 refused; body holds op minus its prefix
+p0_channel_automation_native.inc|mixerKey|field.symbol is a static formal-table symbol (< 32)
+plugin-parameter-values-core.hpp|buf|parse text refused above 127 UTF-16 units in the parser; buf[128]
+previewer-class-pin.inc|buffer|copies sizeof(kExpected)-1 (31) bytes of a constant class name
+project-path-native.inc|buffer|copies sizeof(uintptr_t)=8 into [24]
+track_factory_create.inc|name|every name refused above 127 UTF-16 units before wcscpy_s into [256]
+# ---- Build 52.1 (Round 18): new coverage (member / namespace / static / std::array / multi_bridge*). Each read in 52.1. ----
+audio-event-geometry-frame.inc|audioPhaseMs|PhaseClock(k) constructed only with literal phase ids 0..5; Collect copies i<6
+automation-lane-reader-candidate.inc|points|fill loop is for(i<16) with one r.pointCount++ per iteration; emit k<r.pointCount<=16
+automation-lane-reader-candidate.inc|lanes|fill refused at s.count>=16 before s.lanes[s.count++]; emit i<s.count
+automation-lane-reader-candidate.inc|descriptors|fill stops at count 64 (truncated); release loop i<count
+automation-native-owner-existing-v3.inc|path|depth refused above kNestingDepth before path[depth]; failurePath copy i<9 <= kNestingDepth+2
+cc_curve_diagnostic_request.inc|partSelector|used+n+2>=sizeof refused before partSelector[used++] and memcpy
+cc_envelope_snapshot.inc|xyw|at is 0/1/2 from the 'x'/'y'/'w' key letter
+class_registry.inc|names|add refused at set->count>=classRegistryUidNameCapacity; lookup i<set->count
+class_registry.inc|recoveredNames|write only if emitted<recoveredCapacity; read r<recoveredCount<=recoveredCapacity
+class_registry.inc|beyondNames|write only inside if(beyondHits<=3) with beyondHits>=1
+class_registry.inc|beyondRaw|write only inside if(beyondHits<=3); i<16 and run bounded, i*2+1<33
+control_room.inc|group|groupLength==0||groupLength>=sizeof(out->group) refused before memcpy and group[groupLength]=0
+corrected-time-snapshot-readonly.hpp|inImage|i in firstMethod..firstMethod+methodCount over offsets[4]; callers pass literal 0..4 ranges
+crud_bridge.inc|buffer|reply file read is capped at sizeof(buffer)-1; i<length<=sizeof(buffer)-1
+editor-owned-views.hpp|rows|out.count refused above 128 before the walk; j<i<out.count
+editor-selection-sources.inc|selectionOwnedViews|windowCount>=64 refused before the write; read wi<windowCount
+editor-selection-sources.inc|selectionWindowTokens|windowCount>=64 refused before the write; read wi<windowCount
+existing_part_insert.inc|ancestors|depth>kNestingDepth refused on entry; array is kNestingDepth+2
+host_dialog.inc|hostDialogUnclosable|add returns at count>=cap; lookup index<hostDialogUnclosableCount
+host_dialog.inc|command|the reported subscript is the declaration char command[192] (struct field), not an access
+host_dialog.inc|before|i<hostControlWindowsReported in the clear loop; census writes stop at the same cap
+host_input.inc|handle|census->count>=hostInputSelfWindows returns FALSE before index=census->count
+host_input.inc|rect|same census guard as handle
+host_input.inc|klass|same census guard as handle; GetClassNameW bounded by hostInputClassCap
+host_input.inc|visible|same census guard as handle
+host_menu.inc|labels|depth < match->count <= hostMenuMaxDepth+1 (path parsed with that cap)
+host_objects.inc|bytes|i+1<length with length <= hostObjectMaxFrameBytes from the MIDIHDR; at+n bound checked against text size
+host_objects.inc|frames|channel->head kept modulo hostObjectMaxFrames ((first+i)%hostObjectMaxFrames)
+host_objects.inc|label|parseLabel(...,sizeof(out->label)) returns at most sizeof-1 bytes
+insert_transaction_core.hpp|path|pathCount refused above sizeof(r.path)/sizeof(r.path[0]); i<pathCount
+inspector-provider.hpp|values|count>10 refused before out.count=count; i<count
+instrument_slot_locator.inc|instrumentSlotNodes|write refused at instrumentSlotNodeCount>=instrumentSlotNodeLimit; read node<count
+logical_presets.inc|logicalPresetCategory|k<logicalPresetCategoryCount (=2); hit.which is set only from such a k
+logical_presets.inc|logicalPresetEditor|same as logicalPresetCategory
+logical_quantize.inc|command|the reported subscript is the declaration char command[192] = {} (struct field), not an access
+marker_commands.inc|probes|probeCount grows by fixed per-slot steps to markerProbeCap (9 slots + next + prev); index helpers map 1..9
+midi_cc_census.inc|candidates|i<result.reported<=midiPartResolveReported (resolver caps reported)
+midi_cc_census.inc|indexPath|i<result.selectedPathLength<=midiPartResolveMaxDepth (resolver cap)
+midi_family_read.inc|classMemo|classIndex = s-specs over the 4-entry specs table
+midi_legacy_unified_impl.inc|midiLegacyUnified|midiLegacyDomain(d) requires 0<=d<5 first
+midi_notes_read.inc|partPath|partPathLength capped at midiPartResolveMaxDepth by the parser; i<partPathLength
+midi_part_resolver.inc|path|pathLength capped at midiPartResolveMaxDepth by the selector parser; i<length
+mixdown-formal-values-native.inc|directory|*r.directory checked non-empty before wcslen(...)-1
+mixer_scope_tree.inc|candidates|i<candidateCount<=SCOPE_TREE_CANDIDATE_CAP (fill capped)
+mixer_scope_tree.inc|skips|i<skipCount<=SCOPE_TREE_CANDIDATE_CAP (fill capped)
+multi_bridge.inc|buffer|generated copy of crud_bridge.inc: i<length<=sizeof(buffer)-1
+musical-target-observation.inc|path|the indexed o.path is a std::vector (name shared with a fixed member elsewhere)
+native-project-activation-core.hpp|receiptIds|add() writes only when count<64 (count==64 sets overflow)
+native-time-canonicalization-route-candidate.inc|partArgument|used+len+2>=sizeof refused before the writes
+note-expression-fixture-pins.hpp|b|n = min(p.n-off,64); i<n
+note-expression-point-fields-pins.hpp|b|n = min(p.n-off,64); i<n
+note-expression-storage-initialize-pins.hpp|b|n = min(p.n-off,64); i<n
+note-expression-values-pins.hpp|b|n = min(p.n-off,64); i<n
+p0_audio_event_crossfade_operations.inc|curves|side is 0/1 (the two crossfade halves)
+p0_audio_event_crossfade_operations.inc|lengths|side is 0/1 (the two crossfade halves)
+p0_audio_event_fades_core.hpp|points|std::array: i<result.points.size()
+p0_audio_event_fades_operations.inc|set|std::array: i<durations.size() == set.size() == 2
+p0_audio_event_fades_operations.inc|seconds|std::array: i<durations.size() == 2
+p0_audio_event_fades_operations.inc|durations|std::array: i<durations.size()
+p0_channel_automation_curve_wire.hpp|xyw|i!=3 loop over a 3-element array
+p0_channel_automation_curve_wire.hpp|tokens|i!=4 loop over a 4-element array
+p0_insert_move_native.inc|rows|std::array<Row,16>: index is a position inside baseline.devices (16 entries); req.from/to checked 0..15 in the parser and again before use (52.1)
+p1_channel_meter_native.inc|fields|std::array: i<fields.size()
+p1_channel_meter_native.inc|values|row.values and fields are both std::array<.,4>; i<fields.size()
+p1_master_loudness_bindings.hpp|keys|std::array: j<keys.size()
+p1_master_loudness_bindings.hpp|id|j<keys.size() == id.size() (both Count)
+p1_master_loudness_bindings.hpp|wide|chars>=text.size() refused before wide[chars]; text and wide are 192
+p1_master_loudness_core.hpp|metrics|indices are the named meter constants < meterCount
+p1_master_loudness_fields.hpp|bytes|n>bytes.size() refused; i<n
+p1_master_loudness_fields.hpp|work|num==work.size() refused before work[num++]; j<num
+p1_master_loudness_projection.hpp|expectedIds|j<matched.size() == Count; role/Enabled are enum constants < Count
+p1_master_loudness_projection.hpp|parameters|j<matched.size() == Count; Enabled is an enum constant < Count
+p1_master_loudness_projection.hpp|matched|std::array: j<matched.size()
+p1_master_loudness_projection.hpp|controls|Enabled is an enum constant < Count
+p2_ui_layer_native.inc|windows|collector stops at count 96; i<c.count
+part_time_probe.inc|path|depth capped at 9 by the walk; i<find.depth
+piano-named-operation.inc|indices|count==8 refused before indices[count++]
+piano-named-operation.inc|expected|count==8 refused before the sscanf into expected[count]
+piano-nudge-core.hpp|cells|memoIndex returns 1..5 or -1 (checked i>=0); fixed slots 0..8
+piano-tool-core.hpp|values|index(t) maps the 11 tool enum values to 0..10
+plugin-file-activity.hpp|calls|fn is one of the F* enum constants < FCount
+plugin-file-activity.hpp|alt|subscripts are F* enum constants < FCount
+plugin-file-activity.hpp|w|f is one of the F* enum constants < FCount
+plugin-file-drop.hpp|roots|collector stops at rootCount 64; i<c.rootCount
+plugin-iat-hooks.hpp|modules|moduleCount capped at kMaxModules when adding; m<p.moduleCount
+plugin-iat-hooks.hpp|referenced|same cap as modules
+plugin-iat-hooks.hpp|slots|sehScan(cap=kMaxSlots) returns when *count>=cap before writing; readers use i/written<p.count
+plugin-iat-hooks.hpp|m|d<direct, direct capped at kMaxModules when listing
+plugin-point-curve-operation.inc|tokens|i<sizeof(keys)/sizeof(keys[0]) == 8
+plugin-virtual-input.hpp|keys|index is vk & 0xff over a 256-byte table
+plugin-virtual-input.hpp|calls|a is one of the Api enum constants < ApiCount
+plugin-virtual-input.hpp|w|subscripts are Api enum constants < ApiCount
+project-activation-readonly.hpp|rows|walk refused above 64 rows; j<i
+project-part-repeat.inc|path|node.path.size()>kNestingDepth refused before the copy; array is kNestingDepth+1
+receipt-owner-native.inc|rows|p.count<=64 (NativeActivationPending caps at 64)
+receipt-owner-recovery-core.hpp|rows|count<=64 from the same pending list
+semantic-binding-model.hpp|rows|fill loop runs while p.count<limit and limit>16 is refused up front; readers use i<p.count
+strip_nonempty_state_receipt_candidate.inc|digest|the reported subscript is the local declaration wchar_t digest[65], not an access of digest[32]
+strip_standard_engine.inc|rows|count refused above 256 before the fill; j<i
+tempo-node-snapshot-v2-core.inc|nodes|a.count/b.count refused outside 1..1024; i<count
+tempo_editor.inc|tempoEditorControls|index<tempoEditorControlCount<=tempoEditorControlLimit (collector cap)
+tempo_editor.inc|tempoEditorTopLevel|*count>=64 returns FALSE before the write
+tempo_map.inc|path|steps capped at TEMPO_OWNER_PATH_MAX_STEPS while walking; i<r.steps
+tempo_native.inc|samples|*sampleCount<capacity checked; callers pass (samples,16) and (samples+n,16-n) into double samples[16]
+tempo_windows.inc|tempoWindowRows|index<tempoWindowCount<=tempoWindowLimit (collector cap)
+tempo_windows.inc|tempoChildRows|child<tempoChildCount<=tempoWindowChildLimit (collector cap)
+time_descriptor_probe.inc|path|depth capped at 8 by the walk; i<find.depth
+track-name-operation.inc|tnIdentities|tnClearIdentities() before fill; loop breaks at ++visited>512 and tnCount<=visited, so tnCount<=512; readers use i<tnCount
+transport_object_probe.inc|elementHits|elementHitCount capped at 192 when adding; i<elementHitCount
+transport_object_probe.inc|iidBuf|two IID table entries (sizeof(iids)/sizeof(iids[0])==2): iidCount<=2
+transport_object_probe.inc|scanVtables|scanVtableCount>=OBJECT_PROBE_SCAN_VTABLE_CAP breaks before index=scanVtableCount++
+transport_object_probe.inc|scanWriterSlot|same guard as scanVtables
+transport_object_probe.inc|scanReaderSlot|same guard as scanVtables

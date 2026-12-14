@@ -1,0 +1,23 @@
+#pragma once
+static bool noteExpressionValuesBinary(const unsigned char*h){struct Pin{uintptr_t rva;size_t n;uint64_t hash;};static const Pin pins[]={
+{0x1bb9210,413,0xfc11a1779b4a237ULL},
+{0x197a7c0,116,0x9a5c20fe9661a9c5ULL},
+{0x431be60,8,0x9d65f5c6b53d077bULL},
+{0x1bbf280,231,0x2355a5575399e100ULL},
+{0x1bbf380,12,0x1f2f25fdc6578a26ULL},
+{0x1bbd200,12,0xf720500eb0a3d4b1ULL},
+{0x1bbf4f0,12,0xf720500eb0a3d4b1ULL},
+{0x1bbd660,6,0x869d13cc156759e2ULL},
+{0x3183740,206,0x711d5b96f230cbbdULL},
+{0x316c160,126,0x64c155c731ad31f3ULL},
+{0x316c2a0,15,0xe5b7b9053d6a99eeULL},
+{0x1b75b30,116,0xf128126248e2b1adULL},
+{0x1baf660,29,0xa909ae1be9fb50ceULL},
+{0x1baf690,12,0xf3d100199fa157daULL},
+{0x75f8c78,16,0x9e3444f14703a42eULL},
+{0x1981760,10,0x8224aa761d40cfd8ULL},
+{0x1bbd460,100,0xbc4519ddd8bd25a6ULL},
+{0x1bbf650,69,0x13bcc58164360d38ULL},
+{0x1bbd780,10,0xeb855ac1892d53efULL},
+{0x1bae926,48,0x9784ce052d607fe6ULL},
+};unsigned char b[64];for(auto&p:pins){uint64_t got=1469598103934665603ULL;for(size_t off=0;off<p.n;){size_t n=p.n-off<64?p.n-off:64;if(!nativeWindowContextRead((uintptr_t)h+p.rva+off,b,n))return false;for(size_t i=0;i<n;++i)got=(got^b[i])*1099511628211ULL;off+=n;}if(got!=p.hash)return false;}return true;}

@@ -1,0 +1,317 @@
+{
+  "version": 1,
+  "notes": "Client-relative browser coordinates and verification modes. Profiles depend on the installed plugin version and editor layout.",
+  "profiles": [
+    {
+      "plugin": "Serum 2",
+      "class_ids": [
+        "56534558667350736572756D20320000"
+      ],
+      "framework": "VSTGUI",
+      "method": "message",
+      "hover": false,
+      "open_settle_s": 1.2,
+      "drive_settle_ms": 500,
+      "library_markers": [
+        "serum2_x",
+        "serum 2 presets",
+        "\\serum 2\\"
+      ],
+      "file_exts": [
+        ".serumpreset"
+      ],
+      "steps": [
+        [
+          "click",
+          0.1669,
+          0.0851,
+          "OSC tab (closes the browser if it is open)"
+        ],
+        [
+          "wait",
+          450
+        ],
+        [
+          "click",
+          0.8499,
+          0.059,
+          "browser button (opens the preset browser)"
+        ],
+        [
+          "wait",
+          1400
+        ],
+        [
+          "click",
+          0.2975,
+          0.145,
+          "search field"
+        ],
+        [
+          "key",
+          "ctrl+a"
+        ],
+        [
+          "text"
+        ],
+        [
+          "wait",
+          1400
+        ],
+        [
+          "dclick",
+          0.6095,
+          0.2214,
+          "first result row, Category column (the Name column starts a rename)"
+        ],
+        [
+          "wait",
+          1500
+        ]
+      ],
+      "reuse_steps": [
+        [
+          "click",
+          0.2975,
+          0.145,
+          "search field (browser already open on same Serum 2 instance)"
+        ],
+        [
+          "key",
+          "ctrl+a"
+        ],
+        [
+          "text"
+        ],
+        [
+          "wait",
+          1200
+        ],
+        [
+          "dclick",
+          0.6095,
+          0.2214,
+          "first result row, Category column (the Name column starts a rename)"
+        ],
+        [
+          "wait",
+          1400
+        ]
+      ],
+      "verify": {
+        "state_change": true,
+        "name_in_state": true,
+        "settle_state_s": 2.5
+      },
+      "dismiss_category_menu": true
+    },
+    {
+      "plugin": "Vital",
+      "class_ids": [
+        "56535456697461766974616C00000000"
+      ],
+      "framework": "JUCE",
+      "method": "message",
+      "hover": false,
+      "open_settle_s": 0.5,
+      "drive_settle_ms": 350,
+      "library_markers": [
+        "\\vital\\"
+      ],
+      "file_exts": [
+        ".vital"
+      ],
+      "steps": [
+        [
+          "click",
+          0.0774,
+          0.0697,
+          "browser close X (blank space when the browser is closed)"
+        ],
+        [
+          "wait",
+          300
+        ],
+        [
+          "click",
+          0.4872,
+          0.07,
+          "preset name (opens the preset browser)"
+        ],
+        [
+          "wait",
+          700
+        ],
+        [
+          "click",
+          0.2042,
+          0.523,
+          "search field"
+        ],
+        [
+          "key",
+          "ctrl+a"
+        ],
+        [
+          "text"
+        ],
+        [
+          "wait",
+          700
+        ],
+        [
+          "click",
+          0.5,
+          0.158,
+          "first result row (a single click loads)"
+        ],
+        [
+          "wait",
+          1000
+        ]
+      ],
+      "verify": {
+        "state_change": true,
+        "name_in_state": true,
+        "settle_state_s": 2.5
+      }
+    },
+    {
+      "plugin": "Nexus",
+      "class_ids": [
+        "ABCDEF019182FAEB726546584E455855"
+      ],
+      "framework": "JUCE",
+      "method": "message",
+      "hover": true,
+      "library_markers": [
+        "nexus library\\presets"
+      ],
+      "query_strip_regex": "^[A-Z]{2} ",
+      "file_exts": [
+        ".fxp"
+      ],
+      "steps": [
+        [
+          "click",
+          0.4532,
+          0.3886,
+          "library search field"
+        ],
+        [
+          "wait",
+          300
+        ],
+        [
+          "key",
+          "ctrl+a"
+        ],
+        [
+          "text"
+        ],
+        [
+          "wait",
+          2000
+        ],
+        [
+          "click",
+          0.3138,
+          0.4869,
+          "first result row"
+        ],
+        [
+          "wait",
+          500
+        ],
+        [
+          "dclick",
+          0.3138,
+          0.4869,
+          "first result row (double-click loads; never Enter: Enter in the search crashed Cubase)"
+        ],
+        [
+          "wait",
+          2500
+        ]
+      ],
+      "verify": {
+        "state_change": true,
+        "name_in_state": false,
+        "name_on_screen": [
+          0.13,
+          0.09,
+          0.52,
+          0.145
+        ],
+        "why": "Nexus keeps its state compressed and stores the browser search text in it; the preset name field of a reopened editor is read instead (OCR, region = fractions of the editor window capture)"
+      }
+    },
+    {
+      "plugin": "Kontakt 8",
+      "class_ids": [
+        "5653544E694B386B6F6E74616B742038"
+      ],
+      "framework": "NI (Qt browser)",
+      "method": "message",
+      "hover": false,
+      "library_markers": [],
+      "file_exts": [
+        ".nki"
+      ],
+      "steps": [
+        [
+          "click",
+          0.2297,
+          0.0692,
+          "LIBRARY (opens the Library browser; a reopened editor starts with it closed)"
+        ],
+        [
+          "wait",
+          2000
+        ],
+        [
+          "click",
+          0.2462,
+          0.1522,
+          "Library search field"
+        ],
+        [
+          "wait",
+          300
+        ],
+        [
+          "key",
+          "ctrl+a"
+        ],
+        [
+          "text"
+        ],
+        [
+          "wait",
+          2500
+        ],
+        [
+          "dclick",
+          0.8469,
+          0.6077,
+          "first entry of All Presets (double-click loads)"
+        ],
+        [
+          "wait",
+          5000
+        ]
+      ],
+      "verify": {
+        "state_change": true,
+        "name_in_state": false,
+        "file_activity": true,
+        "settle_state_s": 30,
+        "why": "Kontakt's state also changes with its browser search; the instrument file it opens (observe_plugin_file_activity) names what was loaded"
+      }
+    }
+  ],
+  "not_profiled": {
+    "Battery 4": "No qualified browser profile for this instrument.",
+    "Superior Drummer 3": "No qualified browser profile for this instrument."
+  }
+}

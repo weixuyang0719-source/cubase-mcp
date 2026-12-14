@@ -1,0 +1,9 @@
+static constexpr const auto& ctorBytes = ::compat_pins::tokens.k439;
+static constexpr const auto& actionBytes = ::compat_pins::tokens.k968;
+static constexpr const auto& getWrapBytes = ::compat_pins::tokens.k969;
+static constexpr const auto& setWrapBytes = ::compat_pins::tokens.k970;
+static constexpr const auto& predicateBytes = ::compat_pins::tokens.k971;
+static constexpr const auto& propertyGetBytes = ::compat_pins::tokens.k972;
+static constexpr const auto& propertySetBytes = ::compat_pins::tokens.k973;
+static constexpr const auto& clampOneBytes = ::compat_pins::tokens.k974;
+static constexpr const auto& enqueueBytes = ::compat_pins::tokens.k157;

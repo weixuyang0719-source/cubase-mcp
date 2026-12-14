@@ -1,0 +1,63 @@
+#include "bridge-edit-ambient.hpp"
+// Include after project_history.inc + project_rename_probe.inc. Root-level tracks only.
+// Native slots are reused; no UI/focus, mixer-channel, or display-name targeting.
+struct TrackNameIdentity{BridgeUnknown*project=nullptr,*event=nullptr;unsigned long long serial=0;};
+static TrackNameIdentity tnIdentities[512];static unsigned tnCount=0;static unsigned long long tnSerial=0;
+struct TrackNameReceipt{bool valid=false;BridgeUnknown*project=nullptr,*event=nullptr,*entry=nullptr,*previous=nullptr;void*history=nullptr;wchar_t before[256]{},after[256]{},label[256]{};unsigned long long serial=0;};
+static TrackNameReceipt tnReceipt;static bool tnUnownedSubmission=false;
+static void tnClearIdentities(){for(unsigned i=0;i<tnCount;++i){tnIdentities[i].event->release();tnIdentities[i].project->release();tnIdentities[i]={};}tnCount=0;}
+static void tnClearReceipt(){if(tnReceipt.entry)tnReceipt.entry->release();if(tnReceipt.previous)tnReceipt.previous->release();if(tnReceipt.event)tnReceipt.event->release();if(tnReceipt.project)tnReceipt.project->release();tnReceipt={};}
+static bool tnMember(BridgeUnknown*project,BridgeUnknown*target){
+ using Iter=BridgeUnknown*(*)(void*);using End=bool(*)(void*);using Next=BridgeUnknown*(*)(void*);
+ BridgeUnknown*root=nullptr;if(project->query(genericEventID,(void**)&root)!=OK||!root)return false;auto it=slot<Iter>(root,28)(root);root->release();if(!it)return false;unsigned count=0,hits=0;bool complete=true;
+ while(!slot<End>(it,4)(it)){if(++count>512){complete=false;break;}auto child=slot<Next>(it,3)(it);BridgeUnknown*event=nullptr,*track=nullptr;if(!child){complete=false;break;}if(child->query(genericEventID,(void**)&event)==OK&&event){if(event==target&&child->query(trackCompatibleID,(void**)&track)==OK&&track)++hits;event->release();}if(track)track->release();}it->release();return complete&&hits==1;
+}
+static bool tnSame(BridgeUnknown*project,void*history=nullptr){auto p=currentProjectOwned();const char*why=nullptr;bool same=p&&p==project&&(!history||checkedProjectHistory(p,&why)==history);if(p)p->release();return same;}
+static bool tnHexName(const char*begin,size_t n,wchar_t*out){if(!n||n>2040||(n&1))return false;char bytes[1021]{};for(size_t i=0;i<n;i+=2){auto digit=[](char c)->int{return c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:-1;};int a=digit(begin[i]),b=digit(begin[i+1]);if(a<0||b<0)return false;bytes[i/2]=(char)((a<<4)|b);if(!bytes[i/2])return false;}int size=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes,(int)n/2,out,255);if(size<1||size>255)return false;out[size]=0;for(int i=0;i<size;++i)if(out[i]<32||out[i]==127)return false;return true;}
+static void inspectRootTrackNames(FILE*f,const char*arg){
+ if(arg&&*arg){controlError(f,"root_track_names_takes_no_arguments");return;}if(tnReceipt.valid||tnUnownedSubmission){controlError(f,"pending_track_name_receipt_requires_reconcile_undo_or_retain");return;}
+ tnClearIdentities();auto project=currentProjectOwned();if(!project){controlError(f,"no_current_project");return;}
+ using Iter=BridgeUnknown*(*)(void*);using End=bool(*)(void*);using Next=BridgeUnknown*(*)(void*);BridgeUnknown*root=nullptr,*it=nullptr;bool complete=true;
+ if(project->query(genericEventID,(void**)&root)!=OK||!root||(it=slot<Iter>(root,28)(root))==nullptr){if(root)root->release();project->release();controlError(f,"root_track_iterator_unavailable");return;}root->release();unsigned visited=0;
+ while(!slot<End>(it,4)(it)){if(++visited>512){complete=false;break;}auto child=slot<Next>(it,3)(it);BridgeUnknown*event=nullptr,*track=nullptr;wchar_t name[256]{};if(!child){complete=false;break;}bool isTrack=child->query(trackCompatibleID,(void**)&track)==OK&&track;if(track)track->release();if(!isTrack)continue;if(child->query(genericEventID,(void**)&event)!=OK||!event||!copiedEventName(event,name)){if(event)event->release();complete=false;break;}project->addRef();tnIdentities[tnCount++]={project,event,++tnSerial};}
+ it->release();complete=complete&&tnSame(project);project->release();if(!complete){tnClearIdentities();controlError(f,"complete_stable_root_track_census_required");return;}
+ fputs("\"ok\":true,\"read_only\":true,\"scope\":\"root_level_tracks_only\",\"nested_folder_tracks_included\":false,\"tracks\":[",f);for(unsigned i=0;i<tnCount;++i){wchar_t name[256]{};if(i)fputc(',',f);copiedEventName(tnIdentities[i].event,name);fprintf(f,"{\"track_identity\":\"%lu.%llu\",\"name\":",GetCurrentProcessId(),tnIdentities[i].serial);emitRenameWideJson(f,name);fputc('}',f);}fputs("]}",f);
+}
+static bool p0TrackRenamePending();
+
+static void renameRootTrack(FILE*f,unsigned long long requestId,const char*arg){
+ unsigned pid=0;unsigned long long serial=0;int n=0;wchar_t before[256]{},after[256]{};const char*sep=nullptr;
+ if(!arg||sscanf(arg,"%u.%llu:%n",&pid,&serial,&n)!=2||!n||pid!=GetCurrentProcessId()||!serial||!(sep=strchr(arg+n,':'))||!tnHexName(arg+n,sep-(arg+n),before)||!tnHexName(sep+1,strlen(sep+1),after)){controlError(f,"current_track_identity_and_two_utf8_hex_names_required");return;}
+ char identityText[96]{};sprintf_s(identityText,"%u.%llu:",pid,serial);if((size_t)n!=strlen(identityText)|| compat_pins::compare(arg,identityText,n)){controlError(f,"canonical_current_track_identity_required");return;}
+ if(tnReceipt.valid||tnUnownedSubmission){controlError(f,"pending_track_name_receipt_requires_reconcile_undo_or_retain");return;}if(p0TrackRenamePending()){controlError(f,"pending_scoped_track_rename_requires_recovery");return;}TrackNameIdentity*identity=nullptr;for(unsigned i=0;i<tnCount;++i)if(tnIdentities[i].serial==serial)identity=&tnIdentities[i];if(!identity){controlError(f,"track_identity_expired_reinspect");return;}
+ auto project=identity->project,target=identity->event;const char*why=nullptr;auto history=checkedProjectHistory(project,&why);using Entry=void*(*)(void*);using Flag=bool(*)(void*);using Lookup=Result(*)(void*,const unsigned char*,void**);using Context=BridgeUnknown*(*)(void*,void*);using Mode=Result(*)(void*,int);using Rename=Result(*)(void*,void*,const wchar_t*,void*);using Submit=void(*)(void*,void*,const wchar_t*);
+ wchar_t actual[256]{};if(!tnSame(project,history)||!history||bridge_edit::historyBusy(slot<Flag>(history,14)(history))||!tnMember(project,target)||!copiedEventName(target,actual)||wcscmp(before,actual)){controlError(f,"fresh_project_track_membership_expected_name_or_history_conflict");return;}if(!wcscmp(before,after)){fputs("\"ok\":true,\"changed\":false,\"submitted\":false,\"undo_available\":false}",f);return;}
+ BridgeUnknown*edit=nullptr,*context=slot<Context>(project,16)(project,nullptr),*previous=(BridgeUnknown*)bridge_edit::top<Entry>(history);if(previous&&!supportedHistoryEntry(previous)){if(context)context->release();controlError(f,"unsupported_previous_history_entry");return;}if(previous)previous->addRef();
+ auto clean=[&]{if(edit)edit->release();if(context)context->release();if(previous)previous->release();};
+ if(!context||slot<Lookup>(liveBroker,3)(liveBroker,editAggregateID,(void**)&edit)!=OK||!edit){clean();controlError(f,"root_context_or_edit_aggregate_unavailable");return;}
+#ifndef CUBASE_BRIDGE_TEST
+ void*vt=nullptr;if(!nativePointerAt(edit,0,&vt)||(uintptr_t)vt!=(uintptr_t)GetModuleHandleW(nullptr)+0x61d3c30){clean();controlError(f,"unsupported_edit_aggregate_vtable");return;}
+#endif
+ if(slot<Mode>(edit,3)(edit,0)!=OK){clean();controlError(f,"edit_mode_zero_rejected");return;}
+ wchar_t label[256]{};swprintf_s(label,L"Codex track rename %lu %llu",GetCurrentProcessId(),requestId);
+ // Write-ahead durability precedes native queue/Submit. Unknown outcomes are never replayed.
+ wchar_t journalPath[1200]{};swprintf_s(journalPath,L"%lstrack-name-journal.jsonl",bridgeDir);FILE*j=nullptr;_wfopen_s(&j,journalPath,L"ab");if(!j){clean();controlError(f,"track_name_journal_unavailable");return;}int journalWritten=fprintf(j,"{\"request\":%llu,\"pid\":%u,\"track_serial\":%llu,\"phase\":\"before_queue\"}\n",requestId,pid,serial);int journalFlushed=fflush(j);if(journalWritten<1||journalFlushed||_commit(_fileno(j))){fclose(j);clean();controlError(f,"track_name_journal_commit_failed");return;}
+ Result queued=slot<Rename>(target,11)(target,context,after,edit);bool deferred=copiedEventName(target,actual)&&!wcscmp(actual,before);bool safe=queued==OK&&deferred&&tnSame(project,history)&&tnMember(project,target)&&!bridge_edit::historyBusy(slot<Flag>(history,14)(history))&&bridge_edit::top<Entry>(history)==previous;
+ if(!safe){if(!deferred)tnUnownedSubmission=true;fprintf(j,"{\"request\":%llu,\"phase\":\"not_submitted\",\"queue_result\":%d,\"deferred\":%s}\n",requestId,queued,deferred?"true":"false");fclose(j);clean();fprintf(f,"\"ok\":false,\"submitted\":false,\"result_unknown\":%s,\"automatic_replay_allowed\":false,\"error\":\"queue_or_deferred_identity_conflict\"}",deferred?"false":"true");return;}
+ bridge_edit::submit(edit,project,label);auto entry=(BridgeUnknown*)bridge_edit::top<Entry>(history);bool owned=tnSame(project,history)&&entry&&entry!=previous&&ownedHistoryLabel(entry,label);bool effect=copiedEventName(target,actual)&&!wcscmp(actual,after)&&tnMember(project,target);
+ if(!owned)tnUnownedSubmission=true;
+ if(owned){project->addRef();target->addRef();entry->addRef();tnReceipt.valid=true;tnReceipt.project=project;tnReceipt.event=target;tnReceipt.entry=entry;tnReceipt.previous=previous;previous=nullptr;tnReceipt.history=history;tnReceipt.serial=serial;wcscpy_s(tnReceipt.before,before);wcscpy_s(tnReceipt.after,after);wcscpy_s(tnReceipt.label,label);}
+ fprintf(j,"{\"request\":%llu,\"phase\":\"submitted\",\"effect_verified\":%s,\"owned_receipt\":%s}\n",requestId,effect?"true":"false",owned?"true":"false");fflush(j);_commit(_fileno(j));fclose(j);clean();fprintf(f,"\"ok\":%s,\"submitted\":true,\"effect_verified\":%s,\"result_unknown\":%s,\"undo_available\":%s,\"automatic_replay_allowed\":false,\"project_saved\":false,\"actual_name\":",owned&&effect?"true":"false",effect?"true":"false",owned&&effect?"false":"true",owned?"true":"false");emitRenameWideJson(f,actual);fputc('}',f);
+}
+static void controlRootTrackRename(FILE*f,const char*action){
+ if(!tnReceipt.valid){if(tnUnownedSubmission&&!strcmp(action,"reconcile")){fputs("\"ok\":false,\"result_unknown\":true,\"undo_available\":false,\"automatic_replay_allowed\":false,\"error\":\"unowned_submission_requires_explicit_state_review_then_retain\"}",f);return;}if(tnUnownedSubmission&&!strcmp(action,"retain")){tnUnownedSubmission=false;fputs("\"ok\":true,\"unknown_submission_acknowledged\":true,\"native_history_modified\":false}",f);return;}controlError(f,"no_owned_track_name_receipt");return;}auto&r=tnReceipt;using Entry=void*(*)(void*);using Flag=bool(*)(void*);wchar_t actual[256]{};bool same=tnSame(r.project,r.history),member=same&&tnMember(r.project,r.event),read=member&&copiedEventName(r.event,actual);bool undoAvailable=read&&!wcscmp(actual,r.after)&&!bridge_edit::historyBusy(slot<Flag>(r.history,14)(r.history))&&bridge_edit::top<Entry>(r.history)==r.entry&&ownedHistoryLabel(r.entry,r.label);
+ if(!strcmp(action,"reconcile")){fprintf(f,"\"ok\":true,\"read_only\":true,\"same_project\":%s,\"track_member\":%s,\"undo_available\":%s,\"actual_name\":",same?"true":"false",member?"true":"false",undoAvailable?"true":"false");emitRenameWideJson(f,read?actual:nullptr);fputc('}',f);return;}
+ if(!strcmp(action,"retain")){tnClearReceipt();fputs("\"ok\":true,\"receipt_released\":true,\"native_history_modified\":false,\"project_saved\":false}",f);return;}
+ if(strcmp(action,"undo")||!undoAvailable){controlError(f,"owned_track_name_undo_conflict_no_history_action");return;}
+ using Undo=bool(*)(void*);bool returned=bridge_edit::step<Undo>(r.history,5);bool restored=returned&&tnSame(r.project,r.history)&&tnMember(r.project,r.event)&&copiedEventName(r.event,actual)&&!wcscmp(actual,r.before)&&bridge_edit::top<Entry>(r.history)==r.previous&&bridge_edit::redo<Entry>(r.history)==r.entry&&ownedHistoryLabel(r.entry,r.label,2);if(restored)tnClearReceipt();fprintf(f,"\"ok\":%s,\"native_undo_called\":true,\"restored\":%s,\"receipt_retained\":%s,\"automatic_replay_allowed\":false}",restored?"true":"false",restored?"true":"false",restored?"false":"true");
+}
+
+static void tnOnProjectIdentityChanged(uintptr_t identity){if(tnCount&&(uintptr_t)tnIdentities[0].project!=identity)tnClearIdentities();if(tnReceipt.valid&&(uintptr_t)tnReceipt.project!=identity)tnClearReceipt();}
+static void tnOnBridgeShutdown(){tnClearReceipt();tnClearIdentities();tnUnownedSubmission=false;}
+
+static void tnOnProjectEditCleanup(const char*reason){tnClearReceipt();tnClearIdentities();if(reason&&!strcmp(reason,"bridge_stop"))tnUnownedSubmission=false;}

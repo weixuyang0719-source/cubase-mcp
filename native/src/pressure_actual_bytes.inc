@@ -1,0 +1,12 @@
+static constexpr const auto& pressureGetBytes = ::compat_pins::tokens.k1054;
+static constexpr const auto& pressureSetBytes = ::compat_pins::tokens.k1055;
+static constexpr const auto& statusKindBytes = ::compat_pins::tokens.k1056;
+static constexpr const auto& convert7Bytes = ::compat_pins::tokens.k1057;
+static constexpr const auto& encode7Bytes = ::compat_pins::tokens.k1058;
+static constexpr const auto& wordActionBytes = ::compat_pins::tokens.k1059;
+static constexpr const auto& typedWordStageBytes = ::compat_pins::tokens.k1060;
+static constexpr const auto& typedValueStageBytes = ::compat_pins::tokens.k1061;
+static constexpr const auto& Encode128Bytes = ::compat_pins::tokens.k448;
+static constexpr const auto& Encode126Bytes = ::compat_pins::tokens.k449;
+static constexpr const auto& Decode128Bytes = ::compat_pins::tokens.k12;
+static constexpr const auto& Decode126Bytes = ::compat_pins::tokens.k13;

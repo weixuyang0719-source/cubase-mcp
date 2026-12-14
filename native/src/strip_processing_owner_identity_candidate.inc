@@ -1,0 +1,12 @@
+#pragma once
+#include "automation-controller-owner1530.hpp"
+// Include after strip_state_module_identity_candidate.inc. No guessed interface invocation.
+static bool stripOwnerRead(uintptr_t address,void*out,size_t bytes){SIZE_T got=0;return address&&ReadProcessMemory(GetCurrentProcess(),(void*)address,out,bytes,&got)&&got==bytes;}
+// Same current controller-access class/thunk/getter qualification as automation.
+static bool stripProcessingAccessLayout(BridgeUnknown*access,uintptr_t&complete){return controller_owner1530::qualify(stripOwnerRead,(uintptr_t)GetModuleHandleW(nullptr),(uintptr_t)access,complete);}
+static void stripEmitBorrowedObjectMethods(FILE*f,uintptr_t object){uintptr_t vt=0;bool readable=stripOwnerRead(object,&vt,sizeof(vt));fprintf(f,"{\"object_readable\":%s,\"role_confirmed\":false,\"vtable\":",readable?"true":"false");stripEmitCodeModuleIdentity(f,readable?vt:0);fputs(",\"methods\":[",f);if(readable){const int indices[]={0,4,5,7};for(int n=0;n<4;++n){int i=indices[n];if(n)fputc(',',f);uintptr_t method=0;stripOwnerRead(vt+i*sizeof(uintptr_t),&method,sizeof(method));fprintf(f,"{\"index\":%d,\"identity\":",i);stripEmitCodeModuleIdentity(f,method);fputc('}',f);}}fputs("]}",f);}
+static void stripProcessingOwnerIdentity(FILE*f,BridgeUnknown*node){BridgeUnknown*access=nullptr;Result result=node?node->query(controllerAccessIID,(void**)&access):-1;fprintf(f,",\"processing_owner_identity\":{\"access_qi_result\":%d",result);if(result!=OK||!access){fputs(",\"layout_verified\":false}",f);return;}
+ uintptr_t vt=0,query=0,get=0,complete=0;stripOwnerRead((uintptr_t)access,&vt,8);stripOwnerRead(vt,&query,8);stripOwnerRead(vt+24,&get,8);bool verified=stripProcessingAccessLayout(access,complete);
+ fprintf(f,",\"layout_verified\":%s,\"access_vtable\":",verified?"true":"false");stripEmitCodeModuleIdentity(f,vt);fputs(",\"access_query_method\":",f);stripEmitCodeModuleIdentity(f,query);
+ fputs(",\"access_getter_method\":",f);stripEmitCodeModuleIdentity(f,get);if(verified){uintptr_t processing=0;bool have=stripOwnerRead((uintptr_t)access+0xc8,&processing,8);fprintf(f,",\"processing_wrapper_present\":%s",have&&processing?"true":"false");if(have&&processing){fputs(",\"processing_wrapper\":",f);stripEmitBorrowedObjectMethods(f,processing);const int offsets[]={0x28,0x38,0x40};for(int off:offsets){uintptr_t child=0;stripOwnerRead(processing+off,&child,8);fprintf(f,",\"field_%02x\":",off);stripEmitBorrowedObjectMethods(f,child);}}}
+ fputs(",\"unknown_methods_invoked\":false}",f);access->release();}

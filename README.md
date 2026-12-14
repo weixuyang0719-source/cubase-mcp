@@ -1,0 +1,74 @@
+# Cubase MCP · 私人试测版
+
+这是一个让 MCP 客户端读取和操作 Cubase 工程的 Windows 项目，包含 Python stdio 服务、Cubase 进程内的 C++ 桥和可选的音频监听扩展。这里最希望得到的反馈是，**换一台电脑、换一个制作人，哪些操作能一次做对，哪些回执看起来成功，工程里却没变。**
+
+| 想做什么 | 从哪里开始 |
+| --- | --- |
+| 先看实现思路和工具覆盖 | [架构与取舍](docs/ARCHITECTURE.md) · [工具清单](docs/TOOLS.md) · [接口 JSON](docs/tools.full.json) |
+| 没安装 Cubase，先跑离线用例 | [第一步](#第一步-离线试跑) |
+| 有相同版本，想验证实机 | [第二步](#第二步-核对宿主与构建) · [试测步骤和反馈模板](docs/TESTING.md) |
+| 研究实时音频回听 | [可选监听扩展](extensions/codex-listen/README.md) |
+
+## 支持范围
+
+目标是 **Windows x64、Cubase Pro 15.0.30，Cubase15.exe 文件版本 15.0.30.287**。本桥依赖这一构建的内部对象布局与宿主行为。即使市场版本相同，文件指纹也可能不同。其他构建及 Cubase 16 可以先参考工具契约和离线测试，不能据此推定原生兼容。请使用自己的合法安装。
+
+本仓库从 D91.3 客户端与 D91 原生桥整理而来。为了让另一台机器可用，调整了个人路径、空白模板来源和原生版本校验的表达方式。**本机原版的真机结果不等于这个移植版的真机结果。** 详见 [验收范围](docs/VALIDATION.md)。试测请先保存并关闭个人工程，在可丢弃工程进行。请勿转发仓库内容、配置文件、原始日志或未经授权的音乐。
+
+## 第一步 离线试跑
+
+在仓库根目录打开 PowerShell。下例使用 64 位 Python 3.14，固定了参考环境的直接依赖版本。普通使用也可以按 `pyproject.toml` 声明的范围安装。
+
+```powershell
+py -3.14 -m venv .venv
+$python = ".\.venv\Scripts\python.exe"
+& $python -m pip install -c constraints-tested.txt .
+& $python -B -m unittest discover -s tests -v
+& $python scripts/catalog.py --profile full
+& $python scripts/catalog.py --tool part_duplicate
+& $python scripts/midi_roundtrip.py
+```
+
+最后一条会生成一个带变速、两条乐器轨和延音踏板的临时 MIDI 文件，让 MCP 依次检查、拆分、合并，再独立核对事件。看到 `PASS` 就完成了第一轮功能测试，材料会随临时目录一起清理。
+
+工具枚举在临时目录启动真正的 stdio 服务，只做初始化和 `tools/list`。三个配置依次为 `core` 49 项、`full` 79 项、`maintenance` 82 项。建议首轮使用 full。要导出接口供另一套程序对接，可以运行以下命令，新文件会落在本地。
+
+```powershell
+& $python scripts/catalog.py --profile full --json tools.local.json
+```
+
+## 第二步 核对宿主与构建
+
+```powershell
+& $python scripts/check_host.py
+```
+
+使用非默认程序目录时通过 `--exe` 指向本机 Cubase15.exe。该脚本仅计算文件指纹。若不匹配，请保留结果并停止原生安装。**不要改掉版本判断再加载。**
+
+确认匹配后，阅读 [原生桥构建、安装与回退](native/README.md)。请使用本机编译的桥，并保留本次构建的清单。先完成离线构建和检查，安装或卸载前正常退出 Cubase。此仓库没有附带预编译 DLL、Cubase 程序、厂商 SDK、用户工程、音色、采样或媒体索引。
+
+## 第三步 接入客户端
+
+在测试者自己的虚拟环境中生成配置。命令只打印到控制台，不会写入用户配置。复制所需的一种格式即可。若已有同名服务，避免同时运行两套控制同一宿主。
+
+```powershell
+& $python scripts/config.py
+& $python scripts/config.py --format json
+```
+
+- 默认通信目录是 `%LOCALAPPDATA%\Cubase MCP\cubase-internals`。桥与客户端要使用同一个 Windows 账户、同一个目录。不要把通信目录放入同步盘或共享盘。
+- 只有需要搜索个人素材时才为生成器加 `--media-root` 或 `--sound-root`。可以重复指定。生成的配置含本机路径，请留在本地。
+- 安装后启动 Cubase，停留在空 Hub，任选一种方式做首次检查。可在 MCP 客户端调用 `cubase_status`，或运行下方命令。它只向已安装的桥请求一次状态，输出中不列工程名和路径。
+
+```powershell
+& $python scripts/connection.py --host
+```
+
+先检查 `connected`、构建 ID 和挂起回执。通过后手动创建一个小空工程，按 [试测指南](docs/TESTING.md) 完成首次读写。要使用 `project_create(template="empty")`，在本机用 Cubase 将空白工程普通另存为 `%LOCALAPPDATA%\Cubase MCP\templates\empty.cpr`，也可指定 `CUBASE_MCP_EMPTY_TEMPLATE` 或显式传 `template_path`。
+
+## 使用约定
+
+- MCP 服务拥有实际的工程编辑、插件控制和文件导出能力。只连接可信的本地客户端。浏览接口时不必启动宿主或启用监听。
+- 先从 `project_overview` 取得当前 ID，再进行编辑。用户切换工程后重新读取。调用超时或结果未知时，先查状态和实际对象，避免重复创建或重复加载。
+- 素材、工程和音频默认留在测试者电脑。连接模型或启用音频、截图工具后，内容可能随工具回执发送给所用客户端和模型服务。只在有权使用的测试材料上操作。
+- 有问题请在本私有仓库的 Issues 中记录最小复现和脱敏结果。若能说明自己本来会怎么做，以及在哪一步需要接管界面，会比单独一张报错截图更有帮助。

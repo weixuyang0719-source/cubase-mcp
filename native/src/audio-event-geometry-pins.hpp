@@ -1,0 +1,22 @@
+#include "audio-trim-command-profile.hpp"
+#pragma once
+static bool audioGeometryBinary(const unsigned char*h){
+{static constexpr const auto& bytes = ::compat_pins::tokens.k47;unsigned char got[sizeof(bytes)]{};if(!nativeWindowContextRead((uintptr_t)h+0x1e28db0,got,sizeof(got))|| compat_pins::compare(got,bytes,sizeof(got)))return false;}
+{static constexpr const auto& bytes = ::compat_pins::tokens.k48;unsigned char got[sizeof(bytes)]{};if(!nativeWindowContextRead((uintptr_t)h+0x1e28dd0,got,sizeof(got))|| compat_pins::compare(got,bytes,sizeof(got)))return false;}
+{static constexpr const auto& bytes = ::compat_pins::tokens.k49;unsigned char got[sizeof(bytes)]{};if(!nativeWindowContextRead((uintptr_t)h+0x1e28df0,got,sizeof(got))|| compat_pins::compare(got,bytes,sizeof(got)))return false;}
+{static constexpr const auto& bytes = ::compat_pins::tokens.k34;unsigned char got[sizeof(bytes)]{};if(!nativeWindowContextRead((uintptr_t)h+0x1e291d0,got,sizeof(got))|| compat_pins::compare(got,bytes,sizeof(got)))return false;}
+{static constexpr const auto& bytes = ::compat_pins::tokens.k50;unsigned char got[sizeof(bytes)]{};if(!nativeWindowContextRead((uintptr_t)h+0x1e291e0,got,sizeof(got))|| compat_pins::compare(got,bytes,sizeof(got)))return false;}
+{static constexpr const auto& bytes = ::compat_pins::tokens.k51;unsigned char got[sizeof(bytes)]{};if(!nativeWindowContextRead((uintptr_t)h+0x31719f0,got,sizeof(got))|| compat_pins::compare(got,bytes,sizeof(got)))return false;}
+{static constexpr const auto& bytes = ::compat_pins::tokens.k52;unsigned char got[sizeof(bytes)]{};if(!nativeWindowContextRead((uintptr_t)h+0x3171a90,got,sizeof(got))|| compat_pins::compare(got,bytes,sizeof(got)))return false;}
+{static constexpr const auto& bytes = ::compat_pins::tokens.k53;unsigned char got[sizeof(bytes)]{};if(!nativeWindowContextRead((uintptr_t)h+0x3172c90,got,sizeof(got))|| compat_pins::compare(got,bytes,sizeof(got)))return false;}
+{static constexpr const auto& bytes = ::compat_pins::tokens.k54;unsigned char got[sizeof(bytes)]{};if(!nativeWindowContextRead((uintptr_t)h+0x3172e70,got,sizeof(got))|| compat_pins::compare(got,bytes,sizeof(got)))return false;}
+{static constexpr const auto& bytes = ::compat_pins::tokens.k55;unsigned char got[sizeof(bytes)]{};if(!nativeWindowContextRead((uintptr_t)h+0x1e282f0,got,sizeof(got))|| compat_pins::compare(got,bytes,sizeof(got)))return false;}
+{static constexpr const auto& bytes = ::compat_pins::tokens.k56;unsigned char got[sizeof(bytes)]{};if(!nativeWindowContextRead((uintptr_t)h+0x34349b0,got,sizeof(got))|| compat_pins::compare(got,bytes,sizeof(bytes)))return false;}
+{static constexpr const auto& bytes = ::compat_pins::tokens.k57;unsigned char got[sizeof(bytes)]{};if(!nativeWindowContextRead((uintptr_t)h+0x31952f0,got,sizeof(got))|| compat_pins::compare(got,bytes,sizeof(bytes)))return false;}
+{static constexpr const auto& bytes = ::compat_pins::tokens.k17;unsigned char got[sizeof(bytes)]{};if(!nativeWindowContextRead((uintptr_t)h+0x31956d0,got,sizeof(got))|| compat_pins::compare(got,bytes,sizeof(bytes)))return false;}
+{static constexpr const auto& bytes = ::compat_pins::tokens.k58;unsigned char got[sizeof(bytes)]{};if(!nativeWindowContextRead((uintptr_t)h+0x3186360,got,sizeof(got))|| compat_pins::compare(got,bytes,sizeof(bytes)))return false;}
+{static constexpr const auto& bytes = ::compat_pins::tokens.k59;unsigned char got[sizeof(bytes)]{};if(!nativeWindowContextRead((uintptr_t)h+0x3433bf0,got,sizeof(got))|| compat_pins::compare(got,bytes,sizeof(bytes)))return false;}
+{static constexpr const auto& bytes = ::compat_pins::tokens.k60;unsigned char got[sizeof(bytes)]{};if(!nativeWindowContextRead((uintptr_t)h+0x3433cb0,got,sizeof(got))|| compat_pins::compare(got,bytes,sizeof(bytes)))return false;}
+{static constexpr const auto& bytes = ::compat_pins::tokens.k61;unsigned char got[sizeof(bytes)]{};if(!nativeWindowContextRead((uintptr_t)h+0x1e368e0,got,sizeof(got))|| compat_pins::compare(got,bytes,sizeof(bytes)))return false;}
+ {uintptr_t child=0;if(!nativeWindowContextRead((uintptr_t)h+0x5f97d10,&child,8)||child!=(uintptr_t)h+0x1e368e0)return false;}
+return audio_trim_command::binary([](uintptr_t p,void*out,size_t n){return nativeWindowContextRead(p,out,n);},(uintptr_t)h)&&audioContextProbeBinary(h)&&normalLeftProfile(h)&&audio_event_string::binary([](void*,uintptr_t p,void*out,size_t n){return nativeWindowContextRead(p,out,n);},nullptr,(uintptr_t)h);}

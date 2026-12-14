@@ -1,0 +1,4774 @@
+[
+  {
+    "name": "cubase_status",
+    "description": "Check Cubase bridge connection, PID, loaded build ID, capabilities, and whether a project is active. Safe to call even at the Cubase Hub.",
+    "inputSchema": {
+      "properties": {},
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    },
+    "_meta": {
+      "anthropic/alwaysLoad": true
+    }
+  },
+  {
+    "name": "cubase_launch",
+    "description": "Launch Cubase 15 if not already running (idempotent; never spawns a duplicate instance), wait until the bridge responds, report Safe Mode / startup blockers, and optionally open a .cpr project.",
+    "inputSchema": {
+      "properties": {
+        "project_path": {
+          "type": "string"
+        },
+        "wait_for_bridge": {
+          "default": true,
+          "type": "boolean"
+        },
+        "timeout_seconds": {
+          "default": 120.0,
+          "maximum": 300.0,
+          "minimum": 5.0,
+          "type": "number"
+        },
+        "executable_path": {
+          "type": "string"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "project_create",
+    "description": "Create/open headlessly by name (directory defaults to ~/Documents/Cubase Projects) or .cpr path. Optional bpm, starter tracks, template or template_path (.cpr). For empty, configure CUBASE_MCP_EMPTY_TEMPLATE or save a local blank project in the Cubase MCP templates folder. list_templates=true lists templates.",
+    "inputSchema": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "directory": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "template": {
+          "type": "string"
+        },
+        "template_path": {
+          "type": "string"
+        },
+        "bpm": {
+          "maximum": 60000.0,
+          "minimum": 6.0,
+          "type": "number"
+        },
+        "tracks": {
+          "items": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "audio",
+                  "midi",
+                  "instrument",
+                  "folder",
+                  "group",
+                  "fx",
+                  "marker"
+                ],
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "channel_configuration": {
+                "enum": [
+                  "mono",
+                  "stereo"
+                ],
+                "type": "string",
+                "description": "Audio (host default), Group/FX (stereo)."
+              }
+            },
+            "required": [
+              "kind",
+              "name"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "save_after_setup": {
+          "default": true,
+          "type": "boolean"
+        },
+        "list_templates": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "project_overview",
+    "description": "Get a one-shot studio snapshot: project ID/name/path, tempo map, meter, PPQ, transport (bar:beat + sec), tracks joined with mixer channels & inserts, MIDI parts, audio items, and selection.",
+    "inputSchema": {
+      "properties": {
+        "identity_only": {
+          "default": false,
+          "type": "boolean"
+        },
+        "include_mixer": {
+          "default": true,
+          "type": "boolean"
+        },
+        "include_inserts": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    },
+    "_meta": {
+      "anthropic/alwaysLoad": true
+    }
+  },
+  {
+    "name": "arrangement_read",
+    "description": "List clips with bar.beat.16th.tick, ticks and seconds. Audio events include their own muted flag (null if unknown). Filter by track IDs or names.",
+    "inputSchema": {
+      "properties": {
+        "tracks": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "offset": {
+          "default": 0,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "default": 32,
+          "maximum": 128,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    },
+    "_meta": {
+      "anthropic/alwaysLoad": true
+    }
+  },
+  {
+    "name": "project_history",
+    "description": "Check native Cubase undo/redo availability, or pass a decimal request_id to inspect the durable journaled outcome of a prior MIDI write without contacting Cubase.",
+    "inputSchema": {
+      "properties": {
+        "request_id": {
+          "pattern": "^[1-9][0-9]{0,19}$",
+          "type": "string"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "project_save",
+    "description": "Save a named project in place, write a copy, or preserve Auto Save. save_copy takes a name in the output folder and leaves the source bound; headless_save_copy also accepts target_path.",
+    "inputSchema": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "mode": {
+          "default": "save_copy",
+          "enum": [
+            "save_copy",
+            "preserve_auto_save",
+            "headless_save",
+            "headless_save_copy"
+          ],
+          "type": "string"
+        },
+        "target_path": {
+          "type": "string"
+        },
+        "project_id": {
+          "type": "string"
+        },
+        "after_utc": {
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "project_switch",
+    "description": "Switch to an already-open project (target_root from cubase_status.open_projects) OR open and activate a .cpr file directly without the activation prompt (open_path).",
+    "inputSchema": {
+      "properties": {
+        "target_root": {
+          "type": "string"
+        },
+        "open_path": {
+          "type": "string"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "transport_read",
+    "description": "Read current playback state (playing, recording), playhead ('bar.beat.16th.tick', seconds), active BPM, and optionally enabled marker slots.",
+    "inputSchema": {
+      "properties": {
+        "include_markers": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "transport_control",
+    "description": "Control playback, cursor, and locators. set_position takes musical position ('5:1', preferred) or seconds; set_locators takes left/right ('5:1','9:1') or left_seconds/right_seconds (also while playing).",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "anyOf": [
+            {
+              "enum": [
+                "status",
+                "play",
+                "stop",
+                "return_to_zero",
+                "step_bar_forward",
+                "step_bar_back",
+                "goto_end",
+                "to_left_locator",
+                "to_right_locator",
+                "locate_next_marker",
+                "locate_prev_marker",
+                "locate_marker",
+                "toggle_cycle",
+                "toggle_metronome"
+              ],
+              "type": "string"
+            },
+            {
+              "enum": [
+                "set_position",
+                "set_locators"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "marker_slot": {
+          "maximum": 9,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "position": {
+          "type": "string",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '12.5s'."
+        },
+        "left": {
+          "type": "string",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '12.5s'."
+        },
+        "right": {
+          "type": "string",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '12.5s'."
+        },
+        "seconds": {
+          "type": "number"
+        },
+        "left_seconds": {
+          "type": "number"
+        },
+        "right_seconds": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "tempo_edit",
+    "description": "Edit fixed tempo (set_tempo/set_fixed_tempo) or add/edit/delete tempo-track nodes (add_node/edit_node/delete_node) with musical position (preferred) or seconds and curve_type ('jump'|'ramp').",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "enum": [
+            "set_tempo",
+            "set_fixed_tempo",
+            "edit_node",
+            "add_node",
+            "delete_node"
+          ],
+          "type": "string"
+        },
+        "bpm": {
+          "maximum": 60000.0,
+          "minimum": 6.0,
+          "type": "number"
+        },
+        "position": {
+          "type": "string",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '12.5s'."
+        },
+        "curve_type": {
+          "enum": [
+            "jump",
+            "ramp"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "time_signature_edit",
+    "description": "Add, edit, or delete a time-signature event at 1-based musical bar number (e.g. bar=5, numerator=3, denominator=4). Bar 1 only supports action='edit'.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "enum": [
+            "add",
+            "edit",
+            "delete"
+          ],
+          "type": "string"
+        },
+        "bar": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "numerator": {
+          "maximum": 64,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "denominator": {
+          "enum": [
+            1,
+            2,
+            4,
+            8,
+            16,
+            32,
+            64,
+            128
+          ],
+          "type": "integer"
+        }
+      },
+      "required": [
+        "action",
+        "bar"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "markers_edit",
+    "description": "Read, create, edit, or delete Position or Cycle markers on native Marker Tracks (musical positions preferred, sent as ticks; or seconds; UTF-8 description, and auto-selects sole Marker Track). A cycle marker needs start and end.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "enum": [
+            "read",
+            "create",
+            "edit",
+            "delete"
+          ],
+          "type": "string"
+        },
+        "track": {
+          "type": "string"
+        },
+        "marker": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "marker_type": {
+          "enum": [
+            "position",
+            "cycle"
+          ],
+          "type": "string"
+        },
+        "start": {
+          "type": "string",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '12.5s'."
+        },
+        "end": {
+          "type": "string",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '12.5s'."
+        },
+        "description": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "tracks_create",
+    "description": "Create named tracks. Synths need kind='instrument'. Returns track IDs and undoable batch request_id.",
+    "inputSchema": {
+      "properties": {
+        "tracks": {
+          "items": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "audio",
+                  "midi",
+                  "instrument",
+                  "folder",
+                  "group",
+                  "fx",
+                  "marker"
+                ],
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "channel_configuration": {
+                "enum": [
+                  "mono",
+                  "stereo"
+                ],
+                "type": "string",
+                "description": "Audio (host default), Group/FX (stereo)."
+              }
+            },
+            "required": [
+              "kind",
+              "name"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "project_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tracks"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "track_rename",
+    "description": "Rename a track by its current name or exact project track ID. Use occurrence_index (0-based) when names repeat.",
+    "inputSchema": {
+      "properties": {
+        "track": {
+          "type": "string"
+        },
+        "new_name": {
+          "type": "string"
+        },
+        "occurrence_index": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "track",
+        "new_name"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "project_select",
+    "description": "Select mixed Project tracks (including Group/FX) or MIDI Parts by ID or unique name. Returns requested and actual selections.",
+    "inputSchema": {
+      "properties": {
+        "tracks": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "parts": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "tracks_delete",
+    "description": "Delete tracks of any kind, nested too (Group/FX/VCA, Marker/Chord/Tempo...). Default refuses tracks holding parts, events, plugins, automation or child tracks; include_contents deletes them; folders with tracks need include_folder_contents.",
+    "inputSchema": {
+      "properties": {
+        "tracks": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "content_policy": {
+          "default": "refuse_contents",
+          "enum": [
+            "refuse_contents",
+            "include_contents",
+            "include_folder_contents"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "tracks"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "tracks_group_to_folder",
+    "description": "Move one or more root tracks (MIDI, Instrument, Audio, or Folder) into a newly created Folder track.",
+    "inputSchema": {
+      "properties": {
+        "tracks": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "tracks"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "track_organize",
+    "description": "Color tracks/folders, move (omit target_folder for root), reorder. Automation/folder display and Audio/Group/FX channel_configuration use track, tracks, selection (default) or all. Uses native control or visible lower MixConsole icon.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "enum": [
+            "read_channel_configuration",
+            "set_channel_configuration",
+            "read_palette",
+            "set_color",
+            "move_to_folder",
+            "reorder",
+            "show_used_automation",
+            "expand_automation",
+            "collapse_automation",
+            "expand_folder",
+            "collapse_folder"
+          ],
+          "type": "string"
+        },
+        "track": {
+          "type": "string"
+        },
+        "tracks": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "palette_index": {
+          "maximum": 511,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "target_folder": {
+          "type": "string"
+        },
+        "before_track": {
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "selection",
+            "tracks",
+            "all"
+          ],
+          "type": "string"
+        },
+        "channel_configuration": {
+          "enum": [
+            "mono",
+            "stereo"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "part_create",
+    "description": "Create an empty MIDI Part on a MIDI or Instrument track (by ID, unique name, or current selection). Example: name='Chorus Chords', start='5:1', end='9:1'.",
+    "inputSchema": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "start": {
+          "type": "string",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '12.5s'."
+        },
+        "end": {
+          "type": "string",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '12.5s'."
+        },
+        "track": {
+          "type": "string"
+        },
+        "allow_overlap": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "start",
+        "end"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "part_edit",
+    "description": "Edit an existing MIDI Part's timeline geometry: move, resize_left, resize_right, slip, stretch_left, stretch_right, or split (cut at position; optional crossing_note_policy='split'|'keep_left'). Omit part to use selected MIDI part.\nposition is absolute: resize_right = new END (start and notes stay); resize_left = new start; move = new start.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "enum": [
+            "move",
+            "resize_left",
+            "resize_right",
+            "slip",
+            "stretch_left",
+            "stretch_right",
+            "split"
+          ],
+          "type": "string"
+        },
+        "position": {
+          "type": "string",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '12.5s'."
+        },
+        "part": {
+          "type": "string"
+        },
+        "crossing_note_policy": {
+          "enum": [
+            "split",
+            "keep_left"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "position"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "parts_batch_move",
+    "description": "Move or slip MIDI Parts together (any count, one transaction) by delta_beats (+later, -earlier) or delta_seconds.",
+    "inputSchema": {
+      "properties": {
+        "parts": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "mode": {
+          "default": "move",
+          "enum": [
+            "move",
+            "slip"
+          ],
+          "type": "string"
+        },
+        "delta_beats": {
+          "type": "number"
+        },
+        "delta_seconds": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "parts"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "part_duplicate",
+    "description": "Duplicate a MIDI Part (notes, optional CCs) to start ('5:1'; a list or repeat makes many copies), optionally on target_track.",
+    "inputSchema": {
+      "properties": {
+        "start": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "properties": {
+                "bar": {
+                  "description": "Bar, from 1.",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "beat": {
+                  "default": 1,
+                  "description": "Beat (the signature's denominator note), from 1.",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "sixteenth": {
+                  "minimum": 1,
+                  "type": "integer",
+                  "description": "16th in the beat, from 1."
+                },
+                "tick": {
+                  "default": 0,
+                  "description": "From the beat (480/quarter); with sixteenth, 0..119.",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "bar"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "project_tick": {
+                  "type": "number",
+                  "description": "Absolute project tick, 480/quarter."
+                }
+              },
+              "required": [
+                "project_tick"
+              ],
+              "type": "object"
+            },
+            {
+              "items": {
+                "type": "string",
+                "description": "bar.beat.16th.tick '5.2.3.0' / '5:1'."
+              },
+              "type": "array"
+            }
+          ]
+        },
+        "source_part": {
+          "type": "string"
+        },
+        "target_track": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "include_controls": {
+          "default": true,
+          "type": "boolean"
+        },
+        "allow_overlap": {
+          "default": true,
+          "type": "boolean"
+        },
+        "repeat": {
+          "description": "count placements (or all before until), every apart; without a start, the first is one step after the source.",
+          "properties": {
+            "every": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "description": "Beats, '1 bar', '240 ticks', '0.5s', '1/16', '1/8T', '1/8D' or '0.1.2.0'."
+            },
+            "count": {
+              "maximum": 4096,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "until": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "every"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "parts_glue",
+    "description": "Glue same-track MIDI Parts into one merged Part (64 per Cubase step; more are glued in chunks).",
+    "inputSchema": {
+      "properties": {
+        "parts": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 512,
+          "minItems": 2,
+          "type": "array"
+        }
+      },
+      "required": [
+        "parts"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "parts_delete",
+    "description": "Delete one or more MIDI Parts by ID or unique name. Non-empty parts require include_contents=true to prevent accidental deletion.",
+    "inputSchema": {
+      "properties": {
+        "parts": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "include_contents": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "parts"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "audio_event_read",
+    "description": "Inspect an Audio event's exact timeline geometry (musical start/end + seconds), source WAV path, sample rate, clip gain/mute properties & linear fades. Pass event ID or unique name.",
+    "inputSchema": {
+      "properties": {
+        "event": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "event"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "audio_event_edit",
+    "description": "Audio event: move/trim_left: new start, trim_right: new end (lists pair up), set_properties/set_fades (event list ok; gain_db -60..+24, muted; fades s, 0 clears), split (position list ok), crossfade (right_event). duplicate: a copy per position; repeat = a series from each position (else after the event); an event list copies as a group.",
+    "inputSchema": {
+      "properties": {
+        "event": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ]
+        },
+        "action": {
+          "enum": [
+            "move",
+            "trim_left",
+            "trim_right",
+            "set_properties",
+            "set_fades",
+            "duplicate",
+            "split",
+            "crossfade"
+          ],
+          "type": "string"
+        },
+        "position": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "properties": {
+                "bar": {
+                  "description": "Bar, from 1.",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "beat": {
+                  "default": 1,
+                  "description": "Beat (the signature's denominator note), from 1.",
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "sixteenth": {
+                  "minimum": 1,
+                  "type": "integer",
+                  "description": "16th in the beat, from 1."
+                },
+                "tick": {
+                  "default": 0,
+                  "description": "From the beat (480/quarter); with sixteenth, 0..119.",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "bar"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "project_tick": {
+                  "type": "number",
+                  "description": "Absolute project tick, 480/quarter."
+                }
+              },
+              "required": [
+                "project_tick"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "project_seconds": {
+                  "description": "Seconds from the project start.",
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "project_seconds"
+              ],
+              "type": "object"
+            },
+            {
+              "items": {
+                "type": "string",
+                "description": "bar.beat.16th.tick '5.2.3.0' / '12.5s'."
+              },
+              "type": "array"
+            }
+          ]
+        },
+        "right_event": {
+          "type": "string"
+        },
+        "gain_db": {
+          "type": "number"
+        },
+        "muted": {
+          "type": "boolean"
+        },
+        "fade_in_seconds": {
+          "maximum": 1000000.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "fade_out_seconds": {
+          "maximum": 1000000.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "repeat": {
+          "description": "count placements (or all before until), every apart; without a start, the first is one step after the source.",
+          "properties": {
+            "every": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "description": "Beats, '1 bar', '240 ticks', '0.5s', '1/16', '1/8T', '1/8D' or '0.1.2.0'."
+            },
+            "count": {
+              "maximum": 4096,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "until": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "every"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "event",
+        "action"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "audio_events_delete",
+    "description": "Delete explicit audio events by ID or unique name. Use arrangement_read to identify the events.",
+    "inputSchema": {
+      "properties": {
+        "events": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "events"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "midi_read_notes",
+    "description": "Read notes in a MIDI Part (or Key Editor selection). Returns ID, pitch, note_name (C3=60), velocity, channel, position ('bar.beat.16th.tick'), duration_beats, project ticks. Filter by start/end; paginate with offset/limit.",
+    "inputSchema": {
+      "properties": {
+        "part": {
+          "type": "string",
+          "description": "Part ID/name from arrangement_read or part_create; never invent one."
+        },
+        "scope": {
+          "default": "part",
+          "enum": [
+            "part",
+            "editor_selection"
+          ],
+          "type": "string"
+        },
+        "start": {
+          "type": "string",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '5:1'."
+        },
+        "end": {
+          "type": "string",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '5:1'."
+        },
+        "include_mute": {
+          "default": false,
+          "type": "boolean"
+        },
+        "offset": {
+          "default": 0,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "maximum": 500,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "midi_add_notes",
+    "description": "Add notes to a MIDI Part (ID, unique name, or selected part) or track= (its part covering them, else a new one). Example note: {'pitch': 'C3', 'start': '2:1', 'duration_beats': 1.0, 'velocity': 96}. Any batch size. repeat: the notes are group 1.",
+    "inputSchema": {
+      "properties": {
+        "notes": {
+          "items": {
+            "description": "One note to add. Pitch accepts MIDI 0..127 or Cubase note name ('C3' = 60).",
+            "properties": {
+              "pitch": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "description": "MIDI pitch 0..127 or Cubase note name (C3 = 60, e.g. 'C3', 'F#4', 'Bb2')."
+              },
+              "start": {
+                "type": "string",
+                "description": "Start position bar.beat.16th.tick ('3.2.3.0')."
+              },
+              "duration_beats": {
+                "exclusiveMinimum": 0,
+                "type": "number",
+                "description": "Duration in quarter-note beats (e.g. 1.0=quarter, 0.5=eighth, 4.0=4/4 bar)."
+              },
+              "duration_ticks": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "description": "Duration in native ticks (alternative to duration_beats or end)."
+              },
+              "end": {
+                "type": "string",
+                "description": "Exclusive musical end position (alternative to duration_beats/duration_ticks): bar.beat.16th.tick '5.2.3.0' / '5:1'."
+              },
+              "velocity": {
+                "maximum": 127,
+                "minimum": 1,
+                "type": "integer",
+                "description": "Note-on velocity 1..127. Omit to use default_velocity (100)."
+              },
+              "channel": {
+                "maximum": 16,
+                "minimum": 1,
+                "type": "integer",
+                "description": "MIDI channel 1..16. Omit to use default_channel (1)."
+              }
+            },
+            "required": [
+              "pitch",
+              "start"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "part": {
+          "type": "string"
+        },
+        "track": {
+          "type": "string"
+        },
+        "default_channel": {
+          "default": 1,
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "default_velocity": {
+          "default": 100,
+          "maximum": 127,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "repeat": {
+          "description": "count placements (or all before until), every apart; without a start, the first is one step after the source.",
+          "properties": {
+            "every": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "description": "Beats, '1 bar', '240 ticks', '0.5s', '1/16', '1/8T', '1/8D' or '0.1.2.0'."
+            },
+            "count": {
+              "maximum": 4096,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "until": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "every"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "notes"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "_meta": {
+      "cubase/settlesBeforeCancellation": true
+    }
+  },
+  {
+    "name": "midi_compose",
+    "description": "Compose voice-led chords ('Cmaj7','Dm7:2','NC:2' or Roman 'I','vi','ii7','V7'), piano ballad, melody motif, arps, basslines, or GM drums (incl. trap/pop_rock). Pass track + create_track_if_missing=true (+ optional color_index) to create track, color, part and notes in one call.",
+    "inputSchema": {
+      "properties": {
+        "chords": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64,
+          "minItems": 1,
+          "type": "array"
+        },
+        "part": {
+          "type": "string"
+        },
+        "track": {
+          "type": "string"
+        },
+        "part_name": {
+          "type": "string"
+        },
+        "create_track_if_missing": {
+          "default": false,
+          "type": "boolean"
+        },
+        "color_index": {
+          "maximum": 511,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "start": {
+          "type": "string",
+          "default": "1:1",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '5:1'."
+        },
+        "key": {
+          "default": "C major",
+          "type": "string"
+        },
+        "pattern": {
+          "default": "block",
+          "enum": [
+            "block",
+            "arp_up",
+            "arp_down",
+            "arp_updown",
+            "comp_syncopated",
+            "piano_ballad",
+            "melody_motif",
+            "bass_root",
+            "bass_octave",
+            "bass_walking",
+            "ostinato_8th",
+            "ostinato_16th",
+            "drum_four_on_floor",
+            "drum_boom_bap",
+            "drum_halftime",
+            "drum_trap",
+            "drum_pop_rock"
+          ],
+          "type": "string"
+        },
+        "beats_per_chord": {
+          "default": 4.0,
+          "exclusiveMinimum": 0.0,
+          "maximum": 32.0,
+          "type": "number"
+        },
+        "octave": {
+          "default": 3,
+          "maximum": 7,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "velocity": {
+          "anyOf": [
+            {
+              "maximum": 127,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "items": {
+                "maximum": 127,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "type": "array"
+            }
+          ],
+          "default": 92
+        },
+        "velocity_contour": {
+          "default": "accent_downbeat",
+          "enum": [
+            "flat",
+            "crescendo",
+            "decrescendo",
+            "arch",
+            "accent_downbeat"
+          ],
+          "type": "string"
+        },
+        "gate": {
+          "default": 0.92,
+          "exclusiveMinimum": 0.05,
+          "maximum": 1.5,
+          "type": "number"
+        },
+        "swing": {
+          "default": 0.0,
+          "maximum": 0.5,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "humanize_velocity": {
+          "default": 6,
+          "maximum": 32,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "humanize_timing_beats": {
+          "default": 0.0,
+          "maximum": 0.25,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "voice_lead": {
+          "default": true,
+          "type": "boolean"
+        },
+        "channel": {
+          "default": 1,
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "seed": {
+          "default": 42,
+          "type": "integer"
+        },
+        "dry_run": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "chords"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "_meta": {
+      "cubase/settlesBeforeCancellation": true
+    }
+  },
+  {
+    "name": "midi_edit_notes",
+    "description": "Edit existing MIDI notes by ID: change pitch (int or 'C3'), velocity, start position, duration_beats/duration_ticks/end, and/or muted state.",
+    "inputSchema": {
+      "properties": {
+        "edits": {
+          "items": {
+            "description": "Edit an existing note's pitch, velocity, timing, duration, and/or mute state.",
+            "properties": {
+              "id": {
+                "description": "Existing note ID from midi_read_notes.",
+                "type": "string"
+              },
+              "pitch": {
+                "description": "New MIDI pitch 0..127 or Cubase note name ('C3'=60).",
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "velocity": {
+                "maximum": 127,
+                "minimum": 1,
+                "type": "integer",
+                "description": "New note-on velocity 1..127."
+              },
+              "start": {
+                "type": "string",
+                "description": "New start musical position: bar.beat.16th.tick '5.2.3.0' / '5:1'."
+              },
+              "duration_beats": {
+                "exclusiveMinimum": 0,
+                "type": "number",
+                "description": "New duration in quarter-note beats."
+              },
+              "duration_ticks": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "description": "New duration in native ticks."
+              },
+              "end": {
+                "type": "string",
+                "description": "New exclusive musical end position: bar.beat.16th.tick '5.2.3.0' / '5:1'."
+              },
+              "muted": {
+                "type": "boolean",
+                "description": "Set note mute state (true=muted, false=unmuted)."
+              },
+              "expected_pitch": {
+                "maximum": 127,
+                "minimum": 0,
+                "type": "integer",
+                "description": "Refuse the edit unless the current pitch equals this."
+              },
+              "expected_velocity": {
+                "maximum": 127,
+                "minimum": 0,
+                "type": "integer",
+                "description": "Refuse the edit unless the current velocity equals this."
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "part": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "edits"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "midi_transform_notes",
+    "description": "Piano Roll transforms: quantize (grid_division='1/4'..'1/64' or triplets '1/8T'/'1/16T', strength, swing), transpose (semitones + optional scale snap like 'C major' / 'A minor' / 'D dorian'), velocity_scale, velocity_ramp, humanize, legato (chord-aware), fixed_length, or scale_length.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "enum": [
+            "quantize",
+            "transpose",
+            "velocity_scale",
+            "velocity_ramp",
+            "humanize",
+            "legato",
+            "fixed_length",
+            "scale_length"
+          ],
+          "type": "string"
+        },
+        "part": {
+          "type": "string"
+        },
+        "event_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "start": {
+          "type": "string",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '5:1'."
+        },
+        "end": {
+          "type": "string",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '5:1'."
+        },
+        "grid_division": {
+          "default": "1/16",
+          "type": "string"
+        },
+        "strength": {
+          "default": 1.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "swing": {
+          "default": 0.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "quantize_ends": {
+          "default": false,
+          "type": "boolean"
+        },
+        "semitones": {
+          "default": 0,
+          "maximum": 127,
+          "minimum": -127,
+          "type": "integer"
+        },
+        "scale": {
+          "type": "string"
+        },
+        "factor": {
+          "default": 1.0,
+          "type": "number"
+        },
+        "offset": {
+          "default": 0,
+          "type": "integer"
+        },
+        "start_velocity": {
+          "maximum": 127,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "end_velocity": {
+          "maximum": 127,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "timing_ticks": {
+          "default": 12,
+          "maximum": 480,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "velocity_range": {
+          "default": 8,
+          "maximum": 64,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "seed": {
+          "default": 42,
+          "type": "integer"
+        },
+        "gap_ticks": {
+          "default": 1,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "duration_beats": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "note_expression_read",
+    "description": "Read per-note Note Expression streams/points in a MIDI Part (with musical positions) and/or query VST3 Note Expression types supported by an Instrument channel (set include_catalog=true and channel).",
+    "inputSchema": {
+      "properties": {
+        "part": {
+          "type": "string",
+          "description": "Part ID/name from arrangement_read or part_create; never invent one."
+        },
+        "channel": {
+          "type": "string"
+        },
+        "include_catalog": {
+          "default": false,
+          "type": "boolean"
+        },
+        "bus_index": {
+          "default": 0,
+          "maximum": 63,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "midi_channel": {
+          "default": 1,
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "note_expression_edit",
+    "description": "Initialize, add/delete, or edit per-note VST3 Note Expression points at musical positions.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "enum": [
+            "initialize",
+            "add_parameter",
+            "add_points",
+            "delete_points",
+            "edit_points"
+          ],
+          "type": "string"
+        },
+        "part": {
+          "type": "string"
+        },
+        "note_id": {
+          "type": "string"
+        },
+        "parameter_id": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "points": {
+          "items": {
+            "description": "One Note Expression point to create.",
+            "properties": {
+              "parameter_id": {
+                "minimum": 0,
+                "type": "integer",
+                "description": "VST3 Note Expression parameter ID (e.g. 0=Volume, 1=Pan, 2=Tuning, or SDK type_id from note_expression_read). Required for initialize."
+              },
+              "position": {
+                "type": "string",
+                "description": "Musical position bar.beat.16th.tick ('3.2.3.0')."
+              },
+              "normalized": {
+                "description": "Normalized expression value 0.0..1.0.",
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              }
+            },
+            "required": [
+              "position",
+              "normalized"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "delete_point_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "edits": {
+          "items": {
+            "description": "One edit to an existing Note Expression point.",
+            "properties": {
+              "note_id": {
+                "description": "Parent MIDI note ID.",
+                "type": "string"
+              },
+              "point_id": {
+                "description": "Note Expression point event_id from note_expression_read.",
+                "type": "string"
+              },
+              "parameter_id": {
+                "description": "Note Expression parameter_id.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "normalized": {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number",
+                "description": "New normalized value 0.0..1.0."
+              },
+              "position": {
+                "type": "string",
+                "description": "Optional new musical position: bar.beat.16th.tick '5.2.3.0' / '5:1'."
+              }
+            },
+            "required": [
+              "note_id",
+              "point_id",
+              "parameter_id"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "midi_delete_events",
+    "description": "Delete existing MIDI events (notes, CC, pitch bend, program, pressure, SysEx) by exact event IDs from midi_read_*. Auto-batched up to 128 events per transaction.",
+    "inputSchema": {
+      "properties": {
+        "event_ids": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "part": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "event_ids"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "midi_set_event_channels",
+    "description": "Change the stored MIDI channel (1–16) of existing Notes or CC points in an unshared part. Use their IDs and current channels from a MIDI read. Omit part to use the selected part. Returns retain_request_id per native Undo batch. Requires the native event channel capability.",
+    "inputSchema": {
+      "properties": {
+        "edits": {
+          "items": {
+            "properties": {
+              "id": {
+                "description": "Existing Note or CC event ID from a MIDI read.",
+                "pattern": "^[1-9a-f][0-9a-f]{0,15}$",
+                "type": "string"
+              },
+              "expected_channel": {
+                "description": "Current event channel from the MIDI read, from 1 to 16.",
+                "maximum": 16,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "channel": {
+                "description": "New event channel, from 1 to 16.",
+                "maximum": 16,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "expected_channel",
+              "channel"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "part": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "edits"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "properties": {
+        "part_id": {
+          "type": "string"
+        },
+        "changed": {
+          "items": {
+            "$ref": "#/$defs/ChangedMidiEventChannel"
+          },
+          "type": "array"
+        },
+        "unchanged_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "operation_count": {
+          "type": "integer"
+        },
+        "batches": {
+          "items": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "status": {
+          "enum": [
+            "applied",
+            "no_change",
+            "incomplete"
+          ],
+          "type": "string"
+        },
+        "failed_batch_outcome": {
+          "type": "string"
+        },
+        "request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "error": {
+          "type": "string"
+        },
+        "pending_batch": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "required": [
+        "part_id",
+        "changed",
+        "unchanged_ids",
+        "operation_count",
+        "batches",
+        "status"
+      ],
+      "type": "object",
+      "$defs": {
+        "ChangedMidiEventChannel": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "note",
+                "cc"
+              ],
+              "type": "string"
+            },
+            "before_channel": {
+              "type": "integer"
+            },
+            "channel": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "before_channel",
+            "channel"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "midi_read_controls",
+    "description": "Read MIDI Control Change (CC) points with IDs, controller number/name, value, channel, curve shape, musical position, and project_tick.",
+    "inputSchema": {
+      "properties": {
+        "part": {
+          "type": "string",
+          "description": "Part ID/name from arrangement_read or part_create; never invent one."
+        },
+        "controller": {
+          "maximum": 127,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scope": {
+          "default": "part",
+          "enum": [
+            "part",
+            "editor_selection"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "midi_add_controls",
+    "description": "Add MIDI Control Change points at musical positions (e.g. {'controller': 1, 'value': 80, 'position': '2:1'}). Omit part to use selected MIDI part.",
+    "inputSchema": {
+      "properties": {
+        "controls": {
+          "items": {
+            "description": "One MIDI Control Change point to insert.",
+            "properties": {
+              "controller": {
+                "description": "MIDI CC number (e.g. 1=Mod, 11=Expression, 64=Sustain, 74=Cutoff).",
+                "maximum": 127,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "value": {
+                "description": "7-bit CC value 0..127.",
+                "maximum": 127,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "position": {
+                "type": "string",
+                "description": "Musical position bar.beat.16th.tick ('3.2.3.0')."
+              },
+              "channel": {
+                "maximum": 16,
+                "minimum": 1,
+                "type": "integer",
+                "description": "MIDI channel 1..16. Omit to use default_channel (1)."
+              }
+            },
+            "required": [
+              "controller",
+              "value",
+              "position"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "part": {
+          "type": "string"
+        },
+        "default_channel": {
+          "default": 1,
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "controls"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "midi_edit_controls",
+    "description": "Edit existing MIDI CC points by ID: change value (0..127), move to a new musical position, and/or change curve shape ('linear', 'hold', 'bezier').",
+    "inputSchema": {
+      "properties": {
+        "edits": {
+          "items": {
+            "description": "Edit an existing MIDI CC point's value, position, and/or curve shape.",
+            "properties": {
+              "id": {
+                "description": "Existing CC point ID from midi_read_controls.",
+                "type": "string"
+              },
+              "value": {
+                "maximum": 127,
+                "minimum": 0,
+                "type": "integer",
+                "description": "New 7-bit CC value 0..127."
+              },
+              "position": {
+                "type": "string",
+                "description": "New musical position to move this CC point to: bar.beat.16th.tick '5.2.3.0' / '5:1'."
+              },
+              "curve": {
+                "enum": [
+                  "linear",
+                  "hold",
+                  "bezier"
+                ],
+                "type": "string",
+                "description": "New curve shape: 'linear', 'hold', or 'bezier'."
+              },
+              "bezier_xyw": {
+                "maxItems": 3,
+                "minItems": 3,
+                "prefixItems": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ],
+                "type": "array",
+                "description": "Required (x, y, w) when curve='bezier'."
+              },
+              "expected_value": {
+                "maximum": 127,
+                "minimum": 0,
+                "type": "integer",
+                "description": "Refuse the edit unless the current value equals this."
+              },
+              "expected_project_tick": {
+                "type": "number",
+                "description": "Refuse the edit unless the current project_tick equals this."
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "part": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "edits"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "midi_read_lanes",
+    "description": "Read non-CC MIDI lanes (pitch_bend, program_change, channel_pressure, poly_pressure, sysex) with decoded values and musical positions.",
+    "inputSchema": {
+      "properties": {
+        "part": {
+          "type": "string",
+          "description": "Part ID/name from arrangement_read or part_create; never invent one."
+        },
+        "kind": {
+          "enum": [
+            "pitch_bend",
+            "program_change",
+            "channel_pressure",
+            "poly_pressure",
+            "sysex"
+          ],
+          "type": "string"
+        },
+        "scope": {
+          "default": "part",
+          "enum": [
+            "part",
+            "editor_selection"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "midi_add_lane_points",
+    "description": "Add Pitch Bend, Program Change, Channel Pressure, or Poly Pressure points at musical positions in an unshared MIDI Part.",
+    "inputSchema": {
+      "properties": {
+        "points": {
+          "items": {
+            "description": "One non-CC MIDI lane point to add (Pitch Bend, Program Change, Pressure).",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "pitch_bend",
+                  "program_change",
+                  "channel_pressure",
+                  "poly_pressure"
+                ],
+                "type": "string"
+              },
+              "position": {
+                "type": "string",
+                "description": "Musical position bar.beat.16th.tick ('3.2.3.0')."
+              },
+              "channel": {
+                "maximum": 16,
+                "minimum": 1,
+                "type": "integer",
+                "description": "MIDI channel 1..16 (defaults to default_channel=1)."
+              },
+              "value": {
+                "maximum": 16383,
+                "minimum": 0,
+                "type": "integer",
+                "description": "For pitch_bend: unsigned 14-bit 0..16383 (center 8192)."
+              },
+              "signed_value": {
+                "maximum": 8191,
+                "minimum": -8192,
+                "type": "integer",
+                "description": "Alternative for pitch_bend: signed -8192..8191 (center 0)."
+              },
+              "program_number": {
+                "maximum": 127,
+                "minimum": 0,
+                "type": "integer",
+                "description": "For program_change: 0..127."
+              },
+              "pressure": {
+                "maximum": 127,
+                "minimum": 0,
+                "type": "integer",
+                "description": "For channel_pressure or poly_pressure: 0..127."
+              },
+              "note_number": {
+                "description": "For poly_pressure: MIDI key 0..127 or note name ('C3').",
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "position"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "part": {
+          "type": "string"
+        },
+        "default_channel": {
+          "default": 1,
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "points"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    },
+    "_meta": {
+      "cubase/settlesBeforeCancellation": true
+    }
+  },
+  {
+    "name": "midi_edit_lane_points",
+    "description": "Edit existing Pitch Bend, Program Change, Pressure, or SysEx events: update value/sysex_hex, move position, change channel/poly key, or set curve shape.",
+    "inputSchema": {
+      "properties": {
+        "edits": {
+          "items": {
+            "description": "Edit an existing non-CC MIDI lane event (value, position, channel, poly key, or curve).",
+            "properties": {
+              "id": {
+                "description": "Existing lane event ID from midi_read_lanes.",
+                "type": "string"
+              },
+              "value": {
+                "maximum": 16383,
+                "minimum": 0,
+                "type": "integer",
+                "description": "New value (0..16383 pitch_bend, 0..127 program/pressure)."
+              },
+              "signed_pitch_bend": {
+                "maximum": 8191,
+                "minimum": -8192,
+                "type": "integer",
+                "description": "Alternative signed value for pitch_bend (-8192..8191)."
+              },
+              "sysex_hex": {
+                "type": "string",
+                "description": "For sysex: full hex message starting with f0 and ending with f7."
+              },
+              "position": {
+                "type": "string",
+                "description": "New musical position: bar.beat.16th.tick '5.2.3.0' / '5:1'."
+              },
+              "channel": {
+                "maximum": 16,
+                "minimum": 1,
+                "type": "integer",
+                "description": "New MIDI channel 1..16 (not applicable to sysex)."
+              },
+              "note_number": {
+                "description": "For poly_pressure: new MIDI key 0..127 or note name.",
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "curve": {
+                "enum": [
+                  "linear",
+                  "hold",
+                  "bezier"
+                ],
+                "type": "string",
+                "description": "New curve shape ('linear', 'hold', 'bezier') for PB/pressure."
+              },
+              "bezier_xyw": {
+                "maxItems": 3,
+                "minItems": 3,
+                "prefixItems": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ],
+                "type": "array",
+                "description": "Required (x, y, w) when curve='bezier'."
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "part": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "edits"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "track_preset",
+    "description": "Cubase .trackpreset. Search Multi and extra roots offline by query, preview=true for saved tracks, inserts and routing. Load preset by unique name, full path or ordered list (repeat for separate instances). Uses active MediaBay, creates new tracks, no overlay. Check per-instance new IDs and issues before retrying. Inspect one preset with its track_ids and channel_ids. Job reads a pending MediaBay command by job_id.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "default": "search",
+          "enum": [
+            "search",
+            "load",
+            "inspect",
+            "job"
+          ],
+          "type": "string"
+        },
+        "preset": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ]
+        },
+        "roots": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "query": {
+          "default": "",
+          "type": "string"
+        },
+        "preview": {
+          "default": false,
+          "type": "boolean"
+        },
+        "offset": {
+          "default": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "default": 20,
+          "type": "integer"
+        },
+        "track_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "channel_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "job_id": {
+          "type": "string"
+        },
+        "timeout": {
+          "default": 15.0,
+          "type": "number"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "expression_map",
+    "description": "Cubase 15 .expressionmap Sound Slots. read slots by name, 1-based index or slot_id. preview/edit edits=[{slot:['Long',2],attack_compensation_ms:80,separation_ms:12}], '*' for all. Absolute note advance and earlier switch lead respectively. For total target_advance_ms supply track_delay_ms and note_shift_ms (negative=early). Edit writes a new file and reads it back, in_place makes a backup. No MIDI moves or live assignment. setup_state/open_setup only inspect/open the setup window.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "default": "read",
+          "enum": [
+            "read",
+            "preview",
+            "edit",
+            "setup_state",
+            "open_setup"
+          ],
+          "type": "string"
+        },
+        "file_path": {
+          "type": "string"
+        },
+        "slots": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "type": "array"
+            }
+          ]
+        },
+        "edits": {
+          "items": {
+            "properties": {
+              "slot": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "anyOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "type": "array"
+                  }
+                ]
+              },
+              "attack_compensation_ms": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "separation_ms": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "target_advance_ms": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "slot"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "output_path": {
+          "type": "string"
+        },
+        "in_place": {
+          "default": false,
+          "type": "boolean"
+        },
+        "source_sha256": {
+          "type": "string"
+        },
+        "track_delay_ms": {
+          "type": "number"
+        },
+        "note_shift_ms": {
+          "type": "number"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "midi_file_io",
+    "description": "Export one MIDI Part to a new Type 0 480-PPQN .mid file, with events timed from project zero. Import adds the supplied position to each file tick and requires all resulting events to fit the target Part. To place an exported Part at a later start, use the destination Part start minus the source Part start as position (in project ticks). Export refuses overwrite.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "enum": [
+            "export_part",
+            "import_into_part"
+          ],
+          "type": "string"
+        },
+        "file_path": {
+          "type": "string"
+        },
+        "part": {
+          "type": "string"
+        },
+        "position": {
+          "type": "string",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '5:1'."
+        },
+        "source_track": {
+          "default": 0,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "action",
+        "file_path"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "smf_file_exchange",
+    "description": "Offline multi-track Standard MIDI File tool (works even when Cubase is offline): inspect any Type 0/1 PPQ .mid, split a Type 1 SMF (with explicit meta-only conductor) into single-track Type 0 files + manifest.json, or bundle a Type 0 conductor + Type 0 parts into a lossless Type 1 SMF with exact LCM PPQ.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "enum": [
+            "inspect",
+            "split",
+            "bundle"
+          ],
+          "type": "string"
+        },
+        "source_path": {
+          "type": "string"
+        },
+        "target_dir": {
+          "type": "string"
+        },
+        "conductor_path": {
+          "type": "string"
+        },
+        "part_paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "dest_path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "mixer_read",
+    "description": "All channels or one by channel/track ID or name. Optional fields e.g. [mute,solo] keep id/name. Default all controls.",
+    "inputSchema": {
+      "properties": {
+        "channel": {
+          "type": "string"
+        },
+        "fields": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "mixer_meters_read",
+    "description": "Channel Peak/Clip meters and/or Main LUFS (M/S/I), LRA, True Peak. target_profile = trim diagnosis (spotify -14 LUFS, apple_music -16, club -9, ebu_r128 -23, ...). Now: samples=1..3. Audition: play_from+play_seconds (0.5..600 s). scope='range_loudness'+play_from+play_seconds: exact LUFS + true peak (offline).",
+    "inputSchema": {
+      "properties": {
+        "scope": {
+          "default": "both",
+          "enum": [
+            "both",
+            "channels",
+            "master_loudness",
+            "range_loudness"
+          ],
+          "type": "string"
+        },
+        "channel": {
+          "type": "string"
+        },
+        "offset": {
+          "default": 0,
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "default": 32,
+          "maximum": 64,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "target_profile": {
+          "anyOf": [
+            {
+              "enum": [
+                "spotify",
+                "apple_music",
+                "youtube",
+                "club",
+                "ebu_r128",
+                "film",
+                "tracking_headroom"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "streaming",
+              "type": "string"
+            }
+          ]
+        },
+        "samples": {
+          "default": 1,
+          "maximum": 3,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "sample_interval_ms": {
+          "default": 250,
+          "maximum": 1000,
+          "minimum": 50,
+          "type": "integer"
+        },
+        "compact": {
+          "default": false,
+          "type": "boolean"
+        },
+        "play_from": {
+          "type": "string",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '12.5s'."
+        },
+        "play_seconds": {
+          "exclusiveMinimum": 0,
+          "maximum": 3600,
+          "type": "number"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "mixer_edit",
+    "description": "Edit channels, optional native unsolo_all/unmute_all. temporary for mute/solo/pan/volume_db returns restore_token. Pass it alone to restore still-owned fields once, or with preview to inspect.",
+    "inputSchema": {
+      "properties": {
+        "edits": {
+          "items": {
+            "properties": {
+              "channel": {
+                "description": "Channel ID, audio/instrument track ID or unique name (e.g. Stereo Out).",
+                "type": "string"
+              },
+              "volume_db": {
+                "type": "number",
+                "description": "Fader -60..+6 dB."
+              },
+              "pan": {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number",
+                "description": "0 left, 0.5 center, 1 right."
+              },
+              "mute": {
+                "type": "boolean"
+              },
+              "solo": {
+                "type": "boolean"
+              },
+              "solo_linked_effects": {
+                "default": "mute_and_solo",
+                "description": "Allowed native Solo links.",
+                "enum": [
+                  "mute",
+                  "mute_and_solo"
+                ],
+                "type": "string"
+              },
+              "record_enable": {
+                "type": "boolean"
+              },
+              "monitor": {
+                "type": "boolean"
+              },
+              "automation_read": {
+                "type": "boolean"
+              },
+              "automation_write": {
+                "type": "boolean",
+                "description": "Enabling W also enables R."
+              },
+              "phase_invert": {
+                "type": "boolean"
+              },
+              "pre_gain": {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              "pre_low_cut": {
+                "description": "0..1 or 20..20000 Hz.",
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "pre_high_cut": {
+                "description": "0..1 or 20..20000 Hz.",
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "pre_low_cut_on": {
+                "type": "boolean"
+              },
+              "pre_high_cut_on": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "channel"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "action": {
+          "enum": [
+            "unsolo_all",
+            "unmute_all"
+          ],
+          "type": "string"
+        },
+        "temporary": {
+          "default": false,
+          "type": "boolean"
+        },
+        "restore_token": {
+          "type": "string"
+        },
+        "preview": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "routing_read",
+    "description": "Read input, output or send (1..8), including send gain and switch. Refresh the source's native menu in place by default. False reads the existing cache. Use midi_track for MIDI I/O.",
+    "inputSchema": {
+      "properties": {
+        "target": {
+          "type": "string"
+        },
+        "route": {
+          "enum": [
+            "input",
+            "output",
+            "send",
+            "midi_track"
+          ],
+          "type": "string"
+        },
+        "send_number": {
+          "maximum": 8,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "prepare_choices": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "target",
+        "route"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "routing_set",
+    "description": "Refresh this source's menu in place and route by name or current choice_id. Use cubase_batch to route several channels to a new Group or FX.",
+    "inputSchema": {
+      "properties": {
+        "channel": {
+          "type": "string"
+        },
+        "route": {
+          "enum": [
+            "input",
+            "output",
+            "send"
+          ],
+          "type": "string"
+        },
+        "destination": {
+          "type": "string"
+        },
+        "send_number": {
+          "maximum": 8,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "channel",
+        "route",
+        "destination"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "mixer_send_edit",
+    "description": "Enable/disable a mixer send (1..8), set gain in dB, toggle pre_fader (true=pre, false=post) or set send pan (0..1).",
+    "inputSchema": {
+      "properties": {
+        "channel": {
+          "type": "string"
+        },
+        "send_number": {
+          "maximum": 8,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "level_db": {
+          "type": "number"
+        },
+        "pre_fader": {
+          "type": "boolean"
+        },
+        "pan": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "channel",
+        "send_number"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "plugins_search",
+    "description": "Search installed VST3 effects or instruments in Cubase's local scan cache by name, vendor, or class_id.",
+    "inputSchema": {
+      "properties": {
+        "kind": {
+          "default": "effect",
+          "enum": [
+            "effect",
+            "instrument"
+          ],
+          "type": "string"
+        },
+        "query": {
+          "default": "",
+          "type": "string"
+        },
+        "offset": {
+          "default": 0,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "default": 32,
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "plugins_read_slots",
+    "description": "Read effect inserts (0..15) or primary instrument slots for one channel or the mixer. Loaded instances include a plugin_id when the bridge verifies the controller.",
+    "inputSchema": {
+      "properties": {
+        "channel": {
+          "type": "string"
+        },
+        "kind": {
+          "default": "both",
+          "enum": [
+            "inserts",
+            "instruments",
+            "both"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "plugin_load",
+    "description": "Load a VST3 effect (insert slot 0..15; omit for the first empty one) or instrument by class_id or unique name, from plugins_search. Occupied slot: replaced (Cubase Undo restores it). Strip EQ/Comp/Gate: channel_strip_edit.",
+    "inputSchema": {
+      "properties": {
+        "kind": {
+          "enum": [
+            "effect",
+            "instrument"
+          ],
+          "type": "string"
+        },
+        "channel": {
+          "type": "string"
+        },
+        "plugin": {
+          "type": "string"
+        },
+        "slot_index": {
+          "maximum": 15,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "suppress_editor_window": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "channel",
+        "plugin"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "plugin_remove",
+    "description": "Remove a VST3 insert effect from slot 0..15, or an Instrument Track's instrument (kind='instrument').",
+    "inputSchema": {
+      "properties": {
+        "channel": {
+          "type": "string"
+        },
+        "slot_index": {
+          "maximum": 15,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "default": "effect",
+          "enum": [
+            "effect",
+            "instrument"
+          ],
+          "type": "string"
+        },
+        "allow_foreground_ui": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "channel"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "plugin_slot_control",
+    "description": "Bypass, processor power, presets: Inserts (0–15), qualified Strips (0–5; power needs a stock module) or Instrument (power only; off = silent). Inserts move/reorder (others between shift).",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "enum": [
+            "inspect_controls",
+            "set_bypass",
+            "inspect_power",
+            "set_power",
+            "inspect_preset",
+            "apply_preset",
+            "move",
+            "move_to_empty",
+            "reorder"
+          ],
+          "type": "string"
+        },
+        "channel": {
+          "type": "string"
+        },
+        "slot_index": {
+          "maximum": 15,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "section": {
+          "default": "Inserts",
+          "enum": [
+            "Inserts",
+            "Strips",
+            "Instrument"
+          ],
+          "type": "string"
+        },
+        "target_slot_index": {
+          "maximum": 15,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bypassed": {
+          "type": "boolean"
+        },
+        "power": {
+          "type": "boolean"
+        },
+        "preset_path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "channel",
+        "slot_index"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "plugin_parameters_read",
+    "description": "Search instrument/effect parameters. Plug-in display, units, options when available. plain may use another scale. normalized_only uses 0..1. current_only text applies to the knob only.",
+    "inputSchema": {
+      "properties": {
+        "plugin_id": {
+          "type": "string"
+        },
+        "query": {
+          "default": "",
+          "type": "string"
+        },
+        "automatable_only": {
+          "default": false,
+          "type": "boolean"
+        },
+        "include_hidden": {
+          "default": false,
+          "type": "boolean"
+        },
+        "offset": {
+          "default": 0,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "default": 40,
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "plugin_id"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "plugin_parameters_set",
+    "description": "Set parameters. parameter_id: id or exact title. normalized|display|delta|steps|factor|to. Compare display_target and display_after. exact|nearest|refused|unconfirmed.",
+    "inputSchema": {
+      "properties": {
+        "plugin_id": {
+          "type": "string"
+        },
+        "parameters": {
+          "items": {
+            "description": "One VST3 insert parameter change.",
+            "properties": {
+              "parameter_id": {
+                "description": "id or exact title.",
+                "anyOf": [
+                  {
+                    "maximum": 4294967295,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "normalized": {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number",
+                "description": "0.0..1.0"
+              },
+              "display": {
+                "description": "As shown ('1.4 s', '1/8T', option); bare number: its unit; '+3 dB', 'x2'.",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "delta": {
+                "type": "string"
+              },
+              "steps": {
+                "type": "integer"
+              },
+              "factor": {
+                "type": "number"
+              },
+              "to": {
+                "enum": [
+                  "min",
+                  "max",
+                  "default"
+                ],
+                "type": "string"
+              },
+              "match": {
+                "enum": [
+                  "exact",
+                  "nearest"
+                ],
+                "type": "string"
+              },
+              "max_error": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "plugin_id",
+        "parameters"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "sidechain_read",
+    "description": "Read an insert plugin's sidechain activation state and available sidechain input numbers.",
+    "inputSchema": {
+      "properties": {
+        "plugin_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "plugin_id"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "sidechain_connect",
+    "description": "Connect a source channel's send (1..8) to an insert plugin's sidechain input and enable both ends. Optionally set send level_db.",
+    "inputSchema": {
+      "properties": {
+        "plugin_id": {
+          "type": "string"
+        },
+        "source_channel": {
+          "type": "string"
+        },
+        "send_number": {
+          "maximum": 8,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "input_number": {
+          "default": 1,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "level_db": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "plugin_id",
+        "source_channel",
+        "send_number"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "channel_strip_read",
+    "description": "Inspect a mixer channel's built-in Cubase Channel Strip slots (0..5: Gate, Comp, EQ, Tools, Sat, Limiter), optionally read/search their parameters, and optionally list loadable module options (include_options=true). Loaded modules carry a plugin_id for automation.",
+    "inputSchema": {
+      "properties": {
+        "channel": {
+          "type": "string"
+        },
+        "slot_index": {
+          "maximum": 5,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "include_parameters": {
+          "default": false,
+          "type": "boolean"
+        },
+        "include_options": {
+          "default": false,
+          "type": "boolean"
+        },
+        "param_query": {
+          "default": "",
+          "type": "string"
+        },
+        "max_parameters": {
+          "default": 32,
+          "maximum": 128,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "channel"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "channel_strip_edit",
+    "description": "Load a built-in Channel Strip module into an EMPTY slot (0..5), batch-edit parameters, OR clear a strip slot (action='clear_module'; occupied slot requires allow_foreground_ui=true).",
+    "inputSchema": {
+      "properties": {
+        "channel": {
+          "type": "string"
+        },
+        "slot_index": {
+          "maximum": 5,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "action": {
+          "enum": [
+            "load_empty_module",
+            "set_parameters",
+            "clear_module"
+          ],
+          "type": "string"
+        },
+        "module": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "parameters": {
+          "items": {
+            "description": "One Channel Strip parameter change.",
+            "properties": {
+              "parameter_id": {
+                "description": "Parameter ID from channel_strip_read(include_parameters=true).",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "value": {
+                "description": "Target value (0.0..1.0 when mode='normalized', or native plain value when mode='plain').",
+                "type": "number"
+              },
+              "mode": {
+                "default": "normalized",
+                "description": "Whether value is normalized (0..1) or plain native unit.",
+                "enum": [
+                  "normalized",
+                  "plain"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "parameter_id",
+              "value"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "allow_foreground_ui": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "channel",
+        "slot_index",
+        "action"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "midi_routing_read",
+    "description": "Read MIDI inputs, output channel and destinations for one track or a list. Default lists instruments and insert MIDI inputs. mode='mme' lists hardware.",
+    "inputSchema": {
+      "properties": {
+        "track": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ]
+        },
+        "mode": {
+          "default": "vst_instrument",
+          "enum": [
+            "vst_instrument",
+            "mme"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "track"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "midi_routing_set",
+    "description": "Route one MIDI track or a list alike, stopping at first failure. Use names or refs from midi_routing_read. [] clears destinations, input_port='none' disconnects, output_channel='any' follows notes.",
+    "inputSchema": {
+      "properties": {
+        "track": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ]
+        },
+        "destinations": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "mode": {
+          "default": "vst_instrument",
+          "enum": [
+            "vst_instrument",
+            "mme"
+          ],
+          "type": "string"
+        },
+        "input_port": {
+          "type": "string"
+        },
+        "output_channel": {
+          "anyOf": [
+            {
+              "maximum": 16,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "enum": [
+                "any",
+                "Any"
+              ],
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "required": [
+        "track"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "instrument_preset_load",
+    "description": "Load a sound_id from media_search or track+preset_path (.vstpreset, .vital, or library .SerumPreset/.fxp/.nki) onto track (or a new track if omitted). track+name: search the instrument's own preset browser. In cubase_batch, keep_browser_open=true reuses the parked browser for the next preset switch on the same track/plug-in. The browser closes on the final load with keep_browser_open=false or automatically when the batch ends. save_snapshot: save track's instrument sound, returns sound_id. After needs_user, let the user handle dialogs. Use finish_load on the same track, even after reconnect.",
+    "inputSchema": {
+      "properties": {
+        "track": {
+          "type": "string"
+        },
+        "preset_path": {
+          "type": "string"
+        },
+        "sound_id": {
+          "type": "string"
+        },
+        "action": {
+          "default": "load",
+          "enum": [
+            "load",
+            "save_snapshot",
+            "finish_load",
+            "close_browser"
+          ],
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "position": {
+          "default": "1:1",
+          "type": "string"
+        },
+        "foreground": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "allow",
+            "refuse"
+          ],
+          "type": "string"
+        },
+        "keep_browser_open": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "automation_read",
+    "description": "Reuse id/point_id and project_seconds. Plug-ins without parameter_id list lanes. Pass revision or frame as expected_revision.",
+    "inputSchema": {
+      "properties": {
+        "target": {
+          "enum": [
+            "channel_volume",
+            "plugin_parameter",
+            "channel_keys",
+            "channel_lane"
+          ],
+          "type": "string"
+        },
+        "channel": {
+          "type": "string"
+        },
+        "parameter_key": {
+          "enum": [
+            "volume",
+            "pan",
+            "mute",
+            "send0_level",
+            "send1_level",
+            "send2_level",
+            "send3_level",
+            "send4_level",
+            "send5_level",
+            "send6_level",
+            "send7_level"
+          ],
+          "type": "string"
+        },
+        "plugin_id": {
+          "type": "string"
+        },
+        "parameter_id": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "automation_edit",
+    "description": "edit_points uses edits=[{point_id,db|linear_gain|normalized|option}] per lane. Keeps times/shapes. Pan (center .5)/plugins normalized, mute 0/1, volume/sends dB or gain. offset_points clamps old*scale+delta in position..end.",
+    "inputSchema": {
+      "properties": {
+        "target": {
+          "enum": [
+            "channel_volume",
+            "plugin_parameter",
+            "channel_lane"
+          ],
+          "type": "string"
+        },
+        "action": {
+          "enum": [
+            "ensure_lane",
+            "add_points",
+            "edit_point",
+            "edit_points",
+            "delete_points",
+            "set_curve",
+            "offset_points"
+          ],
+          "type": "string"
+        },
+        "channel": {
+          "type": "string"
+        },
+        "parameter_key": {
+          "enum": [
+            "volume",
+            "pan",
+            "mute",
+            "send0_level",
+            "send1_level",
+            "send2_level",
+            "send3_level",
+            "send4_level",
+            "send5_level",
+            "send6_level",
+            "send7_level"
+          ],
+          "type": "string"
+        },
+        "plugin_id": {
+          "type": "string"
+        },
+        "parameter_id": {
+          "type": "integer"
+        },
+        "points": {
+          "items": {
+            "properties": {
+              "position": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number",
+                    "minimum": 0
+                  }
+                ],
+                "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+              },
+              "project_seconds": {
+                "minimum": 0,
+                "type": "number"
+              },
+              "project_tick": {
+                "type": "number"
+              },
+              "offset": {
+                "description": "From repeat/follow starts in beats, ticks or s.",
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "normalized": {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              "option": {
+                "type": "string",
+                "description": "Option or shown value ('1.4 s')."
+              },
+              "db": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "const": "negative_infinity",
+                    "type": "string"
+                  }
+                ]
+              },
+              "linear_gain": {
+                "minimum": 0.0,
+                "type": "number"
+              },
+              "curve_shape": {
+                "enum": [
+                  "step",
+                  "hold",
+                  "linear",
+                  "ramp",
+                  "bezier"
+                ],
+                "type": "string",
+                "description": "Outgoing shape."
+              },
+              "bezier_xyw": {
+                "maxItems": 3,
+                "minItems": 3,
+                "prefixItems": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ],
+                "type": "array",
+                "description": "Bezier x,y 0..1, w 0.05..20."
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "edits": {
+          "items": {
+            "anyOf": [
+              {
+                "required": [
+                  "point_id"
+                ]
+              },
+              {
+                "required": [
+                  "id"
+                ]
+              }
+            ],
+            "properties": {
+              "point_id": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "db": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "const": "negative_infinity",
+                    "type": "string"
+                  }
+                ]
+              },
+              "linear_gain": {
+                "minimum": 0,
+                "type": "number"
+              },
+              "normalized": {
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              },
+              "option": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "point_id": {
+          "type": "string"
+        },
+        "point_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "position": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+        },
+        "project_seconds": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "project_tick": {
+          "type": "number"
+        },
+        "normalized": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "db": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "const": "negative_infinity",
+              "type": "string"
+            }
+          ]
+        },
+        "linear_gain": {
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "curve_shape": {
+          "enum": [
+            "step",
+            "hold",
+            "linear",
+            "ramp",
+            "bezier"
+          ],
+          "type": "string"
+        },
+        "bezier_xyw": {
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "type": "array"
+        },
+        "expected_revision": {
+          "type": "string"
+        },
+        "delta": {
+          "type": "number"
+        },
+        "scale": {
+          "type": "number"
+        },
+        "end": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number",
+              "minimum": 0
+            }
+          ],
+          "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+        },
+        "repeat": {
+          "properties": {
+            "every": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "description": "Beats, '1 bar', '240 ticks', '0.5s', '1/16', '1/8T', '1/8D' or '0.1.2.0'."
+            },
+            "count": {
+              "maximum": 4096,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "until": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "number",
+                  "minimum": 0
+                }
+              ],
+              "description": "Seconds or '12.5s', 'tick:960', '5.2.3.0'."
+            }
+          },
+          "required": [
+            "every"
+          ],
+          "type": "object"
+        },
+        "follow": {
+          "description": "Place the pattern at each audio event / MIDI part start on track (notes: each note start).",
+          "properties": {
+            "track": {
+              "type": "string"
+            },
+            "notes": {
+              "default": false,
+              "type": "boolean"
+            },
+            "pitch": {
+              "description": "Notes of this pitch only (60 or 'C3').",
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "required": [
+            "track"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "target",
+        "action"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "cubase_batch",
+    "description": "Ordered steps=[{tool,args}]. '${id.path}' uses prior results. for_each={'position':[..]} repeats. fields trims. Independent steps continue on error (stop_on_error leaves always=true). Resume deferred items at resume_at. Or code= Python subset returning tool dicts:\nps = plugin_parameters_read(plugin_id=pid, query='Cutoff')['parameters']\nplugin_parameters_set(plugin_id=pid, parameters=[{'parameter_id': p['parameter_id'], 'normalized': .4} for p in ps])\nBuiltins: type isinstance len range min max abs round sorted enumerate zip str int float bool any all sum math.*\nOnly return/print/statuses shown. Script stops on error (try/except ToolFailed). Writes stay.",
+    "inputSchema": {
+      "properties": {
+        "steps": {
+          "items": {
+            "properties": {
+              "tool": {
+                "type": "string"
+              },
+              "args": {
+                "additionalProperties": true,
+                "default": {},
+                "type": "object"
+              },
+              "id": {
+                "default": "",
+                "type": "string"
+              },
+              "for_each": {
+                "additionalProperties": true,
+                "default": {},
+                "type": "object"
+              },
+              "fields": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "always": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "tool"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "code": {
+          "default": "",
+          "type": "string"
+        },
+        "validate_only": {
+          "default": false,
+          "type": "boolean"
+        },
+        "stop_on_error": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "media_search",
+    "description": "Search local samples/presets/patches/kits (English or Chinese words; type, plugin, key 'Am', BPM, loop/one_shot). Results: sound_id, auto_loadable (else why_not), use = the tool that takes the id. folder=<absolute path> or 'project' searches only there (scanned now; empty query lists it). refresh re-indexes.",
+    "inputSchema": {
+      "properties": {
+        "query": {
+          "default": "",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "loop",
+            "one_shot"
+          ],
+          "type": "string"
+        },
+        "min_bpm": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "max_bpm": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "limit": {
+          "default": 20,
+          "maximum": 20,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "cursor": {
+          "type": "string"
+        },
+        "sound_types": {
+          "items": {
+            "enum": [
+              "sample",
+              "preset",
+              "patch",
+              "kit",
+              "midi"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "plugin": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "refresh": {
+          "default": false,
+          "type": "boolean"
+        },
+        "offset": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "folder": {
+          "type": "string"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "mediabay_cache_search",
+    "description": "Read-only search over Steinberg MediaBay Server's local SQLite cache (mediabay3.db) for Audio loops, VstPreset, Midi, StripPreset, etc. Offline catalog snapshot only (does not open F5 MediaBay or extract vstsound:// archives).",
+    "inputSchema": {
+      "properties": {
+        "query": {
+          "default": "",
+          "type": "string"
+        },
+        "media_type": {
+          "type": "string"
+        },
+        "plugin_name": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string"
+        },
+        "style": {
+          "type": "string"
+        },
+        "min_bpm": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "max_bpm": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "offset": {
+          "default": 0,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "default": 25,
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "wav_export_verify",
+    "description": "Offline WAV check. path is always one .wav FILE, never a folder: inspect it with action='inspect' (e.g. a mixdown's target_path); or action='baseline' on the future .wav before export, then action='verify' with baseline_id (frames, SHA-256). host_success_verified is always false.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "enum": [
+            "baseline",
+            "verify",
+            "inspect"
+          ],
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "baseline_id": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "attempt": {
+          "type": "string"
+        },
+        "terminal": {
+          "default": "UNKNOWN",
+          "enum": [
+            "UNKNOWN",
+            "COMPLETED",
+            "CANCELED",
+            "FAILED"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "media_preview",
+    "description": "Start (media_id = the sound_id from media_search) or stop local Windows auditioning of that WAV.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "enum": [
+            "start",
+            "stop"
+          ],
+          "type": "string"
+        },
+        "media_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "audio_import",
+    "description": "Import WAV by path or media_id to Audio ID/name at musical position or seconds. Reports source_channels and target_channels without changing format.",
+    "inputSchema": {
+      "properties": {
+        "media_id": {
+          "type": "string"
+        },
+        "position": {
+          "type": "string",
+          "default": "1:1",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '12.5s'."
+        },
+        "track": {
+          "type": "string"
+        },
+        "source_path": {
+          "type": "string"
+        },
+        "copy_to_project_audio": {
+          "default": false,
+          "type": "boolean"
+        },
+        "convert_sample_rate": {
+          "default": false,
+          "type": "boolean"
+        },
+        "convert_bit_depth": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "audio_export_render",
+    "description": "Mixdown or Render in Place. start/end (no start = bar 1), start_seconds+length_seconds, none = locators. WAV verified, never overwritten. Watch via mixdown_status. running -> mixdown_poll(job_id). expect_sound=true flags silence. RIP uses the project rate. RIP of a non-Audio track prints its channel to a new Audio track. channel_settings includes inserts, strip, fader, pan, no tail.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "enum": [
+            "mixdown_start",
+            "mixdown_status",
+            "mixdown_poll",
+            "mixdown_cancel",
+            "render_in_place",
+            "render_in_place_undo"
+          ],
+          "type": "string"
+        },
+        "directory": {
+          "type": "string"
+        },
+        "file_stem": {
+          "type": "string"
+        },
+        "sample_rate": {
+          "default": 48000,
+          "maximum": 768000,
+          "minimum": 8000,
+          "type": "integer"
+        },
+        "bit_depth": {
+          "default": "24",
+          "enum": [
+            "16",
+            "24",
+            "32",
+            "32f",
+            "64f"
+          ],
+          "type": "string"
+        },
+        "channel": {
+          "type": "string"
+        },
+        "start": {
+          "type": "string",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '12.5s'."
+        },
+        "end": {
+          "type": "string",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '12.5s'."
+        },
+        "start_seconds": {
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "length_seconds": {
+          "exclusiveMinimum": 0.0,
+          "type": "number"
+        },
+        "auto_verify": {
+          "default": true,
+          "type": "boolean"
+        },
+        "job_id": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "status_token": {
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
+        },
+        "project_id": {
+          "pattern": "^[1-9][0-9]{0,9}\\.[1-9][0-9]{0,9}\\.[1-9a-f][0-9a-f]{0,15}$",
+          "type": "string"
+        },
+        "expect_sound": {
+          "type": "boolean"
+        },
+        "track": {
+          "type": "string"
+        },
+        "render_type": {
+          "default": "dry",
+          "description": "dry: no inserts/strip, 0 dB fader (restored after a print)",
+          "enum": [
+            "dry",
+            "channel_settings",
+            "complete_signal_path",
+            "complete_signal_path_master_fx"
+          ],
+          "type": "string"
+        },
+        "mute_source_events": {
+          "default": true,
+          "description": "Mute source events (MIDI: notes, else channel)",
+          "type": "boolean"
+        },
+        "auto_retain": {
+          "default": true,
+          "type": "boolean"
+        },
+        "receipt": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "undo_edit",
+    "description": "Undo an owned edit by request_id (midi_batch: retain_request_id; track_creation/track_removal: tracks_create/tracks_delete request_id), or dispatch Cubase Edit|Undo/Redo (project_undo/project_redo).",
+    "inputSchema": {
+      "properties": {
+        "scope": {
+          "enum": [
+            "midi_batch",
+            "track_creation",
+            "track_removal",
+            "project_undo",
+            "project_redo"
+          ],
+          "type": "string"
+        },
+        "request_id": {
+          "pattern": "^[1-9][0-9]{0,19}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "scope"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "project_close",
+    "description": "Close the active project (or target_root from open_projects; an only open inactive one is activated first), or quit Cubase. Save prompts: refuse=Cancel, discard=Don't Save, save=Save. Verified by the open-project list.",
+    "inputSchema": {
+      "properties": {
+        "unsaved": {
+          "default": "refuse",
+          "enum": [
+            "refuse",
+            "discard",
+            "save"
+          ],
+          "type": "string"
+        },
+        "quit_cubase": {
+          "default": false,
+          "type": "boolean"
+        },
+        "target_root": {
+          "type": "string"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "project_view_range",
+    "description": "Show a specified musical range (e.g. start='1:1', end='25:1') or full project (mode='full') in the active Cubase Project window, optionally collapsing the Lower Zone (hide_lower_zone=true). Reports `project_timeline` (arrangement content & locators) and `window_view` (zoom status, Lower Zone state, and window-verified visible ruler bars) separately.",
+    "inputSchema": {
+      "properties": {
+        "start": {
+          "type": "string",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '12.5s'."
+        },
+        "end": {
+          "type": "string",
+          "description": "bar.beat.16th.tick '5.2.3.0' / '12.5s'."
+        },
+        "mode": {
+          "default": "range",
+          "enum": [
+            "range",
+            "full"
+          ],
+          "type": "string"
+        },
+        "hide_lower_zone": {
+          "type": "boolean"
+        },
+        "restore_locators": {
+          "default": true,
+          "type": "boolean"
+        },
+        "verify_capture": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  }
+]

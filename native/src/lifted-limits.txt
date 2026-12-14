@@ -1,0 +1,102 @@
+# lifted-limits.txt -- gate rule A.5b (check_stack_bounds.py), build 52.1 / Round 18.
+# Every file that uses a bridge_ceiling limit (a lifted count) lists the fixed arrays declared in it: file|arrays or -|note.
+# The array list must equal what the scan finds; each listed array is bounded (R1/R2/A5) or carries a stack-bound-review.txt entry.
+# Default note: no listed array is indexed by the lifted request count; request-sized storage is dynamic (std::vector/std::string).
+audio-context-probe.inc|head,path|default note
+audio-event-geometry-frame.inc|audioPhaseMs,fresh,name,phaseMs|default note
+audio-event-geometry-operation.inc|buf,id,label,path,utf8|default note
+audio-track-mixer-identity.inc|canonical|default note
+automation-gain-conversion-operation.inc|-|default note
+automation-native-owner-existing-v3.inc|identifier,path,relative,targetIdentifier,targetPath|default note
+automation_point_batch_read.inc|handle|default note
+automation_point_channel_dispatch.inc|-|default note
+automation_point_transaction_core.hpp|xyw|apxValidate: request ceiling, hashed duplicate check
+automation_point_wire.hpp|-|gain point writer lifted from 32 to kRequestItems/kWireBytes; edits are std::vector; no fixed arrays in this file (writer slots: see automation_exact_point_writer.inc)
+bridge-transaction.inc|b,defaultLabel,items,kind,members,name,path,raw,step,t|default note
+channel-owned-automation-operation.inc|-|default note
+channel-volume-lane-operation.inc|before,journalPath|default note
+channel_automation_keys_readonly_v8.inc|copy,identifier,match,name,rows|default note
+channel_parameter_write.inc|afterDisplay,beforeDisplay,beforeUtf8,displayUtf8,finalDisplay,observedUtf8,path,requestedText,resolvedScope|default note
+channel_parameters.inc|journalPath,label,name,step,text|default note
+control_operations.inc|display,journalPath,name,text,utf8|default note
+delete-contract.inc|scope|default note
+editor-unit-selection-views.hpp|-|default note
+existing_part_insert.inc|ancestors,ccUID,counts,iid,label,partRaw|default note
+expanded_operations.inc|display,name,utf8|default note
+formal-selection-context.hpp|-|default note
+formal-selection-operation.inc|iid,part|default note
+formal-selection-plan.hpp|-|default note
+insert_request_wire.hpp|-|default note
+insert_transaction_core.hpp|expectedObservation,path|default note
+instrument-audio-return-core.hpp|-|default note
+instrument_load.inc|cidText,display,displayAfter,displayBefore,displayCleared,emptyAscii,emptyDisplay,instrumentLoadReceipts,label,order,path,present,seen,text,uidText|default note
+instrument_slot_locator.inc|channelName,instrumentSlotNodes,name,parent|default note
+linked-family-fields-core.hpp|-|default note
+linked-note-cc-values-core.hpp|-|default note
+linked-note-mute-core.hpp|-|default note
+linked-note-mute.inc|-|default note
+linked-part-cohort-core.hpp|-|default note
+linked-time-geometry-core.hpp|-|default note
+linked-time-geometry.inc|iid,token|default note
+mailbox_operation_read.h|-|default note
+mapped_parameters.inc|display,label,utf8|default note
+midi-content-operation.inc|-|default note
+midi-family-existing-insert.inc|iid|default note
+midi-family-fields-operation.inc|action,label|default note
+midi_cc_insert.inc|childControllerHits,childControllerOffsets,childPointer,childValueHits,childValueOffsets,childViewSlot,childVtable,childWindow,childWindowOk,controllerViewUID,counts,name,names,observed,path,regions,slotIsCode,slotName,slotRva,spans|default note
+midi_note_batch_request.inc|item,selectors|default note
+midi_note_batch_stage.inc|-|default note
+midi_note_insert.inc|buffer,encoded,name,observed,path|default note
+midi_notes_read.inc|name,part,partPath,text,utf8,wide|default note
+midi_part_resolver.inc|ancestors,candidates,path,selectedPath|default note
+mixconsole-history-operation.inc|track,wire|default note
+mixer-channel-state.inc|afterText,beforeText,code,display,field,journalPath,name,observedText,parameterKey,rendered,scope,text|default note
+mixer-field-cas.inc|display,parameterKey,path|Only the streaming Solo context digest visits all channels. No fixed array is indexed by the channel count.
+mixer_scope_tree.inc|candidates,display,label,skips,utf8|default note
+mixer_section_parameter_dispatch.inc|-|default note
+native-coordinate-query.inc|-|default note
+note-expression-census.inc|canonical,path,request|default note
+note-expression-collection-operation.inc|b,head,iid,path,selector|default note
+note-expression-edit-transaction.hpp|-|default note
+note-expression-point-fields-operation.inc|fixed,iid,path,prefix,selector,value|default note
+note-expression-sdk-values-operation.inc|action,fixed,prefix,value|default note
+note-expression-storage-initialize-operation.inc|head,iid,path,row,sel,typed|default note
+note-expression-time-qualification-operation.inc|iid,path,prefix,row,selector|default note
+note-expression-values-operation.inc|canonical,head,iid,path,primary,row,selector|default note
+p0_channel_automation_points_wire.hpp|canonical,units|channel point writer lifted from 32 to kRequestItems/kWireBytes; rows are std::vector; canonical/units are fixed text buffers bounded by R1/A5
+p0_mixdown_headless_wire.hpp|f,h,id|default note
+part-geometry-batch-operation.inc|canonical,kind,label,ownerClass,prefix,scalar|default note
+part-glue-frame.inc|-|default note
+piano-note-trim-operation.inc|prefix,side|default note
+plugin-parameter-values-core.hpp|ascii,b,buf,current,lab,labels,low,lowText,name,probeText,s,s16,shown,t,t0,tests|default note; build 54: lowText/highText/midText, s16, shown, t, t0/t1 are single plug-in display strings (129 UTF-16 units, every loop bounded at 128); ascii is one display string narrowed (130, bounded at 129); build 54.1: current/probeText are one display string (129, copy bounded at 129), low is one narrowed string (130, bounded at 129), tests are the 3 fixed test values; D72 labels stores 3 String128 buffers with a guard unit, both loops have a fixed bound of 3
+plugin-point-value-domain-core.hpp|-|ppxValidate: request ceiling, hashed duplicate check; no fixed arrays
+plugin-point-write-operation.inc|bindingCanonical,canonical,expected,head,text,units|plugin point writer lifted to kRequestItems (build 52); edits are std::vector, backend slots sized per request (R91); listed arrays are text buffers bounded by R1/A5 (build 53: head = option_text row head, text = one display string, units = value_unit token)
+plugin_slot_operations.inc|canonical,cidOrder,cidText,key,path,pluginReceipts|default note
+plugin_surface.inc|label,path|default note
+position-wire-native.inc|b,b0,buf,path|build 54: b = snprintf scratch (sizeof-bounded), build 55: b0 = 160-byte snprintf scratch for the tick read-back seconds (sizeof-bounded), buf = 4 KiB file read chunk (fread sizeof), bytes is now a reference to the integrity token (n <= 16), path = MAX_PATH wide path (GetEnvironmentVariableW bound); the position list and reply fields are std::vector/std::string
+project-native-coordinate-core.hpp|part,prefix|default note
+project-part-repeat.inc|bytes,iid,path,selector|default note
+project-part-selection-write.inc|bytes,iid|D75 identity and profile pins fixed. Payload, per-item paths and selection sets are dynamic.
+project-selection-set-reader.inc|iid|default note
+project-selection-set.hpp|bytes|D75 constant 16-byte count role pin. Rows stored in a vector bounded by kRequestItems.
+project-track-tree.inc|bytes,name|default note
+selected_list_read.inc|-|default note
+stretch-frame.inc|-|default note
+tempo-owner-context-binding-candidate.hpp|-|default note
+tempo_map.inc|baseNames,baseValid,baseValues,bases,counts,distinct,expected,fields,iid,names,observed,offsets,path,payload,records,routeNames,sections,seen,timeSignatureListPinHexBuffer|default note
+track-folder-core.hpp|-|default note
+track-selection-operation.inc|prefix,token|D75: current and target rows are dynamic vectors. Prefix and plan token are bounded formatted scalar fields only.
+track-removal-closure.hpp|-|default note
+track_factory_create.inc|name,observed,text,type|default note
+unified-track-create-observer.hpp|-|default note
+unified-track-create-operation.inc|argument,canonical,configJournalPath,expected,head,header,kind,label,labelhex,model,name,paletteHex,parameterRef,role,suffix,token,utf8|D74 journal and batch header sized CRT, expected bounded 6 plus terminator, parameterRef[2] only indices 0 and 1, role sized copy. None scale with batch.
+# Writers behind the lifted point limits (no ceiling use of their own; listed so their fixed arrays are named and checked):
+automation_exact_point_writer.inc|id,label,ownerLane|R91: detached/detachedViews/canonical are std::vector sized from the request in open() (sizeFor); slot writes guarded by slotOk(); id/label/ownerLane are fixed text buffers (snprintf/sizeof), not indexed by point count
+plugin-point-write-backend.hpp|text|PluginPointBackend: open() uses sizeFor(edits.size()); stage() guarded by slotOk(); build 53: text = one plug-in display string (129 UTF-16 units, read bounded at 128); option names are a std::vector sized from the step count (<= 4096)
+p0_channel_automation_points_native.inc|currentFlags,flags|PointWriter: sizeFor(wire.edit.edits.size()); stage() guarded by slotOk(); flags[2]/currentFlags[2] use constant indices 0/1 only
+plugin-point-curve-operation.inc|tokens|CurveWriter: index 0 only and refuses when canonical is empty; tokens is a fixed parse buffer, bounded by R1/review
+p0_channel_automation_curve_native.inc|b|Writer: index 0 only and refuses when canonical is empty; b is a fixed text buffer
+plugin-parameters-batch-set.inc|after,canonical,s|build 55 (item 4b): entries are a std::vector sized from the request (<= kRequestItems); after = one plug-in display string (129 UTF-16 units, terminated at 128); s = snprintf scratch for one single-parameter wire (sizeof-bounded); canonical = snprintf scratch for the instrument identity head (sizeof-bounded, compared to the request)
+overview-track-pages.inc|-|Traversal uses vectors of observed nodes and bookmarks; rebuild checks every bookmark owner and previous child before advancing.
+mixer-routing-assignment-operation.inc|journalPath,key,route,path|Menu indices are stored in a vector. scanf limits route[8] to 7 and path[384] to 383 (64 five-digit path elements and 63 dots). key is one bounded send label. journalPath uses swprintf_s, independent of choice count.
+strip_cached_menu_reader.hpp|b,bytes|Routing items and paths are vectors. The instruction samples b and bytes are constant size reads with fixed field offsets. Label payload uses a separately bounded vector. Other menu profiles unchanged.

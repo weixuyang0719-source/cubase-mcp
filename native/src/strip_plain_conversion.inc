@@ -1,0 +1,10 @@
+#pragma once
+static void inspectStripPlainConversion(FILE*f,void*channels,const char*op){
+ const char*prefix="inspect_strip_plain_conversion:";if(!op||strncmp(op,prefix,strlen(prefix))||strlen(op)>=1024){controlError(f,"invalid_strip_conversion_request");return;}
+ char translated[1024];sprintf_s(translated,"set_strip_parameter:%s",op+strlen(prefix));StripStandardRequest r;if(!stripStandardParse(translated,r)||r.operation!=2){controlError(f,"invalid_strip_conversion_request");return;}
+ double plain=0;memcpy(&plain,&r.bits,8);if(!std::isfinite(plain)){controlError(f,"nonfinite_plain_value");return;}
+ StripStandardTarget t;const char*error=nullptr;if(!stripStandardAcquire(channels,r.target,t,false,&error)){controlError(f,error);return;}
+ ControllerParameterInfo info={};if(!stripStandardFindInfo(t.controller,r.parameter,info,&error)){stripStandardRelease(t);controlError(f,error);return;}
+ double norm=slot<double(*)(void*,uint32_t,double)>(t.controller,13)(t.controller,r.parameter,plain);bool valid=std::isfinite(norm)&&norm>=0&&norm<=1;double back=valid?slot<double(*)(void*,uint32_t,double)>(t.controller,12)(t.controller,r.parameter,norm):NAN;
+ bool same=stripStandardSame(channels,r.target,t);fprintf(f,"\"ok\":%s,\"read_only\":true,\"conversion_only\":true,\"parameter_id\":%u,\"title\":",same?"true":"false",r.parameter);stripStandardText(f,info.title,32);fputs(",\"units\":",f);stripStandardText(f,info.units,16);fprintf(f,",\"step_count\":%d,\"requested_plain\":%.17g,\"mapped_normalized\":",info.stepCount,plain);controllerNumber(f,norm);fprintf(f,",\"mapped_normalized_in_range\":%s,\"roundtrip_plain\":",valid?"true":"false");controllerNumber(f,back);fputs(",\"roundtrip_plain_delta\":",f);controllerNumber(f,back-plain);fputs(",\"setter_called\":false,\"project_touched\":false,\"effect_verified\":false,\"undo_kind\":\"not_applicable\",\"write_requires_separate_readback\":true,\"error\":",f);if(!same)jsonString(f,"strip_target_changed_during_conversion");else fputs("null",f);fputc('}',f);stripStandardRelease(t);
+}

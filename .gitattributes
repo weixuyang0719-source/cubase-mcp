@@ -1,0 +1,7 @@
+# Keep the reviewed bytes stable across Windows checkouts.
+* -text
+*.py diff=python
+*.cpp diff=cpp
+*.hpp diff=cpp
+*.inc diff=cpp
+*.md diff=markdown

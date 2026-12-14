@@ -1,0 +1,20 @@
+static bool selectionRegistryBinary(const unsigned char*host){if(!host)return false;
+static constexpr const auto& s0 = ::compat_pins::tokens.k1180;
+if(!readableNative(host+0x18c1a90,sizeof(s0))|| compat_pins::compare(host+0x18c1a90,s0,sizeof(s0)))return false;
+static constexpr const auto& s1 = ::compat_pins::tokens.k1181;
+if(!readableNative(host+0x3967740,sizeof(s1))|| compat_pins::compare(host+0x3967740,s1,sizeof(s1)))return false;
+static constexpr const auto& s2 = ::compat_pins::tokens.k1182;
+if(!readableNative(host+0x39678e0,sizeof(s2))|| compat_pins::compare(host+0x39678e0,s2,sizeof(s2)))return false;
+static constexpr const auto& s3 = ::compat_pins::tokens.k1183;
+if(!readableNative(host+0x396a590,sizeof(s3))|| compat_pins::compare(host+0x396a590,s3,sizeof(s3)))return false;
+static constexpr const auto& s4 = ::compat_pins::tokens.k1184;
+if(!readableNative(host+0x46f0820,sizeof(s4))|| compat_pins::compare(host+0x46f0820,s4,sizeof(s4)))return false;
+static constexpr const auto& s5 = ::compat_pins::tokens.k305;
+if(!readableNative(host+0x3968120,sizeof(s5))|| compat_pins::compare(host+0x3968120,s5,sizeof(s5)))return false;
+static constexpr const auto& s6 = ::compat_pins::tokens.k267;
+if(!readableNative(host+0x3968f30,sizeof(s6))|| compat_pins::compare(host+0x3968f30,s6,sizeof(s6)))return false;
+static constexpr const auto& s7 = ::compat_pins::tokens.k268;
+if(!readableNative(host+0x19af0a0,sizeof(s7))|| compat_pins::compare(host+0x19af0a0,s7,sizeof(s7)))return false;
+static constexpr const auto& s8 = ::compat_pins::tokens.k267;
+if(!readableNative(host+0x19b73c0,sizeof(s8))|| compat_pins::compare(host+0x19b73c0,s8,sizeof(s8)))return false;
+return true;}

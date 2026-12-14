@@ -1,0 +1,15 @@
+#pragma once
+// Reuse the production native/scalar/curve contracts for the known projection.
+// Unknown event families retain the full basic generic census; their extra
+// musical payload and selected state remain explicitly unassessed.
+static bool formalSelectionKnownPayload(MidiCensusFind&find,const MidiNoteRead&plain,const unsigned char*h,ExistingDeleteFrame&out,bool&complete){
+ out={};complete=true;MidiEventChannelReadProfile channelProfile;auto&all=out.native.all;all.read=plain;all.read.count=all.read.notes=all.read.otherChildren=all.read.factoryMatches=0;
+ for(int i=0;i<plain.count;++i){auto&r=plain.rows[i];uintptr_t vt=(uintptr_t)r.vtableRaw;bool known=vt==(uintptr_t)h+0x5f3bcc8||vt==(uintptr_t)h+0x5f3d448||vt==(uintptr_t)h+0x5f3ce88||vt==(uintptr_t)h+0x5f3c8c8||vt==(uintptr_t)h+0x5f3da08;if(!known){complete=false;continue;}MidiUnifiedEventExtra extra;if(!midiUnifiedEventExtraRead(r,h,extra,&channelProfile))return false;all.read.rows[all.read.count++]=r;all.read.notes+=r.vtableMatchesNoteClass;all.read.otherChildren+=!r.vtableMatchesNoteClass;all.read.factoryMatches+=r.vtableMatchesNoteFactory;}
+ if(!channelProfile.revalidate())return false;
+ uintptr_t part=(uintptr_t)find.event;if(part<0x20||!midiPartConcreteRole(find.event,h)||!find.parentContext)return false;using Get=double(*)(void*,void*);all.partId=part;all.partStart=slot<Get>(find.event,20)(find.event,find.parentContext);all.partDuration=slot<Get>(find.event,22)(find.event,find.parentContext);if(!std::isfinite(all.partStart)||!std::isfinite(all.partDuration)||!midiUnifiedPopulateExtras(all,h))return false;
+ auto main=(unsigned char*)(part-0x20);void*vt=nullptr,*fn=nullptr;if(!nativePointerAt(main,0,&vt)||vt!=h+0x5f3f960||!nativePointerAt(vt,27*8,&fn)||fn!=h+0x31baa00||!nativePointerAt(vt,29*8,&fn)||fn!=h+0x31baa20||!readableNative(main+0x48,16))return false;memcpy(&out.native.nativeStart,main+0x48,8);memcpy(&out.native.nativeLength,main+0x50,8);
+ for(int i=0;i<all.read.count;++i){auto&r=all.read.rows[i];auto b=(unsigned char*)(r.eventId-0x20);if(!nativePointerAt(b,0,&vt)||!nativePointerAt(vt,27*8,&fn)||fn!=h+0x1baea10||!readableNative(b+0x58,8))return false;memcpy(&out.native.childNativeStart[i],b+0x58,8);if(r.vtableMatchesNoteClass){if(!nativePointerAt(vt,29*8,&fn)||fn!=h+0x1bb29d0||!readableNative(b+0xb8,8))return false;memcpy(&out.native.childNativeLength[i],b+0xb8,8);}}
+ static_cast<MidiUnifiedSnapshot&>(out.envelope)=all;
+ for(int i=0;i<all.read.count;++i){auto&r=all.read.rows[i];if(!r.isController)continue;auto store=ccReadOpaqueStore(nullptr,ccEnvelopeRead,r.eventId-0x20,(uintptr_t)h);auto shape=ccReadCurveShape(nullptr,ccEnvelopeRead,store.payload,(uintptr_t)h);if(!store.available||!shape.available)return false;auto&c=out.envelope.curves[out.envelope.curveCount++];c.eventId=r.eventId;if(shape.parameterNamesVerified){c.kind=1;c.xyw[0]=shape.x;c.xyw[1]=shape.y;c.xyw[2]=shape.w;}else if(shape.interpolatorVtable==(uintptr_t)h+0x6668380)c.kind=0;else if(shape.interpolatorVtable==(uintptr_t)h+0x66683c0)c.kind=2;else return false;}
+ return std::isfinite(out.native.nativeStart)&&std::isfinite(out.native.nativeLength);
+}
