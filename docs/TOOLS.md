@@ -14,11 +14,11 @@
 | --- | --- | --- | --- |
 |`cubase_status`|core|是|查看连接、桥版本、活动工程和在途回执|
 |`cubase_launch`|core|—|启动 Cubase 或识别已启动的进程|
-|`project_create`|core|—|从本机模板创建工程并设置速度、初始轨道|
+|`project_create`|core|—|从本机模板或空 Hub 创建工程并设置速度、初始轨道|
 |`project_overview`|core|是|汇总工程、轨道、混音通道、选区和片段|
 |`arrangement_read`|core|是|分页读取 MIDI 块及音频事件，区分事件自身静音和轨道状态|
 |`project_history`|core|是|查看宿主撤销状态，或按请求号查询支持持久回执的动作|
-|`project_save`|core|—|保存、另存副本或保留自动保存快照|
+|`project_save`|core|—|原位保存用 mode="save"，另存副本仍为默认模式，也可保留自动保存快照|
 |`project_switch`|core|—|打开工程或切换到已打开的工程|
 |`project_close`|full|—|关闭指定工程，明确选择如何处理未保存内容|
 |`project_view_range`|full|—|设置显示区间和下方区可见性|

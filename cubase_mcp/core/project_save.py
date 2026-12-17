@@ -238,6 +238,17 @@ def _submit_save_dialog(session: MailboxSession, project: "Project", owner: str,
     if changed.get("readback_ok") is not True:
         raise BridgeError("Cubase did not read back the destination filename.", request_id=changed["id"])
     _active_single_document(read, project)
+    # A user may have taken over the native picker while the document was being checked.
+    current = visible_dialog_windows(read, hwnd)
+    if (len(current) != 1 or not _is_save_dialog(current[0], modal_owner or owner)
+            or window_handle(current[0].get("handle")) != hwnd):
+        result["error"] = "The Save As dialog changed. No confirmation was sent."
+        return result
+    field, submit_button = file_dialog_controls(current[0], 1001)
+    if (field["handle"] != edit["handle"] or submit_button["handle"] != button["handle"]
+            or field.get("text") != filename):
+        result["error"] = "The Save As destination changed. Left the dialog open."
+        return result
     if destination.exists() or destination.is_symlink():
         result["error"] = "The destination appeared before submission. Choose another filename."
         return result

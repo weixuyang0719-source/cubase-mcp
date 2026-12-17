@@ -124,7 +124,7 @@ from .adapters.project_templates import (
     discover_project_templates,
     resolve_new_project_path,
     resolve_template,
-    stage_new_project_file,
+    stage_new_project_file, discard_staged,
 )
 from .adapters.part_ops import (
     CrossingNotePolicy,
@@ -352,6 +352,35 @@ def automation_value_convention(target: str, parameter_key: str | None = None) -
     key = "plugin_parameter" if target == "plugin_parameter" else "volume" if target == "channel_volume" else (
         "send" if (parameter_key or "").startswith("send") else parameter_key or "volume")
     return f"{_VALUE_CONVENTION.get(key, _VALUE_CONVENTION['volume'])} {_SHAPE_NOTE}"
+
+
+_SEND_NUMBERS = {f"send{i}_level": i + 1 for i in range(8)}
+
+
+def _automation_lane_key(target: str, parameter_key: ChannelAutoKey | None, send_number: int | None):
+    """Use Cubase's 1-based send at the API and keep the existing native lane key."""
+    if send_number is not None:
+        if type(send_number) is not int or not 1 <= send_number <= 8:
+            raise ValueError("Use send_number=1..8, as in MixConsole.")
+        if target != "channel_lane":
+            raise ValueError(f"send_number={send_number} needs target='channel_lane' (or omit target).")
+        key = f"send{send_number - 1}_level"
+        if parameter_key is not None and parameter_key != key:
+            raise ValueError(f"send_number={send_number} selects {key}, not {parameter_key!r}. "
+                             "Omit parameter_key to use the MixConsole send number.")
+        return key
+    if target == "channel_lane" and parameter_key is None:
+        raise ValueError("Specify send_number=1..8 or parameter_key (volume, pan, mute, send0_level..send7_level).")
+    if target != "channel_lane" and parameter_key in _SEND_NUMBERS:
+        raise ValueError(f"Use target='channel_lane' with send_number={_SEND_NUMBERS[parameter_key]}.")
+    return parameter_key
+
+
+def _send_receipt(result: dict, parameter_key: str | None) -> dict:
+    if parameter_key in _SEND_NUMBERS and isinstance(result, dict):
+        result.setdefault("parameter_key", parameter_key)
+        result["send_number"] = _SEND_NUMBERS.get(result["parameter_key"])
+    return result
 
 
 _GUARDED_MIXER_FIELDS = {"volume_db": "volume", "pan_normalized": "pan", "mute": "mute"}
@@ -1372,13 +1401,41 @@ def _automation_tick(position: ProjectPosition, axis: TimeAxis) -> float:
     return float(resolve_tick(position, axis.grid))
 
 
+_NOTE_LENGTH_HELP = "Quarter count, '1/8', '1/8T', '1/8D', '240 ticks', '1 bar', '0.1.0.0' (one meter beat) or '0.5s'."
+
+
+def _note_length(value: str | Tick):
+    length = parse_length(value)
+    if not math.isfinite(length.amount) or length.amount <= 0:
+        raise ValueError("Note duration must be a positive finite length.")
+    return length
+
+
+def _note_duration_ticks(value: str | Tick, start: Tick, axis: TimeAxis) -> Tick:
+    length = _note_length(value)
+    if length.unit == "beat":
+        return duration_beats_to_ticks(length.amount, axis.grid)
+    ticks = length.amount if length.unit == "tick" else axis.shift(start, length) - start
+    if not math.isfinite(ticks) or ticks <= 0:
+        raise ValueError(f"Duration {value!r} must end after the note start.")
+    return int(ticks) if ticks.is_integer() else ticks
+
+
+def _note_tempo(session, project, native_grid, items) -> TempoMap | None:
+    # Do not pay for a tempo query on the musical-time path.
+    if any(item.duration is not None and _note_length(item.duration).unit == "s" for item in items):
+        return read_grid_and_tempo(session, project, time_grid_frame=native_grid, scoped=True)[1]
+    return None
+
+
 class AgentNoteInput(BaseModel):
-    """One note to add. Pitch accepts MIDI 0..127 or Cubase note name ('C3' = 60)."""
+    """One note to add. Cubase C3 and scientific sci:C4 both denote MIDI 60."""
 
     model_config = ConfigDict(extra="forbid")
 
-    pitch: int | str = Field(description="MIDI pitch 0..127 or Cubase note name (C3 = 60, e.g. 'C3', 'F#4', 'Bb2').")
+    pitch: int | str = Field(description="MIDI 0..127, Cubase C3=60 or scientific sci:C4=60.")
     start: PositionSpec = Field(description="Start position bar.beat.16th.tick ('3.2.3.0').")
+    duration: str | Tick | None = Field(default=None, description=_NOTE_LENGTH_HELP)
     duration_beats: float | None = Field(default=None, gt=0, description="Duration in quarter-note beats (e.g. 1.0=quarter, 0.5=eighth, 4.0=4/4 bar).")
     duration_ticks: Tick | None = Field(default=None, gt=0, description="Duration in native ticks (alternative to duration_beats or end).")
     end: PositionSpec | None = Field(default=None, description="Exclusive musical end position (alternative to duration_beats/duration_ticks).")
@@ -1387,18 +1444,19 @@ class AgentNoteInput(BaseModel):
 
     @model_validator(mode="after")
     def _validate_length(self) -> AgentNoteInput:
-        specified = sum(x is not None for x in (self.duration_beats, self.duration_ticks, self.end))
+        specified = sum(x is not None for x in (self.duration, self.duration_beats, self.duration_ticks, self.end))
         if specified == 0:
-            # Default to 1 quarter-note beat if none given? No — require explicit duration to avoid surprises.
-            raise ValueError("Specify one of duration_beats, duration_ticks, or end for each note.")
-        if (specified == 2 and self.end is None
+            raise ValueError("Specify duration, duration_beats, duration_ticks, or end for each note.")
+        if (specified == 2 and self.end is None and self.duration is None
                 and abs(float(self.duration_beats) * 480.0 - float(self.duration_ticks)) <= 1.0):
             # DeepSeek d3 validator review: the same length given twice (beats and 480-per-beat ticks) is fine.
             object.__setattr__(self, "duration_ticks", None)
             return self
         if specified > 1:
-            raise ValueError("Specify only one of duration_beats, duration_ticks, or end (beats and ticks may both be "
+            raise ValueError("Specify only one of duration, duration_beats, duration_ticks, or end (beats and ticks may both be "
                              "given when they agree, 480 ticks per beat).")
+        if self.duration is not None:
+            _note_length(self.duration)
         return self
 
 
@@ -1408,9 +1466,10 @@ class AgentNoteEditInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(description="Existing note ID from midi_read_notes.")
-    pitch: int | str | None = Field(default=None, description="New MIDI pitch 0..127 or Cubase note name ('C3'=60).")
+    pitch: int | str | None = Field(default=None, description="MIDI 0..127, Cubase C3=60 or scientific sci:C4=60.")
     velocity: int | None = Field(default=None, ge=1, le=127, description="New note-on velocity 1..127.")
     start: PositionSpec | None = Field(default=None, description="New start musical position.")
+    duration: str | Tick | None = Field(default=None, description=_NOTE_LENGTH_HELP)
     duration_beats: float | None = Field(default=None, gt=0, description="New duration in quarter-note beats.")
     duration_ticks: Tick | None = Field(default=None, gt=0, description="New duration in native ticks.")
     end: PositionSpec | None = Field(default=None, description="New exclusive musical end position.")
@@ -1420,10 +1479,12 @@ class AgentNoteEditInput(BaseModel):
 
     @model_validator(mode="after")
     def _validate_change(self) -> AgentNoteEditInput:
-        dur_specs = sum(x is not None for x in (self.duration_beats, self.duration_ticks, self.end))
+        dur_specs = sum(x is not None for x in (self.duration, self.duration_beats, self.duration_ticks, self.end))
         if dur_specs > 1:
-            raise ValueError("Specify at most one of duration_beats, duration_ticks, or end.")
-        if all(x is None for x in (self.pitch, self.velocity, self.start, self.duration_beats, self.duration_ticks, self.end, self.muted)):
+            raise ValueError("Specify at most one of duration, duration_beats, duration_ticks, or end.")
+        if self.duration is not None:
+            _note_length(self.duration)
+        if not dur_specs and all(x is None for x in (self.pitch, self.velocity, self.start, self.muted)):
             raise ValueError("Specify at least one field to change (pitch, velocity, start, duration/end, or muted).")
         return self
 
@@ -2235,9 +2296,10 @@ class CubaseStudio:
         tracks: list[TrackSpec] | None = None,
         save_after_setup: bool = True,
         list_templates: bool = False,
+        allow_hub: bool = True,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
-        """Create and headlessly open a brand-new Cubase 15 project from a verified template (works straight from Steinberg Hub, zero dialogs)."""
+        """Create from the requested template, or make an empty project using a local blank seed or the Hub."""
         if list_templates:
             tpls = discover_project_templates()
             return {
@@ -2250,7 +2312,17 @@ class CubaseStudio:
         target_cpr = resolve_new_project_path(path=path, name=name, directory=directory)
         # Factory/user TEMPLATE files (MediaTemplateCategory) make Cubase ask for the project folder; with the
         # bridge UI lane that dialog is answered with the new project's own folder (build 7583990f+).
-        tpl_file, tpl_name = resolve_template(template=template, template_path=template_path, allow_folder_dialog=True)
+        from .adapters.project_templates import EmptyTemplateUnavailable
+        try:
+            tpl_file, tpl_name = resolve_template(template=template, template_path=template_path, allow_folder_dialog=True)
+        except EmptyTemplateUnavailable:
+            if not allow_hub:
+                raise
+            from .adapters.empty_project import create_in_hub
+            result = create_in_hub(self, target_cpr, checkpoint)
+            if result.get("status") != "created":
+                return result
+            return self._setup_new_project(result, bpm, tracks, save_after_setup, checkpoint)
         if cpr_is_project_template(str(tpl_file)) and self._ui_status_quiet() is None:
             raise ValueError(
                 f"Template {tpl_name!r} is a Steinberg project template: opening it makes Cubase ask for a project folder, "
@@ -2272,10 +2344,7 @@ class CubaseStudio:
                     self._skip_settle_once = False
         except BridgeError as exc:
             if exc.outcome == "not_submitted":
-                try:
-                    target_cpr.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                discard_staged(target_cpr, staged)
             raise
 
         # d54.1 live: with another project open, the tempo/track setup below still used the remembered (previous)
@@ -2285,10 +2354,7 @@ class CubaseStudio:
         if opened.get("status") not in ("opened", "applied"):
             if (opened.get("open_dispatched") is False and not opened.get("active")
                     and not opened.get("project_root_token")):
-                try:
-                    target_cpr.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                discard_staged(target_cpr, staged)
             return {
                 "status": "incomplete",
                 "path": str(target_cpr),
@@ -2301,10 +2367,6 @@ class CubaseStudio:
                 "error": opened.get("error") or "Cubase did not open the newly created project.",
             }
 
-        # The requested project opened successfully. Its own initialization
-        # now belongs to the new identity, even within a resumed batch.
-        if (scope := _batch_scope.current()) and scope.resume_project_id:
-            scope.resume_project_id = opened.get("project_id")
         result: dict[str, Any] = {
             "status": "created",
             "path": staged["path"],
@@ -2325,38 +2387,69 @@ class CubaseStudio:
             result["warning"] = ("The template references media that is not installed (Cubase's missing-files dialog was "
                                  "closed): those events are offline in the new project.")
 
+        return self._setup_new_project(result, bpm, tracks, save_after_setup, checkpoint,
+                                       from_template_dialog=from_template_dialog)
+
+    def _setup_new_project(self, result, bpm, tracks, save_after_setup, checkpoint, *, from_template_dialog=False):
+        target_cpr = Path(result["path"])
+        expected = result.get("project_id")
+        if (bpm is not None or tracks or from_template_dialog) and (not expected or not result.get("active")):
+            return dict(result, status="incomplete", automatic_retry_allowed=False,
+                        error="Cannot identify the newly opened project. Setup was not submitted.")
+        # The requested project opened successfully. Its own initialization
+        # now belongs to the new identity, even within a resumed batch.
+        if (scope := _batch_scope.current()) and scope.resume_project_id:
+            scope.resume_project_id = result.get("project_id")
         did_setup = from_template_dialog  # the staged file is still a template until it is saved once
         if from_template_dialog and not save_after_setup:
             result["save_warning"] = ("save_after_setup=false: the file on disk is still the template, so opening it "
                                       "again asks for a project folder. Save the project once.")
         if bpm is not None:
             try:
-                tempo_res = self.tempo_edit("set_tempo", bpm=bpm, checkpoint=checkpoint)
+                tempo_res = self.tempo_edit("set_tempo", bpm=bpm, checkpoint=checkpoint, project_id=expected)
             except (BridgeError, ValueError) as exc:
                 # d54.1 live: with another project open the tempo write was refused AFTER the new project opened; the
                 # project exists and stays open, so the result says so instead of raising.
-                tempo_res = {"status": "refused", "error": str(exc)[:400], "nothing_written": True}
+                unknown = getattr(exc, "outcome", None) == "unknown"
+                tempo_res = {"status": "unknown" if unknown else "refused", "error": str(exc)[:400]}
+                if unknown:
+                    return dict(result, status="incomplete", tempo=tempo_res, result_unknown=True,
+                                automatic_retry_allowed=False, error=str(exc)[:400])
                 result["status"] = "incomplete"
                 result["error"] = (f"The project was created and opened, but its tempo was not set: {str(exc)[:300]} "
                                    "Set it with tempo_edit once this project is active.")
             result["tempo"] = tempo_res
             if tempo_res.get("status") in ("applied", "no_change"):
                 did_setup = True
+            else:
+                return dict(result, status="incomplete", automatic_retry_allowed=False,
+                            error=result.get("error") or tempo_res.get("error") or "Tempo setup incomplete.")
         if tracks:
             try:
-                tracks_res = self.tracks_create(tracks, checkpoint=checkpoint)
+                tracks_res = self.tracks_create(tracks, project_id=expected, checkpoint=checkpoint)
             except (BridgeError, ValueError) as exc:
+                if getattr(exc, "outcome", None) == "unknown":
+                    return dict(result, status="incomplete", error=str(exc)[:400],
+                                automatic_retry_allowed=False, result_unknown=True)
                 tracks_res = {"status": "refused", "error": str(exc)[:400]}
                 result["status"] = "incomplete"
                 result.setdefault("error", f"The project was created and opened, but its tracks were not: {str(exc)[:300]}")
             result["tracks_created"] = tracks_res
             if tracks_res.get("status") == "applied":
                 did_setup = True
+            else:
+                return dict(result, status="incomplete", automatic_retry_allowed=False,
+                            error=result.get("error") or tracks_res.get("error") or "Track setup incomplete.")
         if save_after_setup and did_setup:
             try:
-                result["save"] = self.project_save(mode="headless_save", checkpoint=checkpoint)
+                result["save"] = self.project_save(mode="headless_save", project_id=result["project_id"], checkpoint=checkpoint)
             except BridgeError as exc:
                 result["save_warning"] = str(exc)
+                if exc.outcome == "unknown":
+                    result["result_unknown"] = True
+            if (result.get("save") or {}).get("status") != "saved":
+                result.update(status="incomplete", automatic_retry_allowed=False,
+                              save_warning=result.get("save_warning") or "First setup save was not confirmed.")
             if from_template_dialog:
                 # Measured on build 7583990f: Cubase's own save of a project opened from a template keeps the
                 # template container (RIFF + MediaTemplateCategory). Reopening that saved file did not ask for a
@@ -2799,6 +2892,9 @@ class CubaseStudio:
             "tempo": tempo.describe(grid) if tempo is not None else None,
             "transport": transport_info,
             "tracks": tracks_out,
+            **({"channel_configuration_hint": "Mono/stereo: track_organize(action='read_channel_configuration', "
+                "tracks=[track_id, ...])."} if any(str(t.get("kind")).startswith("native_audio_track")
+                and not t.get("channel_configuration") for t in tracks_out) else {}),
             "mixer_buses_and_unlinked_channels": extra_channels,
             "parts": [
                 {"id": part.id, "name": part.node.get("name"), "track_id": f"{project.id}.{part.node['parent_event_ref']}"}
@@ -2866,7 +2962,7 @@ class CubaseStudio:
 
     def project_save(
         self,
-        mode: Literal["save_copy", "preserve_auto_save", "headless_save", "headless_save_copy"],
+        mode: Literal["save", "save_copy", "preserve_auto_save", "headless_save", "headless_save_copy"],
         name: str | None = None,
         *,
         target_path: str | None = None,
@@ -2876,6 +2972,11 @@ class CubaseStudio:
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
         """Save the current project, save a copy, or preserve an Auto Save backup."""
+        if mode == "save":
+            if name is not None or target_path is not None or after_utc is not None:
+                raise ValueError("mode='save' updates the active file. Use save_copy + name, "
+                                 "headless_save_copy + target_path, or preserve_auto_save for backups.")
+            mode = "headless_save"
         if mode == "preserve_auto_save":
             if not name:
                 raise ValueError("mode='preserve_auto_save' requires name.")
@@ -3124,6 +3225,7 @@ class CubaseStudio:
         self,
         action: TempoAction,
         *,
+        project_id: str | None = None,
         bpm: float | None = None,
         position: ProjectPositionSpec | None = None,
         curve_type: TempoCurveKind | None = None,
@@ -3132,6 +3234,8 @@ class CubaseStudio:
         """Edit fixed tempo or add/edit/delete tempo-track nodes at musical positions or seconds (f994+)."""
         with self.mailbox.session() as session:
             project = active_project(session)
+            if project_id is not None and project.id != project_id:
+                raise BridgeError("The active project changed before tempo setup.")
             proj_tick: float | None = None
             sec: float | None = None
             if position is not None:
@@ -5578,7 +5682,7 @@ class CubaseStudio:
         repeat: Repeat | dict | None = None,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
-        """Add notes with musical shorthand positions, note names or MIDI ints, and duration_beats/ticks/end.
+        """Add notes with musical positions, MIDI/Cubase/scientific pitches, and duration or end.
         Blind d6: track= (or a part= that names a MIDI/Instrument track) adds to that track's MIDI part that holds
         the notes, or creates one spanning their bars (as midi_compose does)."""
         if not notes:
@@ -5594,10 +5698,11 @@ class CubaseStudio:
             project = active_project(session)
             rows, native_grid = project_reads(session, project, track_rows_wire(project, "midi"), "inspect_time_grid")
             grid = ScoreGrid.from_native(native_grid)
-            core_notes = self._core_notes(notes, grid, default_channel, default_velocity)
+            tempo = _note_tempo(session, project, native_grid, notes)
+            core_notes = self._core_notes(notes, grid, default_channel, default_velocity, tempo)
             groups = None
             if repeat is not None:
-                core_notes, groups = self._repeat_notes(core_notes, grid, repeat)
+                core_notes, groups = self._repeat_notes(core_notes, grid, repeat, notes, tempo)
             part_note = None
             parts = midi_parts(rows, project)
             if part is None and track is None:
@@ -5666,7 +5771,9 @@ class CubaseStudio:
                        "why": f"track {track_label!r} had no MIDI part holding these notes"}
 
     @staticmethod
-    def _repeat_notes(core_notes: list[Note], grid: ScoreGrid, repeat: Repeat) -> tuple[list[Note], list[float]]:
+    def _repeat_notes(core_notes: list[Note], grid: ScoreGrid, repeat: Repeat,
+                      inputs: list[AgentNoteInput] | None = None,
+                      tempo: TempoMap | None = None) -> tuple[list[Note], list[float]]:
         """The given notes are group 1; each later group is shifted by the repeat step (bars follow the meter map)."""
         if parse_length(repeat.every).unit == "s":
             raise ValueError("Notes repeat in musical time: give every in beats, bars or ticks.")
@@ -5677,21 +5784,27 @@ class CubaseStudio:
             rows.append((n, start, length))
         anchor = min(start for _, start, _ in rows)
         until = float(resolve_tick(parse_musical_position(repeat.until), grid)) if repeat.until is not None else None
-        groups = placements(TimeAxis(grid), anchor, repeat.every, repeat.count, until)
+        axis = TimeAxis(grid, tempo)
+        groups = placements(axis, anchor, repeat.every, repeat.count, until)
         if len(groups) * len(rows) > 4096:
             raise ValueError("repeat would add more than 4096 notes in one call; use fewer groups.")
         out: list[Note] = []
         for g in groups:
             delta = g - anchor
-            for n, start, length in rows:
+            for i, (n, start, length) in enumerate(rows):
                 t = start + delta
+                # A bar, meter beat or time span may change length at the new location.
+                if delta and inputs and inputs[i].duration is not None:
+                    length = _note_duration_ticks(inputs[i].duration, t, axis)
                 out.append(Note(pitch=n.pitch, velocity=n.velocity, channel=n.channel,
                                 start=ProjectTick(project_tick=int(t) if float(t).is_integer() else t),
                                 duration_ticks=int(length) if float(length).is_integer() else length))
         return out, groups
 
     @staticmethod
-    def _core_notes(notes: list[AgentNoteInput], grid: ScoreGrid, default_channel: int, default_velocity: int) -> list[Note]:
+    def _core_notes(notes: list[AgentNoteInput], grid: ScoreGrid, default_channel: int, default_velocity: int,
+                    tempo: TempoMap | None = None) -> list[Note]:
+        axis = TimeAxis(grid, tempo)
         core_notes: list[Note] = []
         for item in notes:
             pitch = parse_pitch(item.pitch)
@@ -5701,6 +5814,9 @@ class CubaseStudio:
             if item.end is not None:
                 end_pos = parse_musical_position(item.end)
                 core_notes.append(Note(pitch=pitch, velocity=vel, channel=ch, start=start_pos, end=end_pos))
+            elif item.duration is not None:
+                dur_ticks = _note_duration_ticks(item.duration, resolve_tick(start_pos, grid), axis)
+                core_notes.append(Note(pitch=pitch, velocity=vel, channel=ch, start=start_pos, duration_ticks=dur_ticks))
             elif item.duration_beats is not None:
                 dur_ticks = duration_beats_to_ticks(item.duration_beats, grid)
                 core_notes.append(Note(pitch=pitch, velocity=vel, channel=ch, start=start_pos, duration_ticks=dur_ticks))
@@ -6015,7 +6131,8 @@ class CubaseStudio:
                     )
 
             has_time_change = any(
-                e.start is not None or e.duration_beats is not None or e.duration_ticks is not None or e.end is not None
+                e.start is not None or e.duration is not None or e.duration_beats is not None
+                or e.duration_ticks is not None or e.end is not None
                 for e in edits
             )
             has_value_change = any(e.pitch is not None or e.velocity is not None for e in edits)
@@ -6084,10 +6201,12 @@ class CubaseStudio:
                     timeline = read_part_timeline(session.call, project, target_part, snap)
                     origin = timeline.content_origin_tick if timeline is not None else None
                 ticks_needed: set[Tick] = set()
+                axis = TimeAxis(grid, _note_tempo(session, project, native_grid, edits))
                 plan_specs: list[tuple[AgentNoteEditInput, int | None, int | None, Tick | None, Tick | None]] = []
 
                 for edit in edits:
-                    if all(x is None for x in (edit.pitch, edit.velocity, edit.start, edit.duration_beats, edit.duration_ticks, edit.end)):
+                    if all(x is None for x in (edit.pitch, edit.velocity, edit.start, edit.duration,
+                                                edit.duration_beats, edit.duration_ticks, edit.end)):
                         continue
                     row = current_notes[edit.id]
                     new_pitch = parse_pitch(edit.pitch) if edit.pitch is not None else None
@@ -6105,6 +6224,10 @@ class CubaseStudio:
                     new_end_tick: Tick | None = None
                     if edit.end is not None:
                         new_end_tick = resolve_tick(parse_musical_position(edit.end), grid)
+                    elif edit.duration is not None:
+                        if eff_start_tick is None:
+                            raise BridgeError("Cubase could not establish the part origin tick to compute duration.")
+                        new_end_tick = eff_start_tick + _note_duration_ticks(edit.duration, eff_start_tick, axis)
                     elif edit.duration_beats is not None:
                         if eff_start_tick is None:
                             raise BridgeError("Cubase could not establish the part origin tick to compute duration_beats.")
@@ -10917,14 +11040,16 @@ class CubaseStudio:
 
     def automation_read(
         self,
-        target: Literal["channel_volume", "plugin_parameter", "channel_keys", "channel_lane"],
+        target: Literal["channel_volume", "plugin_parameter", "channel_keys", "channel_lane"] = "channel_lane",
         *,
         channel: str | None = None,
         parameter_key: ChannelAutoKey | None = None,
         plugin_id: str | None = None,
         parameter_id: int | None = None,
+        send_number: int | None = None,
     ) -> dict:
-        """Read Volume, channel_lane (f994+: volume/pan/mute/send0..7_level), or plugin automation points, or channel keys."""
+        """Read a channel lane (send_number=1..8 for sends), plugin automation or channel keys."""
+        parameter_key = _automation_lane_key(target, parameter_key, send_number)
         plugin_id, refreshed = self._refresh_plugin_id_outside(plugin_id)
         out = self._retry_with_relocated_plugin(
             plugin_id if target == "plugin_parameter" else None,
@@ -10935,7 +11060,7 @@ class CubaseStudio:
             out.update(refreshed)
         if target != "channel_keys" and isinstance(out, dict):
             out["value_convention"] = automation_value_convention(target, parameter_key)
-        return out
+        return _send_receipt(out, parameter_key)
 
     def _automation_read(
         self,
@@ -11237,11 +11362,12 @@ class CubaseStudio:
 
     def automation_edit(
         self,
-        target: Literal["channel_volume", "plugin_parameter", "channel_lane"],
-        action: Literal["ensure_lane", "add_points", "edit_point", "edit_points", "delete_points", "set_curve", "offset_points"],
+        target: Literal["channel_volume", "plugin_parameter", "channel_lane"] = "channel_lane",
+        action: Literal["ensure_lane", "add_points", "edit_point", "edit_points", "delete_points", "set_curve", "offset_points"] | None = None,
         *,
         channel: str | None = None,
         parameter_key: ChannelAutoKey | None = None,
+        send_number: int | None = None,
         plugin_id: str | None = None,
         parameter_id: int | None = None,
         points: list[AgentAutomationPointInput] | None = None,
@@ -11262,7 +11388,10 @@ class CubaseStudio:
         follow: Follow | dict | None = None,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
-        """Ensure automation lanes and add, edit, delete, or set curve shapes on Volume, channel_lane (f994+/10c8+), or plugin automation."""
+        """Edit automation. For sends use channel and send_number=1..8, as in MixConsole."""
+        if action is None:
+            raise ValueError("Specify an automation action such as 'add_points' or 'edit_points'.")
+        parameter_key = _automation_lane_key(target, parameter_key, send_number)
         if action == "edit_points":
             if any(v is not None for v in (points, point_id, point_ids, position, normalized, db, linear_gain,
                                             curve_shape, bezier_xyw, delta, scale, end, repeat, follow)):
@@ -11277,9 +11406,10 @@ class CubaseStudio:
         if repeat is not None or follow is not None:
             if action != "add_points":
                 raise ValueError("repeat and follow are only used by action='add_points'.")
-            return self._automation_pattern(target, channel=channel, parameter_key=parameter_key, plugin_id=plugin_id,
-                                            parameter_id=parameter_id, points=points or [], start=position, end=end,
-                                            repeat=repeat, follow=follow, checkpoint=checkpoint)
+            result = self._automation_pattern(target, channel=channel, parameter_key=parameter_key, plugin_id=plugin_id,
+                                              parameter_id=parameter_id, points=points or [], start=position, end=end,
+                                              repeat=repeat, follow=follow, checkpoint=checkpoint)
+            return _send_receipt(result, parameter_key)
         if action == "add_points" and points:
             if any(pt.offset is not None for pt in points):
                 raise ValueError("offset is relative to repeat/follow starts; without them give each point a position.")
@@ -11321,16 +11451,17 @@ class CubaseStudio:
                 finally:
                     _AUTO_EDIT_WRAPPED.reset(token)
         if action == "edit_points":
-            return self._automation_values(
+            result = self._automation_values(
                 target, channel=channel, parameter_key=parameter_key, plugin_id=plugin_id,
                 parameter_id=parameter_id, edits=edits, expected_revision=expected_revision, checkpoint=checkpoint)
+            return _send_receipt(result, parameter_key)
         if action == "offset_points":
             result = self._automation_offset(
                 target, channel=channel, parameter_key=parameter_key, plugin_id=plugin_id, parameter_id=parameter_id,
                 delta=delta, scale=scale, start=position, end=end, point_ids=point_ids,
                 expected_revision=expected_revision, checkpoint=checkpoint)
             result["value_convention"] = automation_value_convention(target, parameter_key)
-            return result
+            return _send_receipt(result, parameter_key)
         if delta is not None or scale is not None or end is not None:
             raise ValueError("delta, scale and end are only used by action='offset_points'.")
         result = CubaseStudio._automation_edit(
@@ -11353,7 +11484,7 @@ class CubaseStudio:
                         session, project, ch_id, enable_read=wrote, checkpoint=checkpoint)
         if isinstance(result, dict):
             result["value_convention"] = automation_value_convention(target, parameter_key)
-        return result
+        return _send_receipt(result, parameter_key)
 
     def _automation_values(self, target, *, channel, parameter_key, plugin_id, parameter_id, edits,
                            expected_revision, checkpoint):
@@ -11867,13 +11998,13 @@ class CubaseStudio:
                     if any(pt.curve_shape is not None for pt in points) and not supports_channel_automation_curve_edit(project):
                         raise BridgeError("The loaded Cubase bridge does not support edit_channel_automation_curve (requires 10c8+ Ticket 1 build).")
                     parsed_pos_list = [_automation_write_position(pt.position) for pt in points]
+                    grid = (ScoreGrid.from_native(project_reads(session, project, "inspect_time_grid")[0])
+                            if any(isinstance(p, Position) for p in parsed_pos_list) else None)
                     want_curves: list[tuple[AgentAutomationPointInput, float]] = []
                     ticks_used: list[int | None] | None = None
                     if not any(pt.curve_shape is not None for pt in points):
                         from .core.midi_caps import engine53
                         if engine53(project):
-                            grid = (ScoreGrid.from_native(project_reads(session, project, "inspect_time_grid")[0])
-                                    if any(isinstance(p, Position) for p in parsed_pos_list) else None)
                             # B8 translates just the individual fields ending in "t".
                             raw_ticks = [None if isinstance(p, ProjectSeconds) else resolve_tick(p, grid)
                                          for p in parsed_pos_list]
@@ -11888,7 +12019,7 @@ class CubaseStudio:
                             for tk, p, value in zip(ticks_used, parsed_pos_list, values, strict=True)
                         ]
                     else:
-                        secs = map_musical_positions_to_seconds(session, project, parsed_pos_list)
+                        secs = map_musical_positions_to_seconds(session, project, parsed_pos_list, grid=grid)
                         want_curves = [(pt, sec) for pt, sec in zip(points, secs, strict=True) if pt.curve_shape is not None]
                         if want_curves:
                             counts = Counter(secs)
@@ -12006,7 +12137,8 @@ class CubaseStudio:
                     # of a second session that re-reads status, project and mixer (automation_edit skips it then).
                     res["automation_read_write"] = self._channel_automation_rw(
                         session, project, ch_id, enable_read=res.get("status") == "applied", checkpoint=checkpoint)
-                    return res
+                    from .core.automation_receipt import annotate_positions
+                    return annotate_positions(res, grid)
                 if action == "delete_points":
                     if not point_ids:
                         raise ValueError("action='delete_points' requires point_ids.")

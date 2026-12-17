@@ -163,7 +163,7 @@ _ALWAYS_LOAD_TOOLS = frozenset({"cubase_status", "project_overview", "arrangemen
 _QUICKSTART_GUIDE_MD = """# Cubase 15.0.30 MCP Agent Quickstart
 
 ## 1. Golden Rules
-- **Start with `project_overview`** (or `cubase_status` when unsure if Cubase is running or at the Hub; if Cubase is not running, call **`cubase_launch(wait_for_bridge=true)`**; if at the Hub with no open project, call **`project_create(name=..., template=..., bpm=...)`** to create & open a brand-new project headlessly, or `project_switch(open_path=...)` to open an existing `.cpr`—never retry blindly while offline).
+- **Start with `project_overview`** (or `cubase_status` when unsure if Cubase is running or at the Hub; if Cubase is not running, call **`cubase_launch(wait_for_bridge=true)`**; if at the Hub with no open project, call **`project_create(name=..., template=..., bpm=...)`** to create & open a new project from a local seed or the idle Hub, or `project_switch(open_path=...)` to open an existing `.cpr`—never retry blindly while offline).
 - **Coordinates**: as Cubase shows them, `bar.beat.16th.tick` (`'3.2.3.0'` = bar 3, beat 2, third 16th; 120 ticks per 16th by default, 480 per quarter). Also `'bar:beat'` (`'2:1'`), `'bar:beat:tick'` (`'2:1:240'`, tick from the beat), `'tick:960'`, or `'4.0s'` where a tool takes seconds; told apart by field count. Steps: grid values `'1/16'`, `'1/8T'`, `'1/8D'`.
 - **Pitch**: Cubase/Yamaha convention — **Middle C (MIDI 60) = `'C3'`** (not C4).
 - **Targets**: Pass exact IDs OR unique names for tracks, channels, parts, audio events, plugins, and routing destinations.
@@ -191,10 +191,11 @@ _SERVER_INSTRUCTIONS = (
     "'3.2.3.0' = bar 3, beat 2, third 16th (a beat is the signature's denominator note: an eighth in 6/8). Also "
     "accepted, told apart by field count: 'bar:beat' ('5:1'), 'bar:beat:tick' ('3:2:240' = 3.2.3.0, tick from the "
     "beat), 'tick:960', {'bar':3,'beat':2,'sixteenth':3,'tick':0}; seconds ('12.5s') only where a tool takes them. "
-    "Steps/lengths: beats, '1 bar', '240 ticks', grid '1/16' '1/8T' '1/8D', or bars.beats.16ths.ticks '0.1.2.0'. "
+    "Lengths: '1 bar', '240 ticks', '1/8', '1/8T', '1/8D', or bars.beats.16ths.ticks. In 6/8, '0.1.0.0' = "
+    "one eighth. Numeric duration, duration_beats, repeat.every and delta_beats always count quarter notes. "
     "Result rows carry at={bbt, tick, seconds}. Reuse bbt for the displayed location. For sub-tick precision "
     "use raw project ticks or seconds where accepted. See position_format for the display resolution. "
-    "Pitch: C3 = MIDI 60. Tracks, channels, parts, events, plug-ins and destinations "
+    "MIDI note pitch: C3 = sci:C4 = 60. Tracks, channels, parts, events, plug-ins and destinations "
     "take an exact ID or a unique name; omit part to use the selected MIDI part.\n"
     "One call per goal: midi_compose(track=..., create_track_if_missing=true) makes track, part and notes.\n"
     "Many of one action: give the tool a list or repeat, e.g. audio_event_edit(action='duplicate', event=E, "
@@ -277,7 +278,9 @@ class CubaseAgentServer(MCPServer):
                              f"{', '.join(sorted(props)) or '(none)'}.")
         if not partial:
             try:
-                tool.fn_metadata.validate_arguments(args)
+                checked = tool.fn_metadata.validate_arguments(args)
+                if name in ("automation_read", "automation_edit"):
+                    _facade._automation_lane_key(checked["target"], checked["parameter_key"], checked["send_number"])
             except ValidationError as exc:
                 raise ValueError("; ".join(
                     f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}" for err in exc.errors()[:6]
@@ -975,9 +978,10 @@ def create_server(
         tracks: list[TrackSpec] | None = None,
         save_after_setup: bool = True,
         list_templates: bool = False,
+        detail: bool = False,
     ) -> dict[str, Any]:
-        """Create/open headlessly by name (directory defaults to ~/Documents/Cubase Projects) or .cpr path. Optional bpm, starter tracks, template or template_path (.cpr). For empty, configure CUBASE_MCP_EMPTY_TEMPLATE or save a local blank project in the Cubase MCP templates folder. list_templates=true lists templates."""
-        return _run(
+        """Create by name + directory or .cpr path. Blank by default (local empty project or Create Empty Project in idle Hub). Optional bpm, tracks, template or template_path. list_templates=true lists templates. detail=true for native tempo data."""
+        result = _run(
             studio.project_create,
             path=path,
             name=name,
@@ -988,8 +992,11 @@ def create_server(
             tracks=tracks,
             save_after_setup=save_after_setup,
             list_templates=list_templates,
+            allow_hub=not background_only,
             checkpoint=check_cancelled,
         )
+        from .adapters.project_templates import create_receipt
+        return create_receipt(result, detail=detail)
 
     @server.tool(annotations=ro, structured_output=True)
     def project_overview(
@@ -1024,12 +1031,12 @@ def create_server(
     @server.tool(annotations=wr, structured_output=True)
     def project_save(
         name: str | None = None,
-        mode: Literal["save_copy", "preserve_auto_save", "headless_save", "headless_save_copy"] = "save_copy",
+        mode: Literal["save", "save_copy", "preserve_auto_save", "headless_save", "headless_save_copy"] = "save_copy",
         target_path: str | None = None,
         project_id: str | None = None,
         after_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        """Save a named project in place, write a copy, or preserve Auto Save. save_copy takes a name in the output folder and leaves the source bound; headless_save_copy also accepts target_path."""
+        """In place: mode='save' (alias headless_save). New copy: name='Mix.cpr' (default save_copy), or headless_save_copy + target_path. preserve_auto_save keeps a backup."""
         return _run(
             studio.project_save,
             mode,
@@ -1387,7 +1394,7 @@ def create_server(
         default_velocity: Annotated[int, Field(ge=1, le=127)] = 100,
         repeat: Repeat | None = None,
     ) -> dict[str, Any]:
-        """Add notes to a MIDI Part (ID, unique name, or selected part) or track= (its part covering them, else a new one). Example note: {'pitch': 'C3', 'start': '2:1', 'duration_beats': 1.0, 'velocity': 96}. Any batch size. repeat: the notes are group 1."""
+        """Add to a part (ID/name/selected) or track= (find/create part). C3 = sci:C4 = 60. Example {'pitch':'sci:D4','start':'2:1','duration':'1/8'}. Numeric duration and repeat.every count quarters. repeat includes group 1."""
         return _run(
             studio.midi_add_notes,
             notes,
@@ -1455,7 +1462,7 @@ def create_server(
         edits: Annotated[list[AgentNoteEditInput], Field(min_length=1)],
         part: str | None = None,
     ) -> dict[str, Any]:
-        """Edit existing MIDI notes by ID: change pitch (int or 'C3'), velocity, start position, duration_beats/duration_ticks/end, and/or muted state."""
+        """Edit notes by ID. Pitch (C3 = sci:C4 = 60), velocity, start, duration ('1/8T', '1 bar', '240 ticks' or quarter count), duration_beats/duration_ticks/end or muted."""
         return _run(studio.midi_edit_notes, edits, part=part, checkpoint=check_cancelled)
 
     @server.tool(annotations=wr, structured_output=True)
@@ -2112,25 +2119,31 @@ def create_server(
 
     @server.tool(annotations=ro, structured_output=True)
     def automation_read(
-        target: Literal["channel_volume", "plugin_parameter", "channel_keys", "channel_lane"],
+        target: Literal["channel_volume", "plugin_parameter", "channel_keys", "channel_lane"] = "channel_lane",
         channel: str | None = None,
         parameter_key: ChannelAutoKey | None = None,
         plugin_id: str | None = None,
         parameter_id: int | None = None,
+        send_number: Annotated[int, Field(ge=1, le=8, strict=True)] | None = None,
+        detail: bool = False,
     ) -> dict[str, Any]:
-        """Reuse id/point_id and project_seconds. Plug-ins without parameter_id list lanes. Pass revision or frame as expected_revision."""
-        return _run(
+        """For sends use channel + send_number (1..8). Reuse point_id, project_seconds and frame/revision. Omit parameter_id to list plugin lanes. detail=true for raw fields."""
+        from .core.automation_receipt import automation_receipt
+        result = _run(
             studio.automation_read,
             target,
             channel=channel,
             parameter_key=parameter_key,
             plugin_id=plugin_id,
             parameter_id=parameter_id,
+            send_number=send_number,
         )
+        return automation_receipt(result, detail=detail)
 
     @server.tool(annotations=wr, structured_output=True)
     def automation_edit(
-        target: Literal["channel_volume", "plugin_parameter", "channel_lane"],
+        target: Literal["channel_volume", "plugin_parameter", "channel_lane"] = "channel_lane",
+        *,
         action: Literal["ensure_lane", "add_points", "edit_point", "edit_points", "delete_points", "set_curve", "offset_points"],
         channel: str | None = None,
         parameter_key: ChannelAutoKey | None = None,
@@ -2154,17 +2167,21 @@ def create_server(
         end: AutomationPositionSpec | None = None,
         repeat: AutomationRepeat | None = None,
         follow: Follow | None = None,
+        send_number: Annotated[int, Field(ge=1, le=8, strict=True)] | None = None,
+        detail: bool = False,
     ) -> dict[str, Any]:
-        """edit_points uses edits=[{point_id,db|linear_gain|normalized|option}] per lane. Keeps times/shapes. Pan (center .5)/plugins normalized, mute 0/1, volume/sends dB or gain. offset_points clamps old*scale+delta in position..end."""
+        """Sends: channel + send_number (1..8). edit_points keeps times/shapes via edits=[{point_id,db|linear_gain|normalized|option}]. Pan (.5 center)/plugins normalized, mute 0/1, volume/sends dB or gain. offset_points scales then adds to values. detail=true for raw fields."""
+        from .core.automation_receipt import automation_receipt
         if project_seconds is not None or project_tick is not None:
             position = AgentAutomationPointInput(position=position, project_seconds=project_seconds,
                                                  project_tick=project_tick).position
-        return _run(
+        result = _run(
             studio.automation_edit,
             target,
             action,
             channel=channel,
             parameter_key=parameter_key,
+            send_number=send_number,
             plugin_id=plugin_id,
             parameter_id=parameter_id,
             points=points,
@@ -2185,6 +2202,7 @@ def create_server(
             follow=follow,
             checkpoint=check_cancelled,
         )
+        return automation_receipt(result, detail=detail)
 
     def _write_call(name: str, args: dict[str, Any]) -> bool:
         # Resolve actual actions after validation and references, including mixed read/write tools.

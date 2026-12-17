@@ -79,16 +79,18 @@ def midi_to_note_name(pitch: int) -> str:
 
 
 def parse_pitch(value: int | str) -> int:
-    """Parse an integer MIDI pitch (0..127) or Cubase note name ('C3' = 60, 'F#4', 'Bb2')."""
+    """MIDI 0..127, Cubase ('C3'=60), or explicitly scientific pitch notation ('sci:C4'=60)."""
     if type(value) is int:
         if 0 <= value <= 127:
             return value
         raise ValueError(f"MIDI pitch integer must be in 0..127, got {value}.")
     if isinstance(value, str):
-        match = _NOTE_RE.fullmatch(value)
+        text = value.strip()
+        scientific = text[:4].lower() == "sci:"
+        match = _NOTE_RE.fullmatch(text[4:] if scientific else text)
         if not match:
             raise ValueError(
-                f"Invalid pitch {value!r}. Use MIDI 0..127 or a Cubase note name like 'C3' (MIDI 60), 'F#4', or 'Bb2'."
+                f"Invalid pitch {value!r}. Use MIDI 0..127, Cubase 'C3' (60), or scientific 'sci:C4' (60)."
             )
         letter = match.group(1).upper()
         accidental = match.group(2)
@@ -98,10 +100,11 @@ def parse_pitch(value: int | str) -> int:
             semitone += 1
         elif accidental in ("b", "B", "♭"):
             semitone -= 1
-        pitch = (octave + 2) * 12 + semitone
+        pitch = (octave + (1 if scientific else 2)) * 12 + semitone
         if not 0 <= pitch <= 127:
+            convention = "sci:C4 = 60, range sci:C-1..sci:G9" if scientific else "Cubase C3 = 60, range C-2..G8"
             raise ValueError(
-                f"Note {value!r} resolves to MIDI {pitch}, outside 0..127 (Cubase convention: C3 = 60, range C-2..G8)."
+                f"Note {value!r} resolves to MIDI {pitch}, outside 0..127 ({convention})."
             )
         return pitch
     raise ValueError(f"Pitch must be a MIDI integer (0..127) or note name string (e.g. 'C3'), got {type(value).__name__}.")
@@ -229,12 +232,9 @@ def compact_position(grid: ScoreGrid | None, tempo: "TempoMap | None" = None, *,
 
 
 def duration_beats_to_ticks(beats: float, grid: ScoreGrid, start_tick: Tick | None = None) -> Tick:
-    """Convert beat duration (quarter notes in 4/4, or beat unit of the active meter at start_tick) to ticks."""
+    """Convert a quarter-note count to ticks. Meter and start_tick do not change this unit."""
     if not math.isfinite(beats) or beats <= 0:
         raise ValueError("duration_beats must be a positive finite number.")
-    # By convention in DAWs and music theory, 1 beat = 1 quarter note when no meter context overrides,
-    # or the active meter's beat unit at start_tick. Here we use quarter-note PPQ (1.0 = quarter note,
-    # matching Cubase Key Editor beat notation in 4/4 and standard DAW MCP conventions).
     ticks_exact = Fraction(str(beats)) * grid.ppq
     if ticks_exact.denominator == 1:
         return int(ticks_exact)

@@ -48,7 +48,7 @@
   },
   {
     "name": "project_create",
-    "description": "Create/open headlessly by name (directory defaults to ~/Documents/Cubase Projects) or .cpr path. Optional bpm, starter tracks, template or template_path (.cpr). For empty, configure CUBASE_MCP_EMPTY_TEMPLATE or save a local blank project in the Cubase MCP templates folder. list_templates=true lists templates.",
+    "description": "Create by name + directory or .cpr path. Blank by default (local empty project or Create Empty Project in idle Hub). Optional bpm, tracks, template or template_path. list_templates=true lists templates. detail=true for native tempo data.",
     "inputSchema": {
       "properties": {
         "name": {
@@ -111,6 +111,10 @@
           "type": "boolean"
         },
         "list_templates": {
+          "default": false,
+          "type": "boolean"
+        },
+        "detail": {
           "default": false,
           "type": "boolean"
         }
@@ -206,7 +210,7 @@
   },
   {
     "name": "project_save",
-    "description": "Save a named project in place, write a copy, or preserve Auto Save. save_copy takes a name in the output folder and leaves the source bound; headless_save_copy also accepts target_path.",
+    "description": "In place: mode='save' (alias headless_save). New copy: name='Mix.cpr' (default save_copy), or headless_save_copy + target_path. preserve_auto_save keeps a backup.",
     "inputSchema": {
       "properties": {
         "name": {
@@ -215,6 +219,7 @@
         "mode": {
           "default": "save_copy",
           "enum": [
+            "save",
             "save_copy",
             "preserve_auto_save",
             "headless_save",
@@ -1295,12 +1300,12 @@
   },
   {
     "name": "midi_add_notes",
-    "description": "Add notes to a MIDI Part (ID, unique name, or selected part) or track= (its part covering them, else a new one). Example note: {'pitch': 'C3', 'start': '2:1', 'duration_beats': 1.0, 'velocity': 96}. Any batch size. repeat: the notes are group 1.",
+    "description": "Add to a part (ID/name/selected) or track= (find/create part). C3 = sci:C4 = 60. Example {'pitch':'sci:D4','start':'2:1','duration':'1/8'}. Numeric duration and repeat.every count quarters. repeat includes group 1.",
     "inputSchema": {
       "properties": {
         "notes": {
           "items": {
-            "description": "One note to add. Pitch accepts MIDI 0..127 or Cubase note name ('C3' = 60).",
+            "description": "One note to add. Cubase C3 and scientific sci:C4 both denote MIDI 60.",
             "properties": {
               "pitch": {
                 "anyOf": [
@@ -1311,11 +1316,25 @@
                     "type": "string"
                   }
                 ],
-                "description": "MIDI pitch 0..127 or Cubase note name (C3 = 60, e.g. 'C3', 'F#4', 'Bb2')."
+                "description": "MIDI 0..127, Cubase C3=60 or scientific sci:C4=60."
               },
               "start": {
                 "type": "string",
                 "description": "Start position bar.beat.16th.tick ('3.2.3.0')."
+              },
+              "duration": {
+                "description": "Quarter count, '1/8', '1/8T', '1/8D', '240 ticks', '1 bar', '0.1.0.0' (one meter beat) or '0.5s'.",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
               },
               "duration_beats": {
                 "exclusiveMinimum": 0,
@@ -1579,7 +1598,7 @@
   },
   {
     "name": "midi_edit_notes",
-    "description": "Edit existing MIDI notes by ID: change pitch (int or 'C3'), velocity, start position, duration_beats/duration_ticks/end, and/or muted state.",
+    "description": "Edit notes by ID. Pitch (C3 = sci:C4 = 60), velocity, start, duration ('1/8T', '1 bar', '240 ticks' or quarter count), duration_beats/duration_ticks/end or muted.",
     "inputSchema": {
       "properties": {
         "edits": {
@@ -1591,7 +1610,7 @@
                 "type": "string"
               },
               "pitch": {
-                "description": "New MIDI pitch 0..127 or Cubase note name ('C3'=60).",
+                "description": "MIDI 0..127, Cubase C3=60 or scientific sci:C4=60.",
                 "anyOf": [
                   {
                     "type": "integer"
@@ -1610,6 +1629,20 @@
               "start": {
                 "type": "string",
                 "description": "New start musical position: bar.beat.16th.tick '5.2.3.0' / '5:1'."
+              },
+              "duration": {
+                "description": "Quarter count, '1/8', '1/8T', '1/8D', '240 ticks', '1 bar', '0.1.0.0' (one meter beat) or '0.5s'.",
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
               },
               "duration_beats": {
                 "exclusiveMinimum": 0,
@@ -2007,6 +2040,35 @@
       "additionalProperties": false
     },
     "outputSchema": {
+      "$defs": {
+        "ChangedMidiEventChannel": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "note",
+                "cc"
+              ],
+              "type": "string"
+            },
+            "before_channel": {
+              "type": "integer"
+            },
+            "channel": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "before_channel",
+            "channel"
+          ],
+          "type": "object"
+        }
+      },
       "properties": {
         "part_id": {
           "type": "string"
@@ -2072,36 +2134,7 @@
         "batches",
         "status"
       ],
-      "type": "object",
-      "$defs": {
-        "ChangedMidiEventChannel": {
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "kind": {
-              "enum": [
-                "note",
-                "cc"
-              ],
-              "type": "string"
-            },
-            "before_channel": {
-              "type": "integer"
-            },
-            "channel": {
-              "type": "integer"
-            }
-          },
-          "required": [
-            "id",
-            "kind",
-            "before_channel",
-            "channel"
-          ],
-          "type": "object"
-        }
-      }
+      "type": "object"
     },
     "annotations": {
       "destructiveHint": false,
@@ -4048,10 +4081,11 @@
   },
   {
     "name": "automation_read",
-    "description": "Reuse id/point_id and project_seconds. Plug-ins without parameter_id list lanes. Pass revision or frame as expected_revision.",
+    "description": "For sends use channel + send_number (1..8). Reuse point_id, project_seconds and frame/revision. Omit parameter_id to list plugin lanes. detail=true for raw fields.",
     "inputSchema": {
       "properties": {
         "target": {
+          "default": "channel_lane",
           "enum": [
             "channel_volume",
             "plugin_parameter",
@@ -4084,11 +4118,17 @@
         },
         "parameter_id": {
           "type": "integer"
+        },
+        "send_number": {
+          "maximum": 8,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "detail": {
+          "default": false,
+          "type": "boolean"
         }
       },
-      "required": [
-        "target"
-      ],
       "type": "object",
       "additionalProperties": false
     },
@@ -4099,10 +4139,11 @@
   },
   {
     "name": "automation_edit",
-    "description": "edit_points uses edits=[{point_id,db|linear_gain|normalized|option}] per lane. Keeps times/shapes. Pan (center .5)/plugins normalized, mute 0/1, volume/sends dB or gain. offset_points clamps old*scale+delta in position..end.",
+    "description": "Sends: channel + send_number (1..8). edit_points keeps times/shapes via edits=[{point_id,db|linear_gain|normalized|option}]. Pan (.5 center)/plugins normalized, mute 0/1, volume/sends dB or gain. offset_points scales then adds to values. detail=true for raw fields.",
     "inputSchema": {
       "properties": {
         "target": {
+          "default": "channel_lane",
           "enum": [
             "channel_volume",
             "plugin_parameter",
@@ -4443,10 +4484,18 @@
             "track"
           ],
           "type": "object"
+        },
+        "send_number": {
+          "maximum": 8,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "detail": {
+          "default": false,
+          "type": "boolean"
         }
       },
       "required": [
-        "target",
         "action"
       ],
       "type": "object",

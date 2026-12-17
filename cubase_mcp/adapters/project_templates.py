@@ -1,18 +1,16 @@
-"""Discover official Cubase 15 project templates and prepare new .cpr project folders safely (zero dialogs).
-
-Pairs with Ticket 5 `open_native_project` so an agent at the Steinberg Hub can create, open,
-configure (BPM / initial tracks), and save a brand-new Cubase project without touching any UI dialog.
-"""
+"""Discover local Cubase project seeds and stage a non-overwriting copy. The facade can also create at the Hub."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 import os
+import json
 from ..system_paths import folder as system_folder
 from pathlib import Path
 import re
 import shutil
 import struct
+import tempfile
 from typing import Any
 
 _INVALID_NAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -55,17 +53,37 @@ def default_projects_directory() -> Path:
     return system_folder("Documents") / "Cubase Projects"
 
 
+class EmptyTemplateUnavailable(FileNotFoundError):
+    """No clean project seed is installed. Only this case can use Hub creation."""
+
+
+def _blank_sources():
+    """Only local, explicitly designated seeds. Never search music projects."""
+    base = system_folder("LOCALAPPDATA") / "Cubase MCP"
+    yield ("Local", base / "templates")
+    yield ("Built-in", Path(__file__).resolve().parents[1] / "data" / "templates")
+    # A side-by-side LiveClient keeps the empty project local to this computer.
+    # No imports or arbitrary paths from its pointer, and no historical releases.
+    live = base / "LiveClient"
+    try:
+        pointer = json.loads((live / "active.json").read_bytes())
+        rev = pointer.get("active") if isinstance(pointer, dict) and pointer.get("format") == 1 else None
+        if isinstance(rev, str) and re.fullmatch("[0-9a-f]{64}", rev):
+            path = live / "releases" / rev / "cubase_mcp" / "data" / "templates"
+            if path.resolve() == path and (path / "empty.cpr").is_file() and not (path / "empty.cpr").is_symlink():
+                yield ("LiveClient", path)
+    except (OSError, ValueError, RuntimeError):
+        return
+
+
 def _template_search_dirs(extra_dirs: Sequence[Path] = ()) -> list[tuple[str, Path]]:
     dirs: list[tuple[str, Path]] = []
     for d in extra_dirs:
         dirs.append(("Custom", d))
 
-    # No .cpr files are distributed. The tester can save an ordinary blank
-    # project as empty.cpr in this per-user templates folder.
-    local = system_folder("LOCALAPPDATA")
-    templates = local / "Cubase MCP" / "templates"
-    if templates.is_dir():
-        dirs.append(("Local", templates))
+    for kind, root in _blank_sources():
+        if root.is_dir():
+            dirs.append((kind, root))
 
     appdata = os.environ.get("APPDATA")
     if appdata:
@@ -89,7 +107,7 @@ def discover_project_templates(extra_dirs: Sequence[Path] = ()) -> list[dict[str
     seen_names: set[str] = set()
     for category, root in _template_search_dirs(extra_dirs):
         try:
-            files = sorted(root.rglob("*.cpr"), key=lambda p: p.stem.casefold())
+            files = [root / "empty.cpr"] if category == "LiveClient" else sorted(root.rglob("*.cpr"), key=lambda p: p.stem.casefold())
         except OSError:
             continue
         for p in files:
@@ -128,7 +146,7 @@ def resolve_template(
         if not allow_folder_dialog and is_template_dialog_cpr(p):
             raise ValueError(
                 f"Template {p.name!r} carries Steinberg's MediaTemplateCategory flag, which forces a modal 'Select Project Folder' dialog on open. "
-                "Use template='empty' (zero-dialog clean Cubase 15 project) or any normal saved .cpr."
+                "Use template='empty' (clean Cubase project) or any normal saved .cpr."
             )
         return p, p.stem
 
@@ -139,21 +157,20 @@ def resolve_template(
         custom = os.environ.get("CUBASE_MCP_EMPTY_TEMPLATE", "").strip()
         if custom:
             return resolve_template(template_path=custom, allow_folder_dialog=allow_folder_dialog)
-
-    catalog = discover_project_templates(extra_dirs)
-    if blank:
-        # A small project isn't necessarily empty. Never clone an unrelated
-        # song or orchestral template merely because it is the smallest file.
-        for preferred in ("empty", "blank", "empty_cubase15"):
-            for item in catalog:
-                if item["name"].casefold() == preferred and (item["headless_safe"] or allow_folder_dialog):
-                    return Path(item["path"]), item["name"]
-        raise FileNotFoundError(
+        # Only use dedicated empty seeds. A coincidentally named user template can contain a whole song.
+        sources = [*extra_dirs, *(folder for _, folder in _blank_sources())]
+        for stem in ("empty", "blank", "empty_cubase15"):
+            for root in sources:
+                seed = root / f"{stem}.cpr"
+                if is_valid_cpr_file(seed) and (allow_folder_dialog or not is_template_dialog_cpr(seed)):
+                    return seed, seed.stem
+        raise EmptyTemplateUnavailable(
             "No blank template found. Save an empty project as "
             "%LOCALAPPDATA%/Cubase MCP/templates/empty.cpr or set CUBASE_MCP_EMPTY_TEMPLATE "
             "to its full path. You can also pass template_path or select any listed template."
         )
 
+    catalog = discover_project_templates(extra_dirs)
     if not catalog:
         raise FileNotFoundError(
             "No Cubase 15 .cpr project templates were found. Pass an explicit template_path to an existing .cpr."
@@ -182,7 +199,7 @@ def resolve_template(
     if not allow_folder_dialog and matched.get("headless_safe") is False:
         raise ValueError(
             f"Steinberg factory template {matched['name']!r} carries MediaTemplateCategory and triggers a modal 'Select Project Folder' dialog. "
-            "Use template='empty' (100% zero-dialog clean Cubase 15 starter) and add tracks/BPM via project_create(..., bpm=..., tracks=...)."
+            "Use template='empty' (clean Cubase starter) and add tracks/BPM via project_create(..., bpm=..., tracks=...)."
         )
     return Path(matched["path"]), matched["name"]
 
@@ -250,20 +267,64 @@ def stage_new_project_file(
     if create_audio_folder:
         audio_dir.mkdir(parents=True, exist_ok=True)
 
-    tmp_path = proj_dir / f".{target_cpr.name}.staging"
-    try:
+    # A second process can win the destination between the check and the copy.
+    # A private staging directory also leaves any pre-existing .staging file alone.
+    with tempfile.TemporaryDirectory(dir=proj_dir, prefix=".cubase-create-") as scratch:
+        tmp_path = Path(scratch) / "project.cpr"
         shutil.copyfile(template_file, tmp_path)
-        os.replace(tmp_path, target_cpr)
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+        staged = tmp_path.stat()
+        try:
+            if os.name == "nt":
+                tmp_path.rename(target_cpr)  # Windows rename refuses an existing destination.
+            else:
+                os.link(tmp_path, target_cpr)
+        except FileExistsError as exc:
+            raise ValueError(f"target_exists_overwrite_refused: {target_cpr}") from exc
 
     return {
         "path": str(target_cpr),
         "project_dir": str(proj_dir),
         "audio_dir": str(audio_dir) if create_audio_folder else None,
-        "bytes": target_cpr.stat().st_size,
+        "bytes": staged.st_size,
+        "_staged": (staged.st_dev, staged.st_ino, staged.st_mtime_ns, staged.st_size),
     }
+
+
+def discard_staged(path, staged):
+    """Only clean up an unsubmitted copy if its identity and content metadata still match."""
+    try:
+        now = path.stat(follow_symlinks=False)
+        if now.st_ino and (now.st_dev, now.st_ino, now.st_mtime_ns, now.st_size) == staged.get("_staged"):
+            path.unlink()
+    except OSError:
+        pass
+
+
+def create_receipt(result, *, detail=False):
+    """Trim successful native tempo probes only. Retain IDs, values, warnings and every setup outcome."""
+    if detail or not isinstance(result, dict) or result.get("status") != "created":
+        return result
+    tempo = result.get("tempo")
+    if not isinstance(tempo, dict) or tempo.get("status") not in ("applied", "no_change"):
+        return result
+    after = tempo.get("after") or {}
+    mapping = after.get("tempo_map") or {}
+    if not mapping.get("complete") or not isinstance(mapping.get("nodes"), list):
+        return result
+    nodes = mapping["nodes"]
+    if not all(isinstance(n, dict) and n.get("payload_valid") is True for n in nodes):
+        return result
+    public = [{k: n[k] for k in ("index", "position_native_coordinate", "bpm_native_getter_semantics",
+               "curve_type_raw") if k in n} for n in nodes]
+    clean = {k: mapping[k] for k in ("complete", "count", "native_coordinate_unit") if k in mapping}
+    clean["nodes"] = public
+    summary = dict(tempo, after=dict(after, tempo_map=clean))
+    if after.get("mode") == "fixed":
+        bpm = after.get("fixed_bpm")
+    elif after.get("mode") == "track" and len(nodes) == 1:
+        bpm = nodes[0].get("bpm_native_getter_semantics")
+    else:
+        bpm = None
+    if bpm is not None:
+        summary["bpm"] = bpm
+    return dict(result, tempo=summary)

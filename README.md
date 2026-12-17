@@ -21,7 +21,7 @@
 
 目标是 **Windows x64、Cubase Pro 15.0.30，Cubase15.exe 文件版本 15.0.30.287**。本桥依赖这一构建的内部对象布局与宿主行为。即使市场版本相同，文件指纹也可能不同。其他构建及 Cubase 16 可以先参考工具契约和离线测试，不能据此推定原生兼容。请使用自己的合法安装。
 
-这一版基于 D153 的客户端和原生桥整理。通信邮箱、空白模板、素材库和辅助程序使用试测者本机的配置。仓库只提供源码及离线用例，保留了 Windows 上的目标版本检查。详见[验收范围](docs/VALIDATION.md)。实机试测请先保存个人工程并使用独立副本。请勿转发仓库内容、个人配置、原始日志或未经授权的音乐。
+1.3.0 的基线为 D153。本分支额外包含 D154 客户端改进，详见[连续调用和音乐输入](docs/STDIO-CLIENT.md)。原生桥保持不变。通信邮箱、空白模板、素材库和辅助程序使用试测者本机的配置。仓库只提供源码及离线用例，保留了 Windows 上的目标版本检查。详见[验收范围](docs/VALIDATION.md)。实机试测请先保存个人工程并使用独立副本。请勿转发仓库内容、个人配置、原始日志或未经授权的音乐。
 
 ## 第一步 离线试跑
 
@@ -73,7 +73,9 @@ $python = ".\.venv\Scripts\python.exe"
 & $python scripts/connection.py --host
 ```
 
-先检查 `connected`、构建 ID 和挂起回执。通过后手动创建一个小空工程，按 [试测指南](docs/TESTING.md) 完成首次读写。要使用 `project_create(template="empty")`，在本机用 Cubase 将空白工程普通另存为 `%LOCALAPPDATA%\Cubase MCP\templates\empty.cpr`，也可指定 `CUBASE_MCP_EMPTY_TEMPLATE` 或显式传 `template_path`。
+先检查 `connected`、构建 ID 和挂起回执。按 [试测指南](docs/TESTING.md) 在空 Hub 试用 `project_create(name="FirstStudy", bpm=90)`。有空白模板时优先走本地副本。首次使用没有模板时，客户端会尝试从空闲 Hub 的工程页创建空白工程。该路径需要可见的窗口、UI 桥以及中文或英文 Windows OCR，后台专用模式下停用。如果 Cubase 使用默认媒体目录，回执会注明另存 CPR 后媒体目录仍由宿主决定。
+
+也可用 Cubase 将空工程普通另存为 `%LOCALAPPDATA%\Cubase MCP\templates\empty.cpr`，或设置 `CUBASE_MCP_EMPTY_TEMPLATE`，或显式传 `template_path`。不会自动选择其他工程代替空白模板。独立脚本可使用[连续调用示例](docs/STDIO-CLIENT.md)，一次握手连续处理建轨、MIDI、发送及保存。
 
 ## 使用约定
 
