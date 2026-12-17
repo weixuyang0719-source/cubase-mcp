@@ -1,38 +1,54 @@
-# 1.1.0 试测重点
+# Multi-Channel Mixdown & Large-Project Interaction
 
-在独立空工程里，用自制素材对比。先读[验收范围](VALIDATION.md)和[原生桥指南](../native/README.md)。本次修改的主要目标是让操作者在 MCP 工作期间仍能拖动、点选和调整推子。**本试测版还没有真实宿主的停顿数据。**
+This guide covers multi-channel stem export (`audio_export_render`) and how Cubase MCP minimizes UI blocking during heavy read/write workloads on large projects.
 
-## 先试一次短操作
+---
 
-1. 做一个能清楚区分左右或前后两声的测试段。在两条音频轨上各放一个自制短音，分别叫 Kick 和 Snare。选这两条轨，定位点圈住测试段。记下静音、独奏和推子状态。
-2. 以下各行是三个独立的工具参数示例。先用第一行，核对两个 WAV 的落点和串音，再用第二行对照。第三行会导出所有适用通道，注意单独的输出和编组会包含下游混合信号。
+## Multi-Channel Stem Mixdown (`audio_export_render`)
+
+`audio_export_render` exports individual channels, selections, or buses directly through Cubase's native channel export path—deduplicating channels and rendering sequentially without mutating track mute/solo states or clicking export dialog checkboxes.
 
 ```python
+# Export named channels over an explicit musical range
 audio_export_render(action="mixdown_start", channels=["Kick", "Snare"], start="1:1", end="9:1")
+
+# Export tracks currently selected in the Cubase Project window
 audio_export_render(action="mixdown_start", channels="selected", file_stem="Selection")
+
+# Export all eligible channels (note: buses/outputs include downstream sums)
 audio_export_render(action="mixdown_start", channels="all", file_stem="All")
 ```
 
-`selected` 读取工程窗口的轨道选区。也可给轨道 ID 或混音通道 ID。已有单一编组可用 `channel="Drum Bus"` 取得一份混合文件。批量模式走原生通道导出，按通道去重、逐个渲染，不写静音和独奏，也不会去点导出窗口的勾选框。多个 MIDI 轨共用同一实际输出时会合在该输出里。已有静音、独奏和路由会影响结果。
+### Channel Resolution & Job Lifecycle
+- `channels` accepts track/channel names, track IDs, mixer channel IDs, `"selected"`, or `"all"`. To bounce a single bus, pass `channel="Drum Bus"`.
+- Multiple MIDI tracks routed to the same instrument output are consolidated into that output channel. Existing mute, solo, and routing states are respected.
+- Inspect `results`, `completed_count`, `verified_count`, and `target_paths`. When an export job runs asynchronously, poll using `mixdown_poll` with the returned `job_id`. If interrupted, verify completed files first and resume using `remaining_args`.
+- If a modal dialog, project switch, or ambiguous receipt occurs, check live host state before starting another render. Always audition exported files when audio fidelity matters.
 
-查看 `results`、`completed_count`、`verified_count` 和 `target_paths`。有未结束的作业时，保留 `job_id` 用 `mixdown_poll` 查询。核实已完成内容后可按 `remaining_args` 继续剩余项。遇到模态框、工程切换或回执不明，先看实际状态，避免重复渲染。原生同步渲染的停顿单独记录。文件生成成功也要实际听一下。
+---
 
-## 同一套音源做大小工程对照
+## Large-Project Responsiveness & Benchmarking
 
-| 步骤 | 观察什么 |
+Cubase MCP separates **tool round-trip duration**, **Cubase UI/mouse stall time**, and **synchronous host rendering time** so interactive editing remains predictable as project size grows.
+
+### Recommended Controlled Benchmark Protocol
+
+| Step | What to Measure |
 | --- | --- |
-| 准备约 50 轨，含文件夹、4 个 MIDI 块和 32 个音频事件。用同一组自制素材再建一个约 1,200 个事件的副本 | 保持插件、音频缓冲区、轨数和播放状态一致。只改变与目标音源无关的事件数 |
-| 各做一次首次插入、同一实例切换预设、按 ID 读参、按名称读参。分别再做三次 | 首次与后续分开记。记录总耗时、最长一次无法拖动或点击的时长、当时使用的插件和是否在后台 |
-| 保留完整总览，改变一条无关音频轨上的事件，然后再次读取 | 数量、位置和事件静音应更新。确认换名、改选区和移动音源轨后仍指向正确对象。遇到歧义应给出实际候选 |
-| 在大工程复制 128 个音频事件，导入一份短 WAV | 核对数量、静音、轨道、首尾时间和撤销重做。写入结果不明时先独立回读，不要直接再发一批 |
+| Build a ~50-track project with folders, 4 MIDI parts, and 32 audio events; save a second copy with ~1,200 audio events using identical plugins, audio buffer size, and playback state | Isolate the impact of unrelated event count on latency and UI responsiveness |
+| Run initial plugin load, preset switch on the same instance, read-by-ID, and read-by-name (repeat 3x) | Separate cold vs. warm runs; log elapsed time, longest UI freeze, plugin name, and foreground/background state |
+| Modify an unrelated audio track's events and re-read overview/arrangement | Confirm counts, positions, and event mutes refresh cleanly; verify disambiguation when track names or selections change |
+| Batch-duplicate 128 audio events and import a short WAV | Verify counts, mutes, track membership, bounds, and undo/redo integrity; read back before retrying on unknown outcomes |
 
-建议用同一外部时钟记录请求发出、回执到达和界面停顿。若只有目测，请标为估算。主线程连续占用、实际鼠标停顿和工具总耗时各自记录。对照时不要同时连接两个写入客户端。
+> Record timings with a consistent clock (marking visual estimates explicitly), keep only one writing MCP client connected, and never attach private projects, audio, or raw logs to public issues.
 
-## 代码入口
+---
 
-- [工程树](../native/src/project-track-tree.inc) 的完整读取保留事件信息。内部查找所属轨时，仍按真实序号和身份走访，跳过无关事件的名称与类型。已定位的目标在当前操作内沿路径重新取得。跨请求不沿用上次的对象或选区。
-- [音频批处理](../cubase_mcp/adapters/audio_event_ops.py)和[编排读回](../cubase_mcp/core/arrangement.py)减少大工程分批时的重复工作，保留原生写入结果。批量复制的合成样例见[原生测试](../native/tests/audio_copy.cpp)。
-- [参数处理](../cubase_mcp/adapters/plugin_ops.py)对已知插件 ID 减少额外查询。按名称写入会查当下的参数页，避免同一实例后半页的名称变化导致写错参数。
-- [导出通道解析](../cubase_mcp/adapters/mixdown_channels.py)与[离线测试](../tests/test_d93_channels.py)覆盖同名项、重复通道、任务中断和选区变化。
+## Implementation Entry Points
 
-反馈时请使用[脱敏模板](TESTING.md#反馈模板)。只需要复现信息，无需提供工程、音频或原始日志。
+- **Scoped Track Tree** ([`native/src/project-track-tree.inc`](../native/src/project-track-tree.inc)): Traverses real indices and identities while skipping unrelated event names/types during parent lookup; never reuses stale cross-request pointers or selections.
+- **Audio Batching & Arrangement Readback** ([`cubase_mcp/adapters/audio_event_ops.py`](../cubase_mcp/adapters/audio_event_ops.py), [`cubase_mcp/core/arrangement.py`](../cubase_mcp/core/arrangement.py), [`native/tests/audio_copy.cpp`](../native/tests/audio_copy.cpp)): Minimizes redundant traversal during batched copies and scoped reads.
+- **Plugin Parameter Handling** ([`cubase_mcp/adapters/plugin_ops.py`](../cubase_mcp/adapters/plugin_ops.py)): Reduces redundant queries for known `plugin_id` targets while refreshing live parameter pages for name-based writes.
+- **Mixdown Channel Resolution** ([`cubase_mcp/adapters/mixdown_channels.py`](../cubase_mcp/adapters/mixdown_channels.py), [`tests/test_d93_channels.py`](../tests/test_d93_channels.py)): Handles duplicate names, channel deduplication, mid-job interrupts, and selection changes.
+
+See also [Large-Project Pagination](PAGING.md) and [Verification Matrix & Benchmarks](VALIDATION.md).

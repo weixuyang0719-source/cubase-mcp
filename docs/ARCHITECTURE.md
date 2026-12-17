@@ -1,31 +1,69 @@
-# 从一个操作看整个项目
+# Architecture & Design
 
-以“把已有钢琴块复制到下一段，延音踏板也要跟过去”为例。最容易漏掉的是，复制后音符数量看似正确，某一个小数 tick 上的 CC64 松开点却消失了。合成测试正是为捕捉这种情况而写。
+**Cubase MCP** separates high-level agent orchestration from low-level Cubase host interaction across a typed Python MCP server, a local file-backed IPC mailbox, and an in-process C++ native bridge.
 
-1. [工具入口](../cubase_mcp/server.py)声明 `part_duplicate` 的字段。客户端从 `arrangement_read` 取当前块及目标轨的身份。
-2. [门面层](../cubase_mcp/facade.py)解析名称、ID、时间位置和参数。客户端若提供明确的工程身份，切换工程后不能把这条请求套到新工程。
-3. [复制逻辑](../cubase_mcp/core/part_duplicate.py)读取源块中的音符及所需控制器，规划目标事件。时间核对要考虑宿主坐标往返映射，不能对所有事件直接取整。
-4. [邮箱](../cubase_mcp/core/mailbox.py)通过本机目录把请求送到[原生桥](../native/README.md)。桥在 Cubase 进程中处理可用操作。读取和写入共享宿主工作时间，普通编辑、长批次和同步导出有不同的延迟特征。
-5. 操作结束时检查目标块的事件数量、数值、通道和时间。若块已创建、控制器没写全，保留可追踪的对象和回执。调用者先查实际状态，再决定如何处理。
+```text
+MCP Client (Claude Desktop / Cursor / Codex / Claude Code)
+   │  JSON-RPC 2.0 over stdio
+   ▼
+cubase_mcp/server.py           ← MCP Tools (81+3), Resources (8), Prompts (6), lean schemas
+   │
+   ▼
+cubase_mcp/facade.py           ← Identity resolution, project guards, musical coordinates
+   │
+   ▼
+cubase_mcp/core/ & adapters/   ← Domain planners (MIDI, mixer, automation, export, synths)
+   │
+   ▼
+cubase_mcp/core/mailbox.py     ← Per-user local mailbox + SQLite durable write journal
+   │  %LOCALAPPDATA%\Cubase MCP\cubase-internals
+   ▼
+CodexMultiBridge.dll (native/) ← In-process C++ bridge inside Cubase Pro 15.0.30.287
+```
 
-## 三个可独立审查的层面
+---
 
-| 层面 | 入口 | 值得试的边界 |
+## End-to-End Request Lifecycle
+
+Consider a real-world production task: *"Duplicate an existing piano MIDI part to the next section and preserve its sustain pedal (CC64)."* A subtle failure mode in DAW automation is copying the notes cleanly while dropping a sub-tick CC64 release point. Here is how Cubase MCP executes and verifies the request:
+
+1. **Tool Contract (`cubase_mcp/server.py`)**: Declares the typed `part_duplicate` schema and MCP `ToolAnnotations`. The client supplies live `source_part` and `target_track` identifiers obtained from `arrangement_read`.
+2. **Facade & Session Guard (`cubase_mcp/facade.py`)**: Resolves track/part names, IDs, musical positions, and explicit project identity. If the user switched projects in Cubase, a stale request tied to the previous project ID is rejected before mutation.
+3. **Domain Planner (`cubase_mcp/core/part_duplicate.py`)**: Reads source notes and requested controller events, computes destination positions accounting for host coordinate round-trip mapping (avoiding lossy integer truncation on fractional ticks), and prepares the write plan.
+4. **Local Mailbox & Native Bridge (`cubase_mcp/core/mailbox.py` → `native/`)**: Sends the structured request across the per-user local mailbox to `CodexMultiBridge.dll` inside the Cubase process. Reads and writes share host UI/message-loop time, with distinct latency profiles for short edits, large batches, and synchronous renders.
+5. **Post-Write Verification**: Re-reads the target part to verify event counts, values, MIDI channels, and timing. If a part is created but controllers are only partially written, the response preserves traceable object IDs and receipts so the agent can inspect actual state rather than blindly retrying.
+
+---
+
+## Architectural Layers
+
+| Layer | Key Entry Points | Responsibilities & Verification Focus |
 | --- | --- | --- |
-| 工具契约 | [server.py](../cubase_mcp/server.py) · [lean_schema.py](../cubase_mcp/lean_schema.py) | 相同任务用单项和批量两种方式完成，比较实际读回 |
-| 工程对象与时间 | [core](../cubase_mcp/core/) · [adapters](../cubase_mcp/adapters/) | 重名轨、重名编组、拍号变化、工程切换、自动化 ID 是否过期 |
-| 原生桥与宿主交互 | [native](../native/) · [可选监听](../extensions/codex-listen/) | 不同机器的窗口语言、缩放、插件加载、前后台切换及音频连续性 |
+| **MCP Interface & Contracts** | [`cubase_mcp/server.py`](../cubase_mcp/server.py), [`cubase_mcp/lean_schema.py`](../cubase_mcp/lean_schema.py) | Schema compactness (`core` / `full` / `maintenance` profiles), MCP Resources & Prompts, `ToolAnnotations`, consistent single vs. batch readback |
+| **Domain Logic & Musical State** | [`cubase_mcp/core/`](../cubase_mcp/core/), [`cubase_mcp/adapters/`](../cubase_mcp/adapters/) | Musical time & meter changes, duplicate track/group disambiguation, project-switch invalidation, automation ID stability, offline MIDI/synth codecs |
+| **Native Bridge & Optional Sidecars** | [`native/`](../native/), [`extensions/synth-host/`](../extensions/synth-host/), [`extensions/codex-listen/`](../extensions/codex-listen/) | In-process host reads/writes, target-identity guards, UI drag yielding, multi-language/DPI compatibility, isolated VST3 auditioning & optional live bus capture |
 
-## 四个设计选择
+---
 
-**把音乐决定留给操作者。** 工具暴露音符时间、力度、参数和轨道身份。Cubase 处理原生编组、撤销和编辑语义。组合批次里有的操作可以成功，有的可能未提交，分别读取结果。不要假设整个批次只有一步撤销。
+## Key Engineering Principles
 
-**同名不保证同一个目标。** [多轨预设](../cubase_mcp/adapters/track_preset_ops.py)区分搜索、载入和独立复查。[内部输出](../cubase_mcp/adapters/preset_outputs.py)只在新实例及目标身份清晰时恢复缺失的内部连接。若两个实例分开载入，旧菜单可能需要在相关轨道上用 `routing_read(prepare_choices=true)` 重新准备后再复查。MediaBay 索引、当前位置和过滤器也会影响查找。
+### 1. Explicit Musical Intent & Transparent Host Semantics
+Tools expose concrete musical primitives—note timing, velocity, CC values, parameter targets, and object IDs—while leaving Cubase in charge of native grouping, undo history, and edit semantics. Composite batches report per-step outcomes clearly: some steps may commit while later steps fail or yield, and callers should not assume an entire multi-tool batch collapses into a single Cubase undo entry.
 
-**宿主显示值可能经过映射。** 插件的归一化值并不直接等于面板百分数。同插件两枚标有百分号的旋钮也可能有完全不同的量程。优先核对插件给出的原生文本与独立回读。对未提供单位、枚举或转换的参数，记录原始值和接口边界。插件状态字节相同也不能证明实际输出相同。
+### 2. Identity-Verified Targeting (Names Are Not Unique)
+Cubase projects frequently contain identically named tracks, FX channels, or buses. Multi-track presets ([`track_preset_ops.py`](../cubase_mcp/adapters/track_preset_ops.py)) separate searching, loading, and independent post-load inspection. Internal output restoration ([`preset_outputs.py`](../cubase_mcp/adapters/preset_outputs.py)) acts only when new instances and target identities are unambiguous; when two instances are loaded separately, stale routing menus may need `routing_read(prepare_choices=true)` before verification. MediaBay indexing, active location, and filters also affect search results.
 
-**分别测量工具耗时和操作停顿。** 用同一套合成工程比较空闲、播放和用户拖动时的响应。在报告里分列请求总时间、最长界面停顿、是否发生原生渲染。只读查询遇到用户打开的保存窗口时，先记录忙状态，保留用户选择。需要测量监听时再启用独立扩展。
+### 3. Native Plugin Display Mapping vs. Normalized Values
+A plugin's internal `0..1` normalized parameter does not map linearly to panel units—even two percentage knobs inside the same plugin can have different scales. Cubase MCP prioritizes native plugin-formatted display strings and independent readback whenever available. When a plugin does not publish units, enumerations, or display conversions, raw normalized values and boundary conditions are reported explicitly. Matching raw state bytes alone does not guarantee identical audio output.
 
-## 反馈时保留什么
+### 4. Separation of Tool Latency and UI Responsiveness
+Because the native bridge shares the Cubase process, end-to-end tool round-trip latency, main-thread UI stalls, and synchronous rendering time are tracked separately. When a read-only call encounters an open user modal dialog (such as *Save As*), the server reports a busy/modal state rather than dismissing the user's dialog. Real-time audio observation is isolated in an opt-in extension (`extensions/codex-listen`) so standard workflows incur zero audio-thread overhead.
 
-从精简的 [测试用例](TESTING.md) 开始，记录本次提交、桥构建、调用次序和最少的匿名参数。不要上传邮箱原文、SQLite 日志、音频、工程、私有预设或转储。若遇到无响应，先确认 Cubase 是否仍在处理，记录请求号，避免重复写入。
+---
+
+## Related Guides
+
+- [Tool, Resource & Prompt Reference](TOOLS.md)
+- [Large-Project Pagination & Scoped Reads](PAGING.md)
+- [Multi-Channel Mixdown & Large-Project Interaction](INTERACTION.md)
+- [Native Bridge Build & Integrity Design](../native/README.md)

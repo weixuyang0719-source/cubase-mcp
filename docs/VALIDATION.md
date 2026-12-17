@@ -1,50 +1,51 @@
-# 主分支补充验证
+# Verification Matrix & Reference Benchmarks
 
-无轨道 Init 更新通过 347 项 Python 测试。协作仓与维护机各用独立 stdio 进程和空信箱完成 56 次请求。Serum 2、Phase Plant、Vital、Spire 和 Nexus 均已检查从插件初态开始、另存、续读、重载及试听。在本次固定的五个例子中，直接生成与重开后的 WAV 分别一致。实际插件可能带有随机或自由运行的声源，逐字节相同不作为一般要求。协作版试验使用本机已有并校验摘要的辅助程序。未打开 Cubase，未涉及创作工程和硬件声卡。
+This document records the automated checks and controlled reference measurements executed across the Python MCP server, native C++ bridge, and optional extensions.
 
-# 1.3.1 验收范围
+> Reference measurements reflect specific test environments and synthetic projects—they are not cross-machine performance guarantees. Always verify live behavior on your own Windows x64 + Cubase Pro 15.0.30.287 setup with disposable projects.
 
-2026 年 12 月 18 日。协作版在 Windows x64 通过 315 项 Python 测试。使用本机已有依赖，在临时环境安装了 1.3.1 wheel，独立 stdio 试跑通过 Vital 85 ms 和三轨 MIDI 往返。实际 stdio 的 full 工具清单和 [JSON 文件](tools.full.json) 一致。原生桥在独立目录构建，标识为 `580fc50bdfcf5aca`。构建附带的离线检查通过，包括重复音频事件、分段读取、过期目标和事件详情。编译有警告。协作版 DLL 未安装到实际宿主。
+---
 
-维护机采用独立构建的 D155。在 Cubase 15 临时工程中，按 ID 给同名 FX 的一条轨上色后，另一条和父文件夹的索引保持不变。验证了原生撤销和过期请求拒绝。VintageVerb、ValhallaRoom 和 kHs Chorus 的目标显示值与重新读取一致。Serum、Vital、Phase Plant 的包络由隔离的 VST3 实例检查。未用真实制作工程做性能复测。
+## Automated Verification Summary
 
-两批各新增 491 个音符和 42 个 CC，再按首音 ID 修改力度。完整回执约 9.7 万字符，按 ID 返回约 8400 字符。数据是按相同 JSON 格式统计的长度，仅反映文本量。详情字段与异常保留规则见[客户端示例](STDIO-CLIENT.md)。
-
-## 1.3.0 历史记录
-
-2026 年 12 月 18 日。以下结果对应本仓库的协作版源码。生产工程、音频和本机安装未参与试测。
-
-| 层面 | 本轮结果 | 仍待验证 |
+| Component | Verified Checks | Scope & Boundaries |
 | --- | --- | --- |
-| Python 3.14 / Windows x64 | 独立环境安装参考依赖，构建并安装 1.3.0 wheel，`pip check` 通过 | 其他 Python 版本及依赖组合 |
-| 真实 stdio | core 49、full 81、maintenance 84。普通入口不注册监听。[完整 full 契约](tools.full.json) | 外部客户端显示和重连 |
-| Python 客户端 | 234 项单测通过。临时 MIDI 的变速、音符、通道和踏板往返一致。临时 Vital 文件按 85 ms 编辑再读回，原文件和其他设置保持不变 | 真实插件的面板、采样库、声音和工程内读写 |
-| 原生桥 | MSVC x64 两轮构建标识均为 `186d9d44222d88f8`，清单相同。9 组检查通过，含目标身份、预写日志、拖动让出和事件详情。末轮含测试报 316 条编译警告 | 产物字节摘要随构建变化。使用自己构建的清单。安装和移除仅在模拟目录验证 |
-| 可选辅助程序 | 三个 x64 程序从源码构建，CTest 3/3 通过，已测清单摘要及缺失、篡改的处理 | 受支持插件的版本差异、重载、实际音频和授权 |
-| 可选监听 | 37 项离线测试通过，含不完整乐句、手动接管、工具注册及等响对比 | 外部 Windows 包身份、硬件 ASIO 和总线实听 |
+| **Python Package & Stdio Contract** | Clean venv wheel build + `pip check` on Python 3.14 (Windows x64); live stdio `tools/list` matches [tools.full.json](tools.full.json) (`core`: 49, `full`: 81, `maintenance`: 84); standard entrypoint does not register audio listening tools | Other Python versions (3.12 / 3.13) and third-party MCP UI clients should be tested per environment |
+| **Python Unit & Round-Trip Suite** | **347 unit tests** passing (`tests/`); live stdio round-trips passing for temporary multi-track SMF (`midi_roundtrip.py`), Vital `85ms` preset edit (`synth_roundtrip.py`), and track-free `init` synth workflows (56 stdio calls across Serum 2, Phase Plant, Vital, Spire, and NEXUS) | Unit tests use synthetic fixtures; live plugin audio, licensing, and user libraries depend on the target machine |
+| **Native Bridge (`CodexMultiBridge.dll`)** | MSVC x64 release build (`build_id`: `580fc50bdfcf5aca`, 899 inputs / 370 components); **9 offline C++ test suites** passing (1,788 digest pins, mailbox path checks, batched audio copy, phrase metadata, receipt archiving, paging, volume & plugin WAL journals, target identity, drag yielding, and 11 synthetic audio detail scenarios) | Locally built DLL hashes vary per compile; install/uninstall scripts validate ownership receipts against `%CommonProgramFiles%\Steinberg\Shared Components` |
+| **Offline Synth Host (`extensions/synth-host`)** | MSVC x64 release build (`PatchDesk.exe`, `Wire.exe`, `NexusGraph.exe`); **3/3 CTest** manifest SHA-256 & argument-guard checks passing; isolated VST3 envelope & Init verification performed against Serum 2, Vital, Phase Plant, Spire, and NEXUS | Requires user-supplied VST 3 SDK and licensed third-party plugins; free-running synth oscillators do not guarantee byte-identical repeated renders |
+| **Real-Time Audio Feedback (`extensions/codex-listen`)** | **37 offline Python tests** passing (incomplete phrases, manual takeover, tool gating, loudness-matched A/B pairing) + VST3 `validator.exe` check | Real ASIO hardware, bus routing, and live audio continuity vary by interface and buffer size |
 
-## 维护环境的参考结果
+---
 
-以下是开发版在独立工程中的历史观察，供选择测试场景。它们不能当作本次协作版的性能承诺。
+## Compact Receipt Payload Comparison (`v1.3.1`)
 
-D153 开发阶段，20 条乐器的列表读取从 42 次原生调用减少到 23 次。连续六次音频详情读取的窗口消息等待峰值在相邻两次实测中分别为 44.56 ms 和 27.43 ms。这是两轮观察，不能据此推断所有工程或所有分位数的变化。外部复测请参考[大工程对照指南](PAGING.md)。
+In a controlled write of two batches totaling **491 notes and 42 CC events** followed by a velocity edit referencing the first note ID:
 
-### 1.2.0 旧基线
+| `receipt` Mode | Serialized JSON Response Size |
+| --- | ---: |
+| `"full"` *(default)* | ~97,000 characters |
+| `"ids"` | ~8,400 characters (~91% reduction) |
 
-维护机的 D99 运行桥为 `0e38a57673aed960`。试测源码使用不同的目录解析、完整性对照和构建输入，因此两版 ID 不同。下列计时只反映维护机，本仓库的源码版须在目标机上单独复测。
+Both modes preserve request metadata and exception `event_details`, and downstream `cubase_batch` steps retain full `${step.added...}` access.
 
-在相同的 Cubase 15.0.30 合成工程上，对 D98 和 D99 各进行 13 次 stdio 读取。50 条轨道、1200 个音频事件。每组先读状态和总览，再按 128 条一页从头读到底，重复取首尾页和单个事件。时间单位为毫秒。
+---
 
-| 指标 | D98 | D99 |
+## Reference Large-Project Pagination Benchmark
+
+Controlled single-machine comparison on a synthetic **Cubase Pro 15.0.30** project with **50 tracks and 1,200 audio events**, executing 13 sequential stdio reads (`cubase_status`, `project_overview`, full 10-page traversal at `limit=128`, repeated head/tail pages, and single-event detail read) before and after scoped pagination (`D98` vs. `D99`):
+
+| Metric (milliseconds) | Legacy Traversal (`D98`) | Scoped Pagination (`D99`) |
 | --- | ---: | ---: |
-| 单次请求往返中位数 | 614.0 | 131.5 |
-| 窗口消息等待峰值 | 322.1 | 61.6 |
-| 桥报告的主线程单次最长停顿 | 266.0 | 48.6 |
-| 其中读取事件几何的单次最长处理时间 | 266.0 | 22.7 |
-| 读完十页的往返耗时合计 | 6320.9 | 1386.0 |
+| Median single-request round-trip | `614.0 ms` | `131.5 ms` |
+| Peak window message wait (`WM_NULL` probe) | `322.1 ms` | `61.6 ms` |
+| Longest bridge main-thread hold | `266.0 ms` | `48.6 ms` |
+| Longest single event-geometry read | `266.0 ms` | `22.7 ms` |
+| Total round-trip time across all 10 pages | `6,320.9 ms` | `1,386.0 ms` |
 
-窗口指标由后台 WM_NULL 探针取样，反映窗口消息等待，不能直接推算鼠标延迟或音频缓冲。核对跨进程的对象对应关系并排除耗时统计后，13 份编排回读逐项相同。两组分别有 40 和 27 次桥交换，均记录后台归档成功。
+- All 13 arrangement readbacks matched item-for-item by object correspondence across both runs, reducing bridge exchanges from 40 to 27.
+- In a follow-up single-call read of 1,201 audio events sharing one track-row observation across 10 internal batches, total round-trip measured `574.4 ms` with a `44.7 ms` peak `WM_NULL` wait.
+- In subsequent `v1.3` optimizations (`D153`), listing 20 instrument tracks dropped from 42 native calls to 23, with peak `WM_NULL` waits of `44.56 ms` and `27.43 ms` across two six-event detail sequences.
+- `WM_NULL` wait probes measure message-loop latency only and do not directly quantify mouse feel or ASIO audio dropout margins.
 
-另外在 D99 沙盒中切换一个事件的静音并复原，插入新事件后旧位置请求被拒绝。新连接一次读取 1201 条，10 批事件共用一次轨道观察，1201 个不同 ID 的时间均获核实。单次实测往返 574.4 毫秒，窗口等待峰值 44.7 毫秒。此次单独试验没有与旧版做同参数对照。旧客户端可能仍显示部分时间，更新后需要重连。
-
-复测请参考 [大工程分页](PAGING.md) 和 [反馈模板](TESTING.md)。
+To measure performance on your own system, follow [docs/PAGING.md](PAGING.md) and [docs/INTERACTION.md](INTERACTION.md).

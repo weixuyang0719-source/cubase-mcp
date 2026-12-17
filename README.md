@@ -1,97 +1,333 @@
-# Cubase MCP · Windows 公开试测
+# Cubase MCP
 
-[中文试测指南](docs/TESTING.md) · [English quick start](docs/QUICKSTART.en.md) · [反馈一次实际操作 / Report a test](https://github.com/weixuyang0719-source/cubase-mcp/issues/new?template=field-test.md) · [使用说明与第三方材料](NOTICE.md)
+<p align="center">
+  <strong>Model Context Protocol (MCP) server for Steinberg Cubase Pro 15 on Windows</strong>
+</p>
 
-用自然语言让助手在 Cubase 里编辑 MIDI、调整自动化、改音色或导出分轨。你可以先在临时工程试一件小事，比如把一小节钢琴复制到下一段，看看延音踏板有没有一起过去。
+<p align="center">
+  <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-stdio-2563eb.svg" alt="Model Context Protocol"></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%20x64-0078d4.svg" alt="Platform: Windows x64">
+  <img src="https://img.shields.io/badge/Cubase-Pro%2015.0.30.287-e11d48.svg" alt="Cubase Pro 15.0.30.287">
+  <img src="https://img.shields.io/badge/Python-3.12%2B-3776ab.svg" alt="Python 3.12+">
+  <img src="https://img.shields.io/badge/Tools-81%20MCP%20Tools-16a34a.svg" alt="81 MCP Tools">
+  <a href="NOTICE.md"><img src="https://img.shields.io/badge/License-Source--Available%20(NOTICE.md)-475569.svg" alt="Source-Available"></a>
+</p>
 
-**先看版本**　宿主内原生桥只针对 Windows x64 的 Cubase Pro 15.0.30.287。它通过逆向分析得到的非公开接口与 Cubase 互操作，可能引起宿主异常或工程更改。请先备份，用可丢弃的空工程试测。其他版本可以先跑[离线示例](#第一步-离线试跑)。这是独立社区项目，与 Steinberg、Yamaha 无隶属关系，未获其背书。
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/TOOLS.md">Tool Reference</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="NOTICE.md">Legal Notice</a>
+</p>
 
-**想帮忙试试？** 选一件平时会做的事，先照自己的习惯做一次。告诉我们哪一步让你接手了鼠标、哪条提示不好懂，或者哪项在你的机器上一次就成功。中英文都欢迎。Issues 公开可见，发帖前请移除个人信息和未授权内容。
+---
 
-**试测请使用 `main`**。历史标签 `v1.3.0` 和 `v1.3.1` 保留了当时的私人试测说明。主分支在 1.3.1 后加入[无轨道 Init](docs/SYNTH.md)，需要本机已安装的插件和配套的离线宿主，无需为此更新 Cubase 原生桥。
+**Cubase MCP** connects MCP-compatible AI clients — including **Claude Desktop**, **Cursor**, **OpenAI Codex**, **Claude Code**, **Windsurf**, and custom stdio agents — directly to **Steinberg Cubase Pro 15** on Windows.
 
-本仓库包含 Python stdio 服务、Cubase 进程内的 C++ 桥和可选的音频监听扩展。监听默认关闭。
+Instead of relying on brittle virtual MIDI wrappers or blind UI clicking, Cubase MCP combines a typed Python MCP stdio server with an in-process C++ native bridge (`CodexMultiBridge.dll`), exposing **81 structured tools**, **8 live MCP resources**, and **6 workflow prompts** for end-to-end music production: MIDI composition, arrangement, mixer & routing, automation, VST/Kontakt/synth patch editing, and verified multi-channel audio export.
 
-本次新增用法见 [精简 MIDI 回执、FX 轨道颜色与倍率](docs/STDIO-CLIENT.md) 和 [按面板单位设置包络](docs/SYNTH.md)。FX 轨道颜色需要同步构建本版的原生桥。
+> [!IMPORTANT]
+> **Target Environment & Safety**
+> - The in-process native bridge targets **Windows x64** and **Steinberg Cubase Pro 15.0.30 (`Cubase15.exe` file version `15.0.30.287`)** strictly verified by SHA-256 fingerprint (`scripts/check_host.py`).
+> - It interoperates with Cubase via reverse-engineered, undocumented interfaces. Back up your projects and test on disposable projects first.
+> - **No Cubase required for offline workflows:** schema inspection, Standard MIDI File (SMF) tools, structured synth preset editing, and the full Python unit test suite run completely offline.
+> - Independent community project — not affiliated with or endorsed by Steinberg Media Technologies GmbH or Yamaha Corporation. Source-available only; see [NOTICE.md](NOTICE.md).
 
-| 想做什么 | 从哪里开始 |
-| --- | --- |
-| 先看实现思路和工具覆盖 | [架构与取舍](docs/ARCHITECTURE.md) · [工具清单](docs/TOOLS.md) · [接口 JSON](docs/tools.full.json) |
-| 没安装 Cubase，先跑离线用例 | [第一步](#第一步-离线试跑) |
-| 有相同版本，想验证实机 | [第二步](#第二步-核对宿主与构建) · [试测步骤和反馈模板](docs/TESTING.md) |
-| 研究实时音频回听 | [可选监听扩展](extensions/codex-listen/README.md) |
+---
 
-## 1.3.1 从哪里开始
+## Features
 
-1. **想试试印象里最难改的音色**，可以先运行下方 `scripts/synth_roundtrip.py`。它会生成一个临时 Vital 文件，通过 `synth_patch` 把 Release 调到 85 ms，另存并读回。然后按[音色编辑示例](docs/SYNTH.md)换成自己的预设。需要用真实插件离线试听时，再构建[可选合成器宿主](extensions/synth-host/README.md)。
-2. **想测 Kontakt 8**，在测试工程中选择机架，用 `kontakt_rack` 读取槽位、控制来源，再试分层加载或路由。[1.3.1 试测清单](docs/UPGRADE-1.3.md)列出了调用和环境要求。
-3. **想测大工程协作**，按[大工程对照指南](docs/PAGING.md)读取音频事件，在两次读取之间改一次静音或换一次乐器。请分开记录等待回执的时间、拖动时最长的停顿和播放有没有断音。
+- **Full MCP Primitive Support**: Exposes **81 tools** (`core` 49 / `full` 81 / `maintenance` 84 profiles), **8 `cubase://` resources**, and **6 workflow prompts** with MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`).
+- **MIDI & Arrangement Editing**: Create, edit, transform, duplicate, and glue MIDI parts with sub-tick precision; edit notes, CC, pitch bend, aftertouch, Note Expression, Expression Maps, tempo, time signatures, and markers using musical coordinates (`2:1`, `1/8T`, `sci:D4` or Cubase `C3=60`).
+- **Mixer, Routing & Automation**: Control faders, pan, mute, solo, Channel Strip slots, audio/MIDI routing, FX sends (`1–8`), sidechains, live channel/LUFS metering, and point/curve automation.
+- **Plugins, Synth Patching & Kontakt 8**: Search, load, reorder, and automate VST plugins; inspect, diff, edit, and audition presets for **Serum 2**, **Vital**, **Phase Plant**, **Spire**, and **NEXUS** (including track-free `init` patching); inspect and route **Kontakt 8** multi-racks, slots, and snapshots.
+- **Headless Export & Write Safety**: Run multi-channel stem mixdowns and Render in Place with WAV integrity verification; protect sessions with project-ID pinning, target-identity checks, durable write recovery journals, and compact batch receipts (`receipt="ids"` / `"summary"`).
+- **Optional Extensions (Off by Default)**:
+  - **Offline VST3 Synth Host** (`extensions/synth-host`): Isolated VST3 reload verification, Init patch creation, and loudness-matched A/B audio auditioning without opening Cubase.
+  - **Real-Time Audio Feedback** (`extensions/codex-listen`): Opt-in VST3 audio tap for capturing phrases and loudness-matched A/B comparisons from live Cubase buses.
 
-从旧版升级请先看[更新和回退](docs/UPGRADE-1.3.md)。普通入口继续默认关闭监听。仅查看代码、枚举工具或跑离线用例时，原有 Cubase 和桥可以保持原样。
+---
 
-## 支持范围
+## Architecture
 
-目标是 **Windows x64、Cubase Pro 15.0.30，Cubase15.exe 文件版本 15.0.30.287**。本桥依赖这一构建的内部对象布局与宿主行为。即使市场版本相同，文件指纹也可能不同。其他构建及 Cubase 16 可以先参考工具契约和离线测试，不能据此推定原生兼容。请使用自己的合法安装。
+```text
+┌─────────────────────────────────────────────────────────────┐
+│  MCP Client (Claude Desktop / Cursor / Codex / Claude Code) │
+└──────────────────────────────┬──────────────────────────────┘
+                               │ MCP over stdio (JSON-RPC)
+┌──────────────────────────────▼──────────────────────────────┐
+│  cubase-mcp (Python MCP Server)                             │
+│  • 81 Tools (core / full / maintenance) · 8 Resources · 6 Prompts
+│  • Facade, musical-time planner, identity & safety guards   │
+│  • Offline MIDI / SMF & synth preset engines                │
+└───────────┬──────────────────────────────────┬──────────────┘
+            │ Local per-user mailbox           │ Optional sidecars (opt-in)
+            │ (%LOCALAPPDATA%\Cubase MCP\...)  │
+┌───────────▼────────────────────────┐  ┌──────▼──────────────────────────┐
+│  Cubase Pro 15.0.30.287 (Win x64)  │  │  • synth-host (PatchDesk/Wire)  │
+│  • CodexMultiBridge.dll (C++)      │  │  • codex-listen (CubaseListen)  │
+│  • Scoped project/mixer/MIDI ops   │  └─────────────────────────────────┘
+└────────────────────────────────────┘
+```
 
-原生桥构建标识为 `580fc50bdfcf5aca`。通信邮箱、空白模板、素材库和辅助程序使用试测者本机的配置。详见[验收范围](docs/VALIDATION.md)。
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full request lifecycle, thread-yielding design, and concurrency boundaries.
 
-## 第一步 离线试跑
+---
 
-在仓库根目录打开 PowerShell。下例使用 64 位 Python 3.14，固定了参考环境的直接依赖版本。普通使用也可以按 `pyproject.toml` 声明的范围安装。
+## Prerequisites
+
+### Offline Workflows & MCP Server
+- **OS**: Windows 10 / 11 (64-bit)
+- **Python**: 64-bit Python **3.12+** (reference dependency lock tested on Python 3.14)
+
+### Live Cubase Control (Native Bridge)
+- **DAW**: Licensed **Steinberg Cubase Pro 15.0.30** (`Cubase15.exe` `15.0.30.287`)
+- **Build Tools**: Visual Studio with **Desktop development with C++** (MSVC x64) and **Windows SDK**
+- **Source-only repository**: No prebuilt binaries, DAW files, vendor SDKs, plugins, presets, or samples are distributed. You build the native bridge locally from source.
+
+---
+
+## Quick Start
+
+### 1. Install the MCP Server
+
+Clone the repository and install `cubase-mcp` into a virtual environment:
 
 ```powershell
+git clone https://github.com/XDSK-Phase/cubase-mcp.git
+cd cubase-mcp
+
 py -3.14 -m venv .venv
 $python = ".\.venv\Scripts\python.exe"
 & $python -m pip install -c constraints-tested.txt .
-& $python -B -m unittest discover -s tests -v
-& $python scripts/catalog.py --profile full
-& $python scripts/catalog.py --tool part_duplicate
-& $python scripts/synth_roundtrip.py
-& $python scripts/midi_roundtrip.py
 ```
 
-最后一条会生成一个带变速、两条乐器轨和延音踏板的临时 MIDI 文件，让 MCP 依次检查、拆分、合并，再独立核对事件。看到 `PASS` 就完成了第一轮功能测试，材料会随临时目录一起清理。
+> Using Python 3.12 or 3.13? You can install with `& $python -m pip install .` to resolve dependencies within the `pyproject.toml` version bounds.
 
-工具枚举在临时目录启动真正的 stdio 服务，只做初始化和 `tools/list`。三个配置依次为 `core` 49 项、`full` 81 项、`maintenance` 84 项。建议首轮使用 full。要导出接口供另一套程序对接，可以运行以下命令，新文件会落在本地。
+### 2. Verify Offline (Optional — No Cubase Required)
+
+Validate the stdio MCP contract, unit tests, and offline MIDI / synth preset pipelines before touching Cubase:
 
 ```powershell
-& $python scripts/catalog.py --profile full --json tools.local.json
+& $python -B -m unittest discover -s tests -v
+& $python scripts/catalog.py --profile full
+& $python scripts/midi_roundtrip.py
+& $python scripts/synth_roundtrip.py
 ```
 
-## 第二步 核对宿主与构建
+- `catalog.py` starts a real stdio server in a temporary directory and runs `initialize` + `tools/list`.
+- `midi_roundtrip.py` creates a multi-track Standard MIDI File with tempo changes and sustain pedals, inspects/splits/merges it through MCP tools, and verifies exact event readback.
+- `synth_roundtrip.py` generates a temporary Vital preset, adjusts `env_1_release` to `85ms` via `synth_patch`, saves, and verifies round-trip readback.
+
+### 3. Verify Cubase Build & Install the Native Bridge
+
+Check that your installed `Cubase15.exe` matches the verified binary fingerprint:
 
 ```powershell
 & $python scripts/check_host.py
+# Or specify a custom install path:
+# & $python scripts/check_host.py --exe "D:\Steinberg\Cubase 15\Cubase15.exe"
 ```
 
-使用非默认程序目录时通过 `--exe` 指向本机 Cubase15.exe。该脚本仅计算文件指纹。若不匹配，请保留结果并停止原生安装。**不要改掉版本判断再加载。**
+If the SHA-256 matches `15.0.30.287`:
+1. Build the bridge in an **x64 Native Tools Command Prompt for Visual Studio** (see [native/README.md](native/README.md)):
+   ```bat
+   python native\build.py
+   ```
+2. Install the locally built DLL into Steinberg Shared Components (see [native/INSTALL.md](native/INSTALL.md) for pre-install checks and clean rollback):
+   ```powershell
+   # Standard user: create mailbox & run preflight check
+   New-Item -ItemType Directory -Path "$env:LOCALAPPDATA\Cubase MCP\cubase-internals" -Force | Out-Null
+   .\native\install.ps1 -Action Check
 
-确认匹配后，阅读 [原生桥构建、安装与回退](native/README.md)。请使用本机编译的桥，并保留本次构建的清单。先完成离线构建和检查，安装或卸载前正常退出 Cubase。此仓库没有附带预编译 DLL、Cubase 程序、厂商 SDK、用户工程、音色、采样或媒体索引。
+   # Elevated 64-bit PowerShell (with Cubase/Nuendo closed):
+   .\native\install.ps1 -Action Install
+   ```
+3. Launch Cubase (staying at the Hub is fine) and verify connectivity:
+   ```powershell
+   & $python scripts/connection.py --host
+   ```
+   Confirm `connected: true`, `build_id` matches your `native/build/build.json` (`580fc50bdfcf5aca` for `v1.3.1`), and `pending_receipts: 0`.
 
-## 第三步 接入客户端
+> [!WARNING]
+> If `check_host.py` reports an unmatched SHA-256, **do not bypass the check or install the bridge**. Stick to offline tools and open an issue with your Cubase build version.
 
-在测试者自己的虚拟环境中生成配置。命令只打印到控制台，不会写入用户配置。复制所需的一种格式即可。若已有同名服务，避免同时运行两套控制同一宿主。
+---
+
+## MCP Client Configuration
+
+You can auto-generate a ready-to-paste config using your active virtual environment (prints to stdout only, never modifies your files):
 
 ```powershell
-& $python scripts/config.py
-& $python scripts/config.py --format json
+& $python scripts/config.py --format json   # Claude Desktop, Cursor, Windsurf, VS Code
+& $python scripts/config.py --format toml   # OpenAI Codex
 ```
 
-- 默认通信目录是 `%LOCALAPPDATA%\Cubase MCP\cubase-internals`。桥与客户端要使用同一个 Windows 账户、同一个目录。不要把通信目录放入同步盘或共享盘。
-- 只有需要搜索个人素材时才为生成器加 `--media-root` 或 `--sound-root`。可以重复指定。生成的配置含本机路径，请留在本地。
-- 安装后启动 Cubase，停留在空 Hub，任选一种方式做首次检查。可在 MCP 客户端调用 `cubase_status`，或运行下方命令。它只向已安装的桥请求一次状态，输出中不列工程名和路径。
+### Claude Desktop / Cursor / Windsurf / VS Code (`mcpServers` JSON)
+
+Add the following to your client's MCP configuration file (e.g. `%APPDATA%\Claude\claude_desktop_config.json`, `.cursor/mcp.json`, or `.vscode/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "cubase": {
+      "command": "C:\\path\\to\\cubase-mcp\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-I",
+        "-m",
+        "cubase_mcp",
+        "--profile",
+        "full",
+        "--mailbox",
+        "C:\\Users\\<you>\\AppData\\Local\\Cubase MCP\\cubase-internals"
+      ]
+    }
+  }
+}
+```
+
+### OpenAI Codex (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.cubase]
+command = "C:\\path\\to\\cubase-mcp\\.venv\\Scripts\\python.exe"
+args = ["-I", "-m", "cubase_mcp", "--profile", "full", "--mailbox", "C:\\Users\\<you>\\AppData\\Local\\Cubase MCP\\cubase-internals"]
+startup_timeout_sec = 60
+tool_timeout_sec = 300
+```
+
+### Claude Code
 
 ```powershell
-& $python scripts/connection.py --host
+claude mcp add cubase -- "C:\path\to\cubase-mcp\.venv\Scripts\python.exe" -I -m cubase_mcp --profile full
 ```
 
-先检查 `connected`、构建 ID 和挂起回执。按 [试测指南](docs/TESTING.md) 在空 Hub 试用 `project_create(name="FirstStudy", bpm=90)`。有空白模板时优先走本地副本。首次使用没有模板时，客户端会尝试从空闲 Hub 的工程页创建空白工程。该路径需要可见的窗口、UI 桥以及中文或英文 Windows OCR，后台专用模式下停用。如果 Cubase 使用默认媒体目录，回执会注明另存 CPR 后媒体目录仍由宿主决定。
+> Do not run two active MCP server instances against the same Cubase session simultaneously.
 
-也可用 Cubase 将空工程普通另存为 `%LOCALAPPDATA%\Cubase MCP\templates\empty.cpr`，或设置 `CUBASE_MCP_EMPTY_TEMPLATE`，或显式传 `template_path`。不会自动选择其他工程代替空白模板。独立脚本可使用[连续调用示例](docs/STDIO-CLIENT.md)，一次握手连续处理建轨、MIDI、发送及保存。
+### CLI Options & Environment Variables
 
-## 使用约定
+| Option / Variable | Default | Description |
+| --- | --- | --- |
+| `--profile` | `full` | Tool exposure tier: `core` (49 tools), `full` (81 tools), or `maintenance` (84 tools) |
+| `--mailbox` / `CUBASE_BRIDGE_ROOT` | `%LOCALAPPDATA%\Cubase MCP\cubase-internals` | Local bridge mailbox directory (must match the Windows account running Cubase; avoid synced/network drives) |
+| `--timeout` | `6.0` | Per-request timeout in seconds for native bridge responses |
+| `--media-root` | *(none)* | Authorized local WAV sample folder (repeatable) |
+| `--sound-root` / `CUBASE_MCP_SOUND_ROOTS` | Standard VST3 Presets | Additional preset/sound library roots for `media_search` and `instrument_preset_load` (repeatable) |
+| `--state-dir` | Local default | Directory for the SQLite durable write recovery journal |
+| `--project-id` | *(none)* | Pin host tools to a single verified project session ID from `project_overview` |
+| `--project-output-root` | *(none)* | Authorized folder for `project_save` copies |
+| `--cubase-exe` / `CUBASE_EXE_PATH` | Auto-discovered | Explicit path to `Cubase15.exe` for `cubase_launch` |
+| `--background-only` | `false` | Disable window-opening operations (`plugin_load`, `audio_import`, legacy Save As) |
+| `CUBASE_MCP_EMPTY_TEMPLATE` | `%LOCALAPPDATA%\Cubase MCP\templates\empty.cpr` | Blank `.cpr` template used by `project_create` |
+| `CUBASE_MCP_SYNTH_HOST` | *(unset)* | Path to locally built `host.json` to enable offline VST3 auditioning & Init patching |
 
-- MCP 服务拥有实际的工程编辑、插件控制和文件导出能力。只连接可信的本地客户端。浏览接口时不必启动宿主或启用监听。
-- 先从 `project_overview` 取得当前 ID，再进行编辑。用户切换工程后重新读取。调用超时或结果未知时，先查状态和实际对象，避免重复创建或重复加载。
-- 素材、工程和音频默认留在测试者电脑。连接模型或启用音频、截图工具后，内容可能随工具回执发送给所用客户端和模型服务。只在有权使用的测试材料上操作。
-- 请用[试测反馈模板](https://github.com/weixuyang0719-source/cubase-mcp/issues/new?template=field-test.md)记录最少步骤和脱敏结果。请勿公开配置、绝对路径、完整日志、工程、商业预设或音频。
+---
+
+## MCP Surface Overview
+
+### Tool Profiles
+
+| Profile | Tools | Recommended Use |
+| --- | ---: | --- |
+| `core` | 49 | Context-efficient daily composition, mixing, plugins, automation, and export |
+| `full` *(default)* | 81 | Complete production surface including synth patching, Kontakt 8, Note Expression, MIDI lanes, and SMF I/O |
+| `maintenance` | 84 | Adds `cubase_ui`, `cubase_window_capture`, and `cubase_command` for UI fallbacks and diagnostics |
+
+### Tool Categories
+
+| Domain | Representative Tools | Count |
+| --- | --- | ---: |
+| **Project & Session** | `cubase_status`, `cubase_launch`, `project_create`, `project_overview`, `arrangement_read`, `project_save`, `project_switch`, `undo_edit` | 11 |
+| **Transport & Tempo** | `transport_read`, `transport_control`, `tempo_edit`, `time_signature_edit`, `markers_edit` | 5 |
+| **Tracks, Parts & Audio** | `tracks_create`, `track_organize`, `track_preset`, `part_create`, `part_duplicate`, `parts_glue`, `audio_event_read`, `audio_event_edit` | 16 |
+| **MIDI & Expression** | `midi_read_notes`, `midi_add_notes`, `midi_compose`, `midi_transform_notes`, `midi_add_controls`, `note_expression_edit`, `expression_map`, `smf_file_exchange` | 18 |
+| **Mixer, Routing & Automation** | `mixer_read`, `mixer_meters_read`, `mixer_edit`, `routing_set`, `mixer_send_edit`, `sidechain_connect`, `channel_strip_edit`, `automation_edit` | 14 |
+| **Plugins, Synths & Kontakt** | `plugins_search`, `plugin_load`, `plugin_parameters_read`, `plugin_parameters_set`, `instrument_preset_load`, `synth_patch`, `kontakt_rack` | 10 |
+| **Media, Export & Batch** | `media_search`, `mediabay_cache_search`, `audio_import`, `audio_export_render`, `wav_export_verify`, `cubase_batch` | 7 |
+| **Maintenance (`maintenance` profile)** | `cubase_ui`, `cubase_window_capture`, `cubase_command` | 3 |
+
+Inspect all 81 `full` schemas offline in [docs/tools.full.json](docs/tools.full.json) or read the categorized index in [docs/TOOLS.md](docs/TOOLS.md).
+
+### MCP Resources (8)
+
+| URI | Description |
+| --- | --- |
+| `cubase://status` | Bridge connection, PID, loaded `build_id`, capabilities, and active project |
+| `cubase://project/overview` | Project snapshot: tempo, meter, transport, tracks, channels, inserts, and selection |
+| `cubase://project/mixer` | Current mixer faders, pan, mute, solo, and automation states |
+| `cubase://project/arrangement` | Paginated timeline of MIDI parts and audio events with musical positions |
+| `cubase://part/{part}/notes` | Notes inside a specific MIDI part (by ID or unique name) |
+| `cubase://channel/{channel}/strip` | Cubase Channel Strip slots (`0..5`) and key parameters for a channel |
+| `cubase://capabilities` | Live bridge build ID and unlocked native capability flags |
+| `cubase://guide/quickstart` | Agent workflow playbook (coordinates, `C3=60` pitch rule, safe editing loop) |
+
+### MCP Prompts (6)
+
+| Prompt | Workflow |
+| --- | --- |
+| `compose_midi_part` | Inspect project, create/select a MIDI part, write expressive notes + CC, verify readback |
+| `arrange_chord_progression` | Arrange coordinated multi-track progressions (chords, bass, pad/arp, drums) via `midi_compose` |
+| `inspect_and_revise` | Audit an existing MIDI part, fix pitches/timing, remove clutter, and refine dynamics |
+| `mix_and_automate` | Balance channels, insert plugins, configure FX sends/sidechains, and write automation |
+| `master_loudness_check` | Sample live channel peaks and master LUFS/True Peak and iterate toward a target profile |
+| `export_and_verify_master` | Run headless mixdown or Render in Place, verify WAV RIFF/SHA integrity, and save a backup |
+
+---
+
+## Example Prompts
+
+Once connected to your MCP client, try prompts like:
+
+- *"Check `cubase_status`, create a new 90 BPM project named `FirstStudy`, add a MIDI track called `Piano`, and write a 4-bar chord progression with sustain pedal (CC64)."*
+- *"Duplicate the `Piano` part from bar 2 to bar 6 including all CC64 sustain events, then read both parts back to verify nothing was dropped."*
+- *"Automate Send 3 on channel `Room Dry` from `-26 dB` at bar 2:1 up to `-8 dB` at bar 3:1, and color the FX return track using palette index 12."*
+- *"Start a new Serum 2 patch from Init, set ENV 1 Release to `85ms` and Sustain to `-19 dB`, save the preset, and render a loudness-matched A/B audition against Init."*
+- *"Inspect the Kontakt 8 rack on the currently selected track, list all loaded slots and snapshots, and show its MIDI routing."*
+- *"Export separate 24-bit WAV stems for `Kick` and `Snare` from bar 1:1 to bar 9:1 and verify the output files."*
+
+---
+
+## Optional Extensions
+
+Both extensions are **disabled by default** and require you to build them locally using your own copy of the [Steinberg VST 3 SDK](https://github.com/steinbergmedia/vst3sdk):
+
+- **[Offline VST3 Synth Host](extensions/synth-host/README.md)** (`PatchDesk.exe`, `Wire.exe`, `NexusGraph.exe`) — Enables isolated VST3 `init` patch creation, plugin reload verification, parameter display queries, and loudness-matched offline audio auditioning via `synth_patch` without running Cubase.
+- **[Real-Time Audio Feedback — Cubase Listen](extensions/codex-listen/README.md)** (`CubaseListen.vst3`) — Opt-in VST3 audio tap and dedicated MCP entrypoint (`codex_listen.py`) for capturing live bus audio phrases and A/B loudness-matched comparisons.
+
+---
+
+## Documentation
+
+| Guide | Contents |
+| --- | --- |
+| [docs/TOOLS.md](docs/TOOLS.md) | Complete index of all 84 tools, 8 resources, and 6 prompts |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Request lifecycle, three-layer design, and concurrency model |
+| [docs/STDIO-CLIENT.md](docs/STDIO-CLIENT.md) | Programmatic Python stdio client (`scripts/client.py`), JSON batch jobs, musical input syntax, and compact receipts |
+| [docs/SYNTH.md](docs/SYNTH.md) | Synth preset workflows (`synth_patch`) for Serum 2, Vital, Phase Plant, Spire, and NEXUS |
+| [docs/PAGING.md](docs/PAGING.md) | Scoped pagination (`arrangement_read`) and bridge capability flags for large projects |
+| [docs/INTERACTION.md](docs/INTERACTION.md) | Multi-channel stem mixdown and large-project UI responsiveness |
+| [docs/TESTING.md](docs/TESTING.md) | Offline unit tests, live verification scenarios, and sanitized issue reporting |
+| [docs/UPGRADE-1.3.md](docs/UPGRADE-1.3.md) | v1.3.x release notes, Kontakt 8 guide, and upgrade/rollback procedures |
+| [docs/VALIDATION.md](docs/VALIDATION.md) | Verification matrix and reference latency benchmarks |
+| [native/README.md](native/README.md) | Building and verifying the Windows x64 native bridge (`CodexMultiBridge.dll`) |
+| [native/INSTALL.md](native/INSTALL.md) | Installing, smoke-testing, upgrading, and cleanly removing the native bridge |
+
+---
+
+## Security & Operational Safety
+
+- **Local-only trust boundary**: Cubase MCP can edit projects, load plugins, and write exported files. Connect only trusted local MCP clients and run Cubase and the MCP server under the same Windows user account.
+- **Keep mailbox & logs private**: Never store the mailbox directory (`%LOCALAPPDATA%\Cubase MCP\cubase-internals`) on cloud-synced or shared folders, and never upload configs, absolute paths, raw logs, projects, commercial presets, or audio to public issues.
+- **Model data awareness**: Project metadata, and (when explicitly enabled) screenshots or audio snippets, may be sent to your configured LLM provider through your MCP client. Operate only on material you are authorized to share.
+- **Read-before-retry**: Always obtain live IDs from `project_overview` / `arrangement_read` and refresh after switching projects. If a write times out or returns `result_unknown`, inspect current state before retrying.
+
+---
+
+## Contributing & Feedback
+
+Bug reports and workflow feedback are welcome in English or Chinese via [GitHub Issues](https://github.com/XDSK-Phase/cubase-mcp/issues/new/choose). Please omit personal paths, credentials, raw logs, projects, commercial presets, and copyrighted audio from public posts.
+
+---
+
+## Legal Notice & Licensing
+
+This repository is **source-available** for review and local use; **no general open-source license is granted** for the project as a whole. Cubase and VST are trademarks of Steinberg Media Technologies GmbH. This project is independently developed and is not affiliated with or endorsed by Steinberg, Yamaha, or any referenced plug-in vendor.
+
+Read [NOTICE.md](NOTICE.md) in full before building or installing.

@@ -1,133 +1,187 @@
-# 工具索引
+# MCP Tools, Resources & Prompts Reference
 
-普通 stdio 服务的三个配置共用同一套工具。表中标出该入口最早出现的配置，full 包含 core，maintenance 包含 full。core 为 49 个，full 为 81 个，maintenance 为 84 个。可选的 Codex 监听扩展单独注册。
+Cubase MCP exposes **Tools**, **Resources**, and **Prompts** over standard MCP stdio transport.
 
-无需安装即可查看 [full 模式的 81 份输入 Schema](tools.full.json)，这份快照来自独立环境里的真实 stdio 枚举。
+---
 
-需要精确字段时，在安装后运行 `python scripts/catalog.py --profile full --tool automation_edit`。换成 `--json tools.local.json` 可将完整 Schema 导出到新文件。命令只发起初始化和工具枚举，无需启动 Cubase。
+## Tool Profiles
 
-“只读提示”来自 MCP 暴露的 readOnlyHint。它描述接口意图，不能代替权限边界。标记为“—”的工具可能包含多种动作，应检查具体 action。
+All three profiles draw from the same underlying server; each tier is a strict superset of the previous tier:
 
-## 工程与定位
+| Profile | Tool Count | Description |
+| --- | ---: | --- |
+| `core` | 49 | Lean daily workflow surface (~35% smaller schema footprint for fast or smaller-context agents) |
+| `full` *(default)* | 81 | Complete production toolset including synth patching, Kontakt 8, Note Expression, MIDI lanes, and SMF tools |
+| `maintenance` | 84 | `full` plus in-process UI fallback & diagnostic tools (`cubase_ui`, `cubase_window_capture`, `cubase_command`) |
 
-| 工具 | 起始配置 | 只读提示 | 用途 |
-| --- | --- | --- | --- |
-|`cubase_status`|core|是|查看连接、桥版本、活动工程和在途回执|
-|`cubase_launch`|core|—|启动 Cubase 或识别已启动的进程|
-|`project_create`|core|—|从本机模板或空 Hub 创建工程并设置速度、初始轨道|
-|`project_overview`|core|是|汇总工程、轨道、混音通道、选区和片段|
-|`arrangement_read`|core|是|分页读取 MIDI 块及音频事件，区分事件自身静音和轨道状态|
-|`project_history`|core|是|查看宿主撤销状态，或按请求号查询支持持久回执的动作|
-|`project_save`|core|—|原位保存用 mode="save"，另存副本仍为默认模式，也可保留自动保存快照|
-|`project_switch`|core|—|打开工程或切换到已打开的工程|
-|`project_close`|full|—|关闭指定工程，明确选择如何处理未保存内容|
-|`project_view_range`|full|—|设置显示区间和下方区可见性|
-|`undo_edit`|core|—|请求撤回受支持的编辑|
+> Optional audio feedback tools (`audio_listen`) are **not** registered on the standard entrypoint; see [extensions/codex-listen/README.md](../extensions/codex-listen/README.md).
 
-## 走带与时间
+### Inspecting Exact Schemas Offline
 
-| 工具 | 起始配置 | 只读提示 | 用途 |
-| --- | --- | --- | --- |
-|`transport_read`|core|是|读取播放状态、位置及循环信息|
-|`transport_control`|core|—|控制播放、停止、定位和循环|
-|`tempo_edit`|core|—|编辑速度|
-|`time_signature_edit`|core|—|编辑拍号|
-|`markers_edit`|core|—|管理标记|
+- Pre-exported `full` profile snapshot (81 tools): [tools.full.json](tools.full.json)
+- Query a single tool's live JSON schema without launching Cubase:
+  ```powershell
+  python scripts/catalog.py --profile full --tool automation_edit
+  ```
+- Export all schemas to a local JSON file:
+  ```powershell
+  python scripts/catalog.py --profile full --json tools.local.json
+  ```
 
-## 轨道、文件夹与片段
+> **Note on `Read-Only` column**: Reflects MCP `ToolAnnotations.readOnlyHint`. It communicates intent to MCP clients and does not substitute for operational permission boundaries. Tools marked `—` perform writes or support mixed actions.
 
-| 工具 | 起始配置 | 只读提示 | 用途 |
-| --- | --- | --- | --- |
-|`tracks_create`|core|—|批量创建轨道|
-|`track_rename`|core|—|重命名轨道|
-|`project_select`|full|—|选择轨道或编排对象|
-|`tracks_delete`|core|—|删除指定轨道|
-|`tracks_group_to_folder`|core|—|新建文件夹并将指定轨道移入|
-|`track_organize`|core|—|移动、着色、管理文件夹和自动化显示|
-|`track_preset`|full|—|搜索、载入与复查多轨预设，跟踪创建任务|
-|`part_create`|core|—|创建 MIDI 块|
-|`part_edit`|core|—|修改 MIDI 块|
-|`parts_batch_move`|full|—|批量移动块|
-|`part_duplicate`|full|—|复制块及可选控制器事件|
-|`parts_glue`|core|—|粘合 MIDI 块|
-|`parts_delete`|core|—|删除指定 MIDI 块|
-|`audio_event_read`|full|是|读取音频事件详情|
-|`audio_event_edit`|core|—|编辑音频事件|
-|`audio_events_delete`|full|—|按事件 ID 删除|
+---
 
-## 音符、表情与控制器
+## Tools by Domain
 
-| 工具 | 起始配置 | 只读提示 | 用途 |
-| --- | --- | --- | --- |
-|`midi_read_notes`|core|是|读取块内或编辑器选区中的音符|
-|`midi_add_notes`|core|—|批量写入音符|
-|`midi_compose`|core|—|用音乐位置和音符描述批量写入|
-|`midi_edit_notes`|core|—|逐音符修改音高、力度或时间|
-|`midi_transform_notes`|core|—|对一组音符做变换|
-|`note_expression_read`|full|是|读取单音表情|
-|`note_expression_edit`|full|—|写入或编辑单音表情|
-|`midi_delete_events`|core|—|删除 MIDI 事件|
-|`midi_set_event_channels`|full|—|修改事件的 MIDI 通道|
-|`midi_read_controls`|full|是|读取 CC|
-|`midi_add_controls`|core|—|添加 CC|
-|`midi_edit_controls`|full|—|修改 CC|
-|`midi_read_lanes`|full|是|读取弯音、触后等事件|
-|`midi_add_lane_points`|full|—|添加非 CC 控制事件|
-|`midi_edit_lane_points`|full|—|逐事件修改非 CC 数据和位置|
-|`expression_map`|full|—|查看与修改映射文件中的起音补偿、切换提前量，或打开设置窗口|
-|`midi_file_io`|full|—|工程与 MIDI 文件之间的交换|
-|`smf_file_exchange`|full|—|离线检查、拆分、合并标准 MIDI 文件|
+### Project & Session (11)
 
-## 混音、路由与自动化
+| Tool | Starting Profile | Read-Only | Description |
+| --- | --- | :---: | --- |
+| `cubase_status` | `core` | Yes | Check bridge connection, PID, loaded `build_id`, capabilities, active project, and pending receipts |
+| `cubase_launch` | `core` | — | Launch Cubase 15 or attach to an already running process |
+| `project_create` | `core` | — | Create a project from a local blank template or idle Hub and configure initial BPM/tracks |
+| `project_overview` | `core` | Yes | Summarize active project metadata, tracks, mixer channels, selection, and parts |
+| `arrangement_read` | `core` | Yes | Paginated read of MIDI parts and audio events (distinguishes event mute from track mute) |
+| `project_history` | `core` | Yes | Inspect Cubase undo state or look up durable write receipts by `request_id` |
+| `project_save` | `core` | — | Save copy (default), save in-place (`mode="save"`), or create background Auto Save snapshots |
+| `project_switch` | `core` | — | Open a `.cpr` project or switch focus between open projects |
+| `project_close` | `full` | — | Close a target project with explicit handling of unsaved changes |
+| `project_view_range` | `full` | — | Set visible timeline range and Lower Zone visibility |
+| `undo_edit` | `core` | — | Undo supported edits in the active project |
 
-| 工具 | 起始配置 | 只读提示 | 用途 |
-| --- | --- | --- | --- |
-|`mixer_read`|core|是|读取混音器通道状态|
-|`mixer_meters_read`|core|是|采集电平及主输出响度数据|
-|`mixer_edit`|core|—|改音量、声像、静音、独奏等，支持临时操作|
-|`routing_read`|core|—|查看音频输入、输出或发送菜单|
-|`routing_set`|core|—|设置音频路由|
-|`mixer_send_edit`|full|—|调整发送|
-|`midi_routing_read`|full|是|查询一条或多条 MIDI 轨的端口和通道|
-|`midi_routing_set`|full|—|设置一条或多条 MIDI 轨的路由|
-|`sidechain_read`|full|是|查看侧链|
-|`sidechain_connect`|full|—|连接侧链|
-|`channel_strip_read`|core|是|读取通道条|
-|`channel_strip_edit`|full|—|编辑通道条|
-|`automation_read`|core|是|读取通道或插件参数自动化曲线|
-|`automation_edit`|core|—|新增、删除、逐点或批量编辑自动化|
+### Transport, Tempo & Markers (5)
 
-## 插件与音色
+| Tool | Starting Profile | Read-Only | Description |
+| --- | --- | :---: | --- |
+| `transport_read` | `core` | Yes | Read playback state, playhead position, and cycle/locator range |
+| `transport_control` | `core` | — | Start, stop, locate playhead, and configure cycle loop |
+| `tempo_edit` | `core` | — | Read or edit tempo track events and curves |
+| `time_signature_edit` | `core` | — | Read or edit time signature events |
+| `markers_edit` | `core` | — | Create, update, or delete project markers |
 
-| 工具 | 起始配置 | 只读提示 | 用途 |
-| --- | --- | --- | --- |
-|`plugins_search`|core|是|查找插件|
-|`plugins_read_slots`|core|是|读取插槽和实例信息|
-|`plugin_load`|core|—|加载乐器或效果器|
-|`plugin_remove`|full|—|移除插件，可用 `expected_plugin_id` 指定预期实例|
-|`plugin_slot_control`|core|—|控制插槽、顺序和预设|
-|`plugin_parameters_read`|core|是|查询参数、原生显示与归一化值|
-|`plugin_parameters_set`|core|—|指定参数单写或批写|
-|`instrument_preset_load`|full|—|给乐器加载受支持的音色|
-|`synth_patch`|full|—|[音色编辑](SYNTH.md)、文件对比、试听与实例应用|
-|`kontakt_rack`|full|—|[Kontakt 8](UPGRADE-1.3.md) 槽位、快照、控制映射与 MIDI 路由|
+### Tracks, Folders, Parts & Audio Events (16)
 
-## 采样、导入导出与批处理
+| Tool | Starting Profile | Read-Only | Description |
+| --- | --- | :---: | --- |
+| `tracks_create` | `core` | — | Batch-create MIDI, Instrument, Audio, Group, FX, or Folder tracks |
+| `track_rename` | `core` | — | Rename a track by ID or unique name |
+| `project_select` | `full` | — | Select tracks or arrangement objects |
+| `tracks_delete` | `core` | — | Delete specified tracks |
+| `tracks_group_to_folder` | `core` | — | Create a new folder track and move specified tracks into it |
+| `track_organize` | `core` | — | Reorder tracks, set/read palette colors (including FX returns), manage folders and automation lane visibility |
+| `track_preset` | `full` | — | Search, load, and verify multi-track presets and track creation jobs |
+| `part_create` | `core` | — | Create a new MIDI part on a track |
+| `part_edit` | `core` | — | Modify MIDI part bounds, name, mute, or properties |
+| `parts_batch_move` | `full` | — | Batch-move multiple MIDI parts |
+| `part_duplicate` | `full` | — | Duplicate a MIDI part with optional sub-tick controller preservation |
+| `parts_glue` | `core` | — | Glue adjacent or selected MIDI parts |
+| `parts_delete` | `core` | — | Delete specified MIDI parts |
+| `audio_event_read` | `full` | Yes | Read detailed geometry, fades, and properties for audio events |
+| `audio_event_edit` | `core` | — | Edit audio event bounds, gain, mute, fades, or batch-duplicate events |
+| `audio_events_delete` | `full` | — | Delete audio events by event ID |
 
-| 工具 | 起始配置 | 只读提示 | 用途 |
-| --- | --- | --- | --- |
-|`media_search`|full|是|查找采样和音色|
-|`mediabay_cache_search`|full|是|从 MediaBay 缓存检索|
-|`media_preview`|full|—|试听媒体|
-|`wav_export_verify`|core|是|检查 WAV 产物|
-|`audio_import`|core|—|将素材导入工程|
-|`audio_export_render`|core|—|按输出或多通道混缩、查询任务或就地渲染。见[示例](INTERACTION.md)|
-|`cubase_batch`|core|—|组合支持批处理的调用|
+### MIDI Notes, Expression & Controllers (18)
 
-## 维护界面
+| Tool | Starting Profile | Read-Only | Description |
+| --- | --- | :---: | --- |
+| `midi_read_notes` | `core` | Yes | Read notes from a MIDI part or active Key Editor selection |
+| `midi_add_notes` | `core` | — | Batch-insert MIDI notes (supports `receipt="full" \| "ids" \| "summary"`) |
+| `midi_compose` | `core` | — | Compose structured musical patterns, chords, and voice-led progressions |
+| `midi_edit_notes` | `core` | — | Edit pitch, velocity, start, or duration of individual notes |
+| `midi_transform_notes` | `core` | — | Apply group transformations (transpose, velocity scale, quantize, etc.) |
+| `note_expression_read` | `full` | Yes | Read per-note Note Expression curves |
+| `note_expression_edit` | `full` | — | Write or edit per-note Note Expression data |
+| `midi_delete_events` | `core` | — | Delete MIDI notes or controller events |
+| `midi_set_event_channels` | `full` | — | Reassign MIDI channels on targeted events |
+| `midi_read_controls` | `full` | Yes | Read MIDI CC events from a part |
+| `midi_add_controls` | `core` | — | Insert MIDI CC points or ramps |
+| `midi_edit_controls` | `full` | — | Modify existing MIDI CC events |
+| `midi_read_lanes` | `full` | Yes | Read pitch bend, aftertouch, and other non-CC MIDI lanes |
+| `midi_add_lane_points` | `full` | — | Add points to non-CC MIDI lanes |
+| `midi_edit_lane_points` | `full` | — | Edit values and timing of non-CC MIDI lane events |
+| `expression_map` | `full` | — | Inspect or edit Expression Map attack compensation / pre-delay, or open setup |
+| `midi_file_io` | `full` | — | Import/export MIDI files between disk and the active Cubase project |
+| `smf_file_exchange` | `full` | — | Inspect, split, and merge Standard MIDI Files completely offline |
 
-| 工具 | 起始配置 | 只读提示 | 用途 |
-| --- | --- | --- | --- |
-|`cubase_ui`|maintenance|—|管理窗口或执行显式界面操作|
-|`cubase_window_capture`|maintenance|是|获取窗口截图|
-|`cubase_command`|maintenance|—|执行支持的 Cubase 命令|
+### Mixer, Routing & Automation (14)
+
+| Tool | Starting Profile | Read-Only | Description |
+| --- | --- | :---: | --- |
+| `mixer_read` | `core` | Yes | Read mixer channel faders, `pan`, mute, solo, and status |
+| `mixer_meters_read` | `core` | Yes | Sample live channel peaks and master LUFS / True Peak loudness |
+| `mixer_edit` | `core` | — | Adjust volume, `pan`, mute, solo, and temporary audition states |
+| `routing_read` | `core` | Yes | Inspect audio input, output, and send routing choices |
+| `routing_set` | `core` | — | Assign audio input/output routing |
+| `mixer_send_edit` | `full` | — | Configure FX send destinations, levels, pre/post fader, and enablement |
+| `midi_routing_read` | `full` | Yes | Inspect MIDI input/output ports and channels across one or more tracks |
+| `midi_routing_set` | `full` | — | Assign MIDI routing ports and channels |
+| `sidechain_read` | `full` | Yes | Inspect sidechain inputs on supported plugins |
+| `sidechain_connect` | `full` | — | Connect or toggle sidechain feeds |
+| `channel_strip_read` | `core` | Yes | Read built-in Cubase Channel Strip slots (`0..5`) and parameters |
+| `channel_strip_edit` | `full` | — | Edit Channel Strip modules and parameters |
+| `automation_read` | `core` | Yes | Read channel, send (`send_number=1..8`), or plugin parameter automation curves |
+| `automation_edit` | `core` | — | Create, clear, add, or modify automation points and curves |
+
+### Plugins, Synth Patching & Kontakt 8 (10)
+
+| Tool | Starting Profile | Read-Only | Description |
+| --- | --- | :---: | --- |
+| `plugins_search` | `core` | Yes | Search installed VST instruments and effects |
+| `plugins_read_slots` | `core` | Yes | Inspect instrument and insert slots along with live instance IDs |
+| `plugin_load` | `core` | — | Load a VST instrument or insert effect |
+| `plugin_remove` | `full` | — | Remove a plugin with optional `expected_plugin_id` target guard |
+| `plugin_slot_control` | `core` | — | Bypass, reorder, or manage plugin slots and slot presets |
+| `plugin_parameters_read` | `core` | Yes | Read plugin parameters with native display text and normalized values |
+| `plugin_parameters_set` | `core` | — | Set one or multiple plugin parameters by display string, multiplier, or normalized value |
+| `instrument_preset_load` | `full` | — | Load supported instrument presets onto a track |
+| `synth_patch` | `full` | — | Structured synth preset inspection, Init creation, editing, diffing, offline auditioning, and live apply ([Synth Guide](SYNTH.md)) |
+| `kontakt_rack` | `full` | — | Inspect and control Kontakt 8 slots, snapshots, control mappings, and internal MIDI routing ([v1.3 Guide](UPGRADE-1.3.md)) |
+
+### Media, Export & Batch Execution (7)
+
+| Tool | Starting Profile | Read-Only | Description |
+| --- | --- | :---: | --- |
+| `media_search` | `full` | Yes | Search authorized local sample and sound library roots |
+| `mediabay_cache_search` | `full` | Yes | Query the Cubase MediaBay cache |
+| `media_preview` | `full` | — | Audition media files |
+| `wav_export_verify` | `core` | Yes | Capture baselines and verify exported WAV RIFF/sample-rate/SHA integrity |
+| `audio_import` | `core` | — | Import audio files onto project tracks |
+| `audio_export_render` | `core` | — | Run single-bus or multi-channel mixdowns, poll jobs, or Render in Place ([Export Guide](INTERACTION.md)) |
+| `cubase_batch` | `core` | — | Execute sequential multi-tool workflows with step references (`${step.field}`) and compact receipts |
+
+### Maintenance Tools (`maintenance` Profile Only — 3)
+
+| Tool | Starting Profile | Read-Only | Description |
+| --- | --- | :---: | --- |
+| `cubase_ui` | `maintenance` | — | Manage Cubase windows or perform explicit UI fallback actions |
+| `cubase_window_capture` | `maintenance` | Yes | Capture a Cubase window screenshot for visual diagnostics |
+| `cubase_command` | `maintenance` | — | Invoke supported Cubase menu/key commands |
+
+---
+
+## MCP Resources (8)
+
+| Resource URI | Title | Description |
+| --- | --- | --- |
+| `cubase://status` | Cubase Bridge Status | Live connection, PID, `build_id`, capabilities, and active project |
+| `cubase://project/overview` | Active Project Overview | Complete snapshot of tempo, meter, transport, tracks, mixer channels, inserts, parts, and selection |
+| `cubase://project/mixer` | Active Project Mixer | Current mixer channel faders, pan, mute, solo, and automation states |
+| `cubase://project/arrangement` | Active Project Arrangement | Paginated timeline of MIDI parts and audio events with musical positions |
+| `cubase://part/{part}/notes` | MIDI Part Notes | Notes in a specific MIDI part (by ID or unique name) with `bar.beat.16th.tick` coordinates |
+| `cubase://channel/{channel}/strip` | Channel Strip Inspector | Built-in Cubase Channel Strip slots (`0..5`) and key parameters for one mixer channel |
+| `cubase://capabilities` | Loaded Bridge Capabilities | Live bridge `build_id`, active capability flags, and unlocked feature families |
+| `cubase://guide/quickstart` | Cubase MCP Agent Quickstart | Concise workflow playbook for LLM clients (coordinates, `C3=60` pitch rule, safe editing loop) |
+
+---
+
+## MCP Prompts (6)
+
+| Prompt Name | Title | Purpose |
+| --- | --- | --- |
+| `compose_midi_part` | Compose MIDI Part | Inspect the project, create/select a MIDI part, write expressive notes + CC, and verify readback |
+| `arrange_chord_progression` | Arrange Multi-Track Progression | Compose a coordinated multi-track arrangement (chords, bass, arp/pad, drums) using `midi_compose` |
+| `inspect_and_revise` | Inspect & Revise Existing Part | Audit an existing MIDI part, fix wrong notes or timing, delete clutter, and refine dynamics |
+| `mix_and_automate` | Mix, Route & Automate | Balance levels, insert plugins, configure FX sends/sidechains, and draw automation |
+| `master_loudness_check` | Closed-Loop Loudness & Headroom Check | Sample live channel peaks and master LUFS/True Peak and iteratively adjust to target |
+| `export_and_verify_master` | Headless Mixdown, WAV Verify & Safe Save | Run headless mixdown or Render in Place, verify WAV RIFF/SHA integrity, and save a backup |

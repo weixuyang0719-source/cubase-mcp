@@ -1,10 +1,14 @@
-# 安装、空工程验证与移除
+# Native Bridge Installation, Verification & Removal
 
-如果只想研究接口，运行仓库根目录的离线例子即可。桥作为 DLL 运行在 Cubase 进程里，安装会改动系统级 Steinberg 共享组件目录，可能影响同一电脑的其他用户或宿主。请审查源码，只在有权限的测试机上使用本机可信构建。脚本不会下载文件、修改 Cubase 偏好、强关宿主或自动提权。
+> Only needed for **live Cubase Pro 15.0.30.287 control**. Offline workflows (schema inspection, SMF tools, synth preset file editing, and unit tests) do not require installing the native bridge.
 
-## 1. 普通账户准备
+Because `CodexMultiBridge.dll` loads inside Cubase from Steinberg's system-wide Shared Components directory, installation affects that directory for the host on this PC. Inspect the source, build locally via [native/README.md](README.md), and install only on a test machine you control. `native/install.ps1` never downloads files, edits Cubase preferences, kills processes, or self-elevates.
 
-在仓库根目录用将来运行 Cubase 和 MCP 的普通账户执行。先按 [构建说明](README.md) 生成文件。请使用本地磁盘上的个人目录，避免允许其他用户写入通信文件。
+---
+
+## 1. Preflight Check (Standard User Account)
+
+Run from the repository root under the **normal Windows account** that runs Cubase and your MCP client:
 
 ```powershell
 $box = Join-Path $env:LOCALAPPDATA 'Cubase MCP\cubase-internals'
@@ -12,42 +16,63 @@ New-Item -ItemType Directory -Path $box -Force | Out-Null
 .\native\install.ps1 -Action Check
 ```
 
-`Check` 只核对本机 Cubase 程序、构建清单、DLL 校验和与目标位置。若改过输出路径，给 Check、Install 同时传 `-BuildDir`。若 Cubase 不在默认位置，给两条命令传 `-CubaseExe` 对应的完整程序路径。校验和用于发现错版或传输变化，不构成发行者签名。
+Pass `-BuildDir <path>` if you used a custom `--out` directory, and `-CubaseExe <path>` if `Cubase15.exe` is outside the default Steinberg folder.
 
-- `TargetFree = True` 表示没有同名 DLL 和安装凭据。记录本次输出的 Build 与 DllSha256。
-- `AlreadyPresent = True` 或 `ReceiptPresent = True` 表示已有文件。脚本不会接管或覆盖。`OwnedAndUnchanged = True` 表示现有文件符合本脚本的上次安装凭据。此时 `InstalledBuild` 给出上次安装的版本，`InstalledBuildMatches` 比较两个构建标识，`InstalledBytesMatch` 另外比较两个 DLL 的实际摘要。重复编译可能产生相同构建标识和不同的 DLL 摘要。
-- 若无匹配的共享目录、版本不符、构建缺失或身份不明，保留现场。不要用替换现有组件的办法测试。
+### Interpreting `Check` Output
+- `TargetFree = True`: No existing `CodexMultiBridge.dll` or install receipt is present. Record `Build` and `DllSha256`.
+- `AlreadyPresent = True` or `ReceiptPresent = True`: Existing files detected—the script will **not** overwrite or adopt unmanaged files.
+  - `OwnedAndUnchanged = True` confirms the installed DLL matches this script's previous install receipt (`InstalledBuild`, `InstalledBuildMatches`, and `InstalledBytesMatch`).
+- If the target directory is missing, the Cubase binary fingerprint mismatches, or an unrecognized DLL is present, **stop** and do not force-replace existing components.
 
-从 1.3.0 或 1.2.0 升级前请分别保留旧版的本地构建目录与原有客户端配置。1.2.0 协作版原生标识为 `689a4d1f3a9c95d3`，1.3.0 协作版为 `186d9d44222d88f8`，1.3.1 协作版为 `580fc50bdfcf5aca`。确认旧版归本脚本管理后，按第 3 节移除再按第 2 节安装新版。回退时同样先移除本次安装，再使用旧版构建目录和配套客户端。安装脚本不切换 MCP 客户端。
+### Upgrading Between Versions
 
-## 2. 显式安装
+| Version | Native `build_id` |
+| --- | --- |
+| `v1.3.1` | `580fc50bdfcf5aca` |
+| `v1.3.0` | `186d9d44222d88f8` |
+| `v1.2.0` | `689a4d1f3a9c95d3` |
 
-保存并正常退出 Cubase 和 Nuendo。另开 64 位管理员 PowerShell，切到同一仓库根目录，检查输出与刚才一致后再执行安装。
+Before upgrading, keep a backup of your previous `native/build` directory and MCP client config. Confirm the existing installation is owned by `install.ps1`, run **Step 3 (Uninstall)**, then run **Step 2 (Install)** with the new build. Reconnect your MCP client after updating the Python package.
+
+---
+
+## 2. Explicit Install (Elevated 64-Bit PowerShell)
+
+1. Save all work and **exit Cubase and Nuendo cleanly**.
+2. Open a **64-bit Administrator PowerShell**, change to the repository root, confirm `-Action Check` matches your standard-user check, and run:
 
 ```powershell
 .\native\install.ps1 -Action Check
 .\native\install.ps1 -Action Install
 ```
 
-脚本只向 `%CommonProgramFiles%\Steinberg\Shared Components` 添加以下两个活动文件。
-
+The script places exactly two files in `%CommonProgramFiles%\Steinberg\Shared Components`:
 - `CodexMultiBridge.dll`
-- `CodexMultiBridge.private-install.json`，记录所有权标识、构建 ID 和文件摘要
+- `CodexMultiBridge.private-install.json` (ownership marker, `build_id`, and DLL SHA-256)
 
-回到普通账户，启动 Cubase 并停留在 Hub。在仓库根目录执行连接检查。
+### Smoke-Test Connectivity
+
+Switch back to your **normal user account**, launch Cubase (staying at the Hub is fine), and run:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\connection.py --host
 ```
 
-检查 `connected` 为 true、`build_id` 与 Check 相同、`pending_receipts` 为 0。无响应、出现恢复窗口、构建不符或票据未释放时，先暂停写入，不要重复提交。连接通过后再用[独立测试工程](../docs/TESTING.md)验证。若无法启动，正常退出宿主后移除本次安装，保留恢复选项、工程和诊断信息。
+Confirm:
+- `"connected": true`
+- `"build_id"` matches your `Check` output / `native/build/build.json`
+- `"pending_receipts": 0`
 
-## 3. 移除
+If Cubase fails to start, shows a crash recovery dialog, or reports a `build_id` mismatch, close Cubase cleanly and run **Step 3 (Uninstall)**. Once verified, proceed to a disposable test project using [docs/TESTING.md](../docs/TESTING.md).
 
-断开这条 MCP 配置并正常退出宿主。在管理员 PowerShell 中从仓库根目录运行下方命令。无需原构建目录，宿主版本更新后也可移除。
+---
+
+## 3. Clean Removal (Uninstall)
+
+Disconnect your MCP client and exit Cubase/Nuendo cleanly. From an **elevated 64-bit PowerShell** at the repository root (original build directory not required; works even after a Cubase update):
 
 ```powershell
 .\native\install.ps1 -Action Uninstall
 ```
 
-只有文件名、安装凭据和 DLL 摘要同时匹配时，脚本才会将两个文件改名为带相同随机后缀的 `.disabled` 文件。它们留在原目录，不会自动删除。脚本不处理其他组件、可选监听插件、用户通信历史、个人模板或项目。如果 DLL 已变化，或只有凭据没有对应文件，请先查清文件来源。
+When the filename, install receipt, and DLL SHA-256 all match, the script disables both files in place by appending a shared random `.disabled` suffix (files are never silently deleted, and user mailbox data, templates, projects, and optional extensions are untouched). If the installed DLL was modified externally or only a receipt remains, inspect the file origin manually before making changes.

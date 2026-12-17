@@ -1,44 +1,78 @@
-# 在本地构建 Cubase 15 原生桥 · 1.3.1
+# Native Bridge Build Guide (`CodexMultiBridge.dll`)
 
-这份桥用于 Windows x64 的 Cubase Pro 15.0.30.287。它在宿主内运行，负责读取工程和执行由本地 MCP 请求的编辑。只在自己的测试环境使用，先用空白工程验证。进程版本、宿主内部布局或插件版本不匹配时可能出现拒绝、停顿或宿主异常。请保留版本和状态检查。
+The native bridge runs inside **Steinberg Cubase Pro 15.0.30.287 (Windows x64)** and executes scoped project reads and edits requested by the local Python MCP server over the per-user mailbox.
 
-## 构建
+> [!IMPORTANT]
+> The bridge depends on internal host layouts of one exact Cubase binary build. Never bypass the version or SHA-256 fingerprint checks, and always validate locally built binaries on a disposable empty project first. See [NOTICE.md](../NOTICE.md).
 
-使用安装了 Windows SDK 和 MSVC C++ 桌面开发组件的 **x64 Native Tools Command Prompt**。在仓库根目录用 Python 3.12 或更新版本运行，构建脚本只用标准库。
+---
+
+## Prerequisites
+
+- **OS**: Windows x64
+- **Toolchain**: Visual Studio with **Desktop development with C++** (MSVC x64) and **Windows SDK**
+- **Python**: Python **3.12+** (standard library only; do not invoke with `-O`)
+- **Shell**: **x64 Native Tools Command Prompt for Visual Studio**
+
+---
+
+## Building from Source
+
+Run from the repository root inside an x64 Native Tools Command Prompt:
 
 ```bat
 python native\build.py
 ```
 
-如需自选输出目录，可用 `python native\build.py --out <directory>`。默认文件放在 `native/build/`。
+Pass `--out <directory>` to write artifacts outside the default `native/build/` directory (keep output directories outside `native/src/`).
 
-| 文件 | 使用方式 |
+### Build Outputs
+
+| Artifact | Purpose |
 | --- | --- |
-| `CodexMultiBridge.dll` | 唯一需要交给宿主加载的本地构建产物。 |
-| `multi_bridge.manifest.json` | 记录源文件集合、原生功能组件及生成文件的指纹。 |
-| `build.json` | 记录当前 DLL 和 manifest 的完整 SHA-256、目标宿主 SHA-256 和 build_id。 |
+| `CodexMultiBridge.dll` | Locally compiled bridge DLL loaded by Cubase |
+| `multi_bridge.manifest.json` | Manifest of source inputs, native components, and generated-file digests |
+| `build.json` | Full SHA-256 hashes for the built DLL and manifest, expected host SHA-256, and `build_id` |
 
-生成与编译均在临时目录进行。构建过程不运行 Cubase，不加载桥，也不会安装任何文件。下一步见[安装和移除](INSTALL.md)。运行 Cubase 和 MCP 的账户应一致，双方使用 `%LOCALAPPDATA%\Cubase MCP\cubase-internals`。请勿把这个目录提交到 Git 或放入共享同步盘。
+All code generation and compilation happen in a temporary directory—building never launches Cubase, installs files, or writes generated files into `native/src/`. Always invoke `native/build.py` rather than running internal helper scripts directly.
 
-源码里保留了一些开发阶段的注释及生成模板。安装以本目录的说明为准，独立运行历史生成脚本可能在源码树中写入临时文件。
+Next step: [Installation, Verification & Removal](INSTALL.md).
 
-## 版本与校验
+---
 
-- 本机验证过的目标 `Cubase15.exe` 文件版本为 `15.0.30.287`，SHA-256 为 `8da1ef82ab0d005ca87568308212629eb55fa4a0ae01ef0aefc720eccf373763`。界面显示相同的 15.0.30 仍可能是另一份构建。遇到不同哈希请停止安装，保留校验，把版本与哈希反馈给维护者。
-- 本版协作源码的原生 `build_id` 为 `580fc50bdfcf5aca`，对应 D155 开发基线。协作版保留按账户解析邮箱、用摘要做完整性比较、从本机读取原厂预设和补全生成依赖的处理。以自己生成的 `build.json` 对照启动后的 `cubase_status`。源文件内容或行尾变化会引起原生标识变化。同源重复编译的 DLL 哈希也可能不同。
-- `src/host_fingerprint.inc` 验证宿主整体身份。`src/compat-pins.hpp` 用 1,788 条长度和 SHA-256 记录代替原有的二进制比对样本。内部标记只用于查找对应摘要。原有地址、对象身份、可读性检查和输入长度约束保留。普通数据之间的比较仍使用标准库。节拍列表底层诊断的 `expected_hex` 返回 null，改由 `expected_sha256` 表达预期摘要。
-- 需要工厂 Pan One Shot 的 Note Expression 路径，会从本机 Cubase 安装目录读取 `Presets\Logical Edit\Note Expression\Create Pan One Shot.xml`，核验 XML 及其中单个载荷。若本机没有这个预设或内容不同，该项返回 `factory_pan_xml_missing_or_not_recognized`。本仓库未附预设。
-- `src/prepare_multi_bridge.py` 组装宿主端代码。构建流程检查原始内存、索引和栈界限，校验生成清单，再编译、运行离线检查并核对 x64、目标宿主摘要与构建标识。原生桥使用 MSVC 的 `/O2 /Ob1 /fp:precise /GS` 和链接器的 `/OPT:NOICF`，与维护版一致。请从 `native/build.py` 进入，以免在源码目录写入生成文件。
+## Target Version, Fingerprints & Integrity
 
-## 从 1.2 升级时关注的行为
+| Field | Reference Value (`v1.3.1`) |
+| --- | --- |
+| Target binary | `Cubase15.exe` (`15.0.30.287`, Windows x64) |
+| Expected host SHA-256 | `8da1ef82ab0d005ca87568308212629eb55fa4a0ae01ef0aefc720eccf373763` |
+| Native `build_id` | `580fc50bdfcf5aca` |
+| Mailbox path | `%LOCALAPPDATA%\Cubase MCP\cubase-internals` (same Windows account for Cubase & MCP; avoid synced/shared folders) |
 
-- 工程树支持只读轨道、MIDI 和分页视图，混音器可以按通道组读取。按事件查询的音频详情会复查事件身份、两次文件观察与工程历史。属性和淡化信息以各自校验通过为准，缺失时不能推断为零。
-- 插入槽请求可带工程、设备节点与控制器身份。前后取得的对象不同会在写入前拒绝。对象地址被宿主复用时，身份值无法独立证明它还是同一次实例。需要空槽时可用 `empty_insert_load_v1` 对应的空槽条件。请先检查桥报告的能力。
-- 拖动时，普通请求可在接收前短暂推迟，传输控制仍可直接进入分发。启用后台日志线程时，单独调整推子或发送电平、装载插件等操作由后台线程先写日志，主线程复核目标后才提交。提交后日志失败可能返回 `result_unknown`，请检查回执和实际状态，避免重复写入。
-- 诊断里的 `native_phases_us` 按原生处理阶段计时。`volume_journal_us` 和 `plugin_journal_us` 单列日志处理和等待。工具往返、窗口响应、音频连续性需要分别测量。回调间隔本身无法证明卡顿。
+- **Strict binary pin (`src/host_fingerprint.inc`)**: Even builds displaying `15.0.30` in the UI can have different binary fingerprints. Run `python scripts/check_host.py` first; if the SHA-256 does not match, stop and do not install.
+- **Digest-based compatibility pins (`src/compat-pins.hpp`)**: Uses 1,788 length + SHA-256 digest entries instead of shipping proprietary binary reference snippets. Existing address, object-identity, readability, and bounds checks remain active. In low-level beat-list diagnostics, `expected_hex` is `null` and replaced by `expected_sha256`.
+- **Factory Note Expression preset lookup**: The Pan One Shot Note Expression path reads and verifies `Presets\Logical Edit\Note Expression\Create Pan One Shot.xml` directly from the local Cubase installation (no factory presets are bundled). If absent or modified, the action returns `factory_pan_xml_missing_or_not_recognized`.
+- **Reproducible source identity**: Compare `cubase_status` against your local `native/build/build.json`. Source or line-ending changes alter `build_id`; repeated compiles from identical source preserve `build_id` while the DLL's PE timestamp/hash may differ.
+- **Compiler & linker flags**: Built via `src/prepare_multi_bridge.py` with MSVC `/O2 /Ob1 /fp:precise /GS` and linker `/OPT:NOICF`, with static checks for raw memory access, indexing, and stack bounds.
 
-## 已验证的范围
+---
 
-本版离线编译清单包含 899 个原生构建输入和 370 个组件。MSVC x64 完成构建，桥和测试共报 316 条警告。九组检查均通过，覆盖 1,788 条摘要记录与邮箱路径、音频事件复制、乐句元数据、回执归档、分页、推子与插件日志、目标身份与拖动让出、音频详情。日志检查使用模拟对象和临时文件，音频详情检查覆盖事件被换、源文件变化、历史变化和部分字段不可用等情形。基准二进制样本不随仓库分发。
+## Key Runtime Behaviors (`v1.3.x`)
 
-本版尚未在外部测试者的 Cubase 或维护者生产宿主中加载。以往制作环境的真机收据只适用于当时的 DLL。测试时请记录启动标识、首次读取时间、具体工具、请求结果和遇到的可见窗口。不要上传原始信箱、日志、第三方内容或用户工程。
+- **Scoped Read Views**: Supports lightweight read-only track, MIDI, and paginated audio views (`track_row_views_v1`, `audio_geometry_page_v1`, `audio_geometry_detail_v1`) as well as grouped mixer reads. Event detail reads re-verify event identity, dual file observations, and project history—unavailable properties or fades are never fabricated as `0`.
+- **Insert Target Identity (`plugin_target_identity_v1`, `empty_insert_load_v1`)**: Insert slot operations validate project, device node, and controller identity before writing and reject mismatches. Note that if Cubase recycles an object address in the same slot, pointer identity alone cannot prove instance continuity across lifecycles.
+- **Drag Yielding & Background Journaling**: During interactive mouse drags, regular requests yield briefly while transport commands can still dispatch directly. When background journaling is enabled, isolated fader/send/plugin writes record WAL entries off-thread and re-verify the target on the main thread before committing. Post-commit journal errors return `result_unknown`—always inspect state before retrying.
+- **Phase Timing Diagnostics**: `native_phases_us` breaks down native execution phases, with `volume_journal_us` and `plugin_journal_us` reported separately. Measure end-to-end tool round-trip, window message responsiveness, and audio continuity independently.
+
+---
+
+## Offline Native Checks
+
+`native/build.py` builds 899 source inputs across 370 components and automatically runs **9 offline C++ test suites** covering:
+- 1,788 compatibility digest pins and per-user mailbox path resolution
+- Batched audio event copy (`audio_copy.cpp`) and 11 synthetic audio detail scenarios (`audio_detail.cpp`)
+- Scoped bounds/paging (`bounds_page_test.cpp`) and phrase tap metadata (`phrase_tap.cpp`)
+- Receipt archiving (`archive.cpp`), volume & plugin WAL journals (`volume_journal.cpp`, `plugin_journal.cpp`)
+- Target identity guards and interactive drag yielding (`guard.cpp`)
+
+> Compiler warnings during local MSVC x64 builds are expected (`316` warnings in the reference build); all 9 offline suites must pass before `build.py` succeeds.

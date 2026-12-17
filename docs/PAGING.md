@@ -1,18 +1,27 @@
-# 大工程对照指南
+# Large-Project Pagination & Scoped Reads
 
-这轮优先看两件事。拖动时最长会卡多久。连续读写时，下一次读取能否看见刚才的改动。
+For projects containing hundreds or thousands of audio events and MIDI parts, `arrangement_read` and `audio_event_read` use scoped, paginated native reads to keep MCP responses compact and avoid blocking the Cubase UI thread.
 
-## 升级后先核对连接
+---
 
-1. 按 [构建说明](../native/README.md) 编译，在空闲时段安装并正常重启 Cubase。请保留旧桥及原有工程。
-2. 从仓库根目录重新安装 Python 包，断开并重连客户端的 Cubase MCP 服务。已打开的长连接会保留原先导入的 Python 模块。
-3. 核对 `cubase_status` 和自己的 `native/build/build.json`。用 `scripts/catalog.py --tool arrangement_read` 查看工具定义，`limit` 默认 32、最小 1，已移除 128 的上限。新桥可向客户端报告 `audio_geometry_page_v1`。装有旧版 Python 的会话即使能看到新桥，也可能走旧读取路径。
+## Verifying Bridge Capabilities
 
-1.3.0 还会识别 `audio_geometry_detail_v1` 和 `track_row_views_v1`。在同一批次内复用已知的事件路径。音量、静音、淡化与时间仍读当前值。可连续查同轨六个 ID，再移动其中一颗并重新查询。记录是否找回正确的对象，尤其要防止原位置上的另一颗事件被当成目标。
+After building and installing the native bridge and upgrading the Python package, restart Cubase and reconnect your MCP client (active stdio processes retain previously imported Python modules).
 
-## 在可丢弃工程里测试
+1. Call `cubase_status` and confirm `build_id` matches your local `native/build/build.json`.
+2. Inspect `arrangement_read` via `python scripts/catalog.py --tool arrangement_read` (`limit` defaults to `32`, minimum `1`, with no legacy `128` hard ceiling).
+3. Check the reported native bridge capability flags:
+   - `audio_geometry_page_v1`: Enables batched, paginated audio geometry reads.
+   - `audio_geometry_detail_v1`: Enables scoped multi-event detail reads reusing validated paths within a batch.
+   - `track_row_views_v1`: Enables lightweight read-only track row traversal.
 
-在两条轨道放置非重叠短采样，保留带空轨的测试版本。先放少量，再复制到上千个，保存两个测试版本。两次都在相同的声卡缓冲、前后台状态下测试。
+Older native bridges automatically fall back to compatible read paths; ensure both the Python server and the native DLL are updated together to benefit from scoped reads.
+
+---
+
+## Paginating `arrangement_read`
+
+The Python facade examples below map 1:1 to `arrangement_read` MCP tool arguments:
 
 ```python
 studio.arrangement_read(limit=1)
@@ -21,17 +30,23 @@ studio.arrangement_read(offset=128, limit=128)
 studio.arrangement_read(tracks=["Drums"], limit=257)
 ```
 
-这些是 Python facade 调用，MCP 直接用同名工具和参数。请把 Drums 换成有音频事件的轨名或轨道 ID。大结果可能超过客户端的显示空间，使用 `next_offset` 可继续翻页。
+Use `next_offset` from each response to iterate through subsequent pages without overflowing client display or context limits.
 
-- **完整性**　停止编辑时，按页和一次取回的顺序、轨道、起止秒数、tick、音乐位置及事件静音应一致。跨进程重开工程后 ID 会变，按对象对应关系比较。
-- **协作**　仅静音一个事件，再仅静音轨道或独奏其他轨道。事件自身的 `muted` 只随第一项改变。在页首插入新事件，重新读取该页，检查旧位置没有串到新对象。
-- **写入**　复制事件、调整边界和撤销，检查相邻事件、重叠与交叉淡化关系。依赖同伴事件的操作仍走完整检查。导入使用位置校验时，只取目标事件、来源与令牌。
-- **响应**　区分客户端往返、桥处理时间、窗口消息等待。记录最慢一笔、工程规模、是否播放及是否发生人工编辑。同步渲染另列。请勿提交原始工程、音频或完整日志。
+---
 
-## 读取是怎样完成的
+## Consistency & Concurrency Semantics
 
-客户端复用本次已核对的轨道行树。每批最多 128 个音频事件共享一次只读请求。桥按有序路径共用父级迭代器，只对目标事件深读两遍，核实父轨、事件 ID、历史及当前工程。分页只返回位置和静音所需字段。编辑用的完整几何接口保留。旧桥自动沿用兼容读法。
+- **Deterministic Pagination**: When the project is idle, paginated traversal and full-range reads produce identical ordering, track assignment, start/end seconds, ticks, musical positions, and event mute states. (Note that object IDs regenerate across Cubase restarts; compare by object correspondence rather than raw ID strings.)
+- **Event Mute vs. Track Mute**: Muting an audio event toggles `muted` on that event; muting or soloing a track leaves individual event `muted` flags unchanged.
+- **Concurrent Edits**: Users may continue editing between paginated batches—each batch observes live host state independently. If an event is moved or inserted at the head of a page, stale positional selectors are rejected rather than silently binding to a different object. If end-bounds cannot be verified reliably, partial timing metadata is flagged so the caller can re-read the affected range.
+- **Edit Geometry Integrity**: Operations that depend on neighbor/crossfade relationships (such as duplicating events, adjusting bounds, or undo) continue to run full neighbor checks.
 
-靠后位置仍需推进前面的同级迭代器。多批期间用户可以继续编辑，每批独立观察。读到无效选择器时不沿用旧位置，若不能核实终点，客户端可能只返回部分时间信息。遇到这种情况请重新读取受影响范围。
+---
 
-另见 [分轨导出与批量复制](INTERACTION.md)、[可选乐句监听](../extensions/codex-listen/README.md) 和 [本轮验收](VALIDATION.md)。
+## How Scoped Batched Reads Work
+
+1. The Python client reuses the validated track row tree for the current request and groups up to **128 audio events per read-only bridge batch**.
+2. Inside Cubase, the native bridge walks ordered paths using a shared parent iterator, performing two deep observations on each targeted event to verify parent track membership, event identity, edit history, and active project consistency.
+3. Paginated summaries return only position and mute fields; detailed event reads (`audio_event_read`) validate gain, fades, and properties individually without substituting `0` for unavailable fields.
+
+See also [Multi-Channel Mixdown & Interaction](INTERACTION.md), [Real-Time Audio Feedback](../extensions/codex-listen/README.md), and [Verification Matrix & Benchmarks](VALIDATION.md).

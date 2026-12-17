@@ -1,46 +1,61 @@
-# 外部试测指南
+# Testing & Verification Guide
 
-先挑一项你日常最常做的操作，用自己的步骤试一次，记下哪里犹豫、等了多久、结果是否符合预期。再用下方固定案例对照。首次反馈只报一个清晰的问题就有用。
+Cubase MCP includes a fast offline test suite that requires **no Cubase installation**, along with structured live-host verification scenarios for Windows x64 + Cubase Pro 15.0.30.287.
 
-## 无宿主测试
+---
 
-在仓库根目录、已按 README 安装 Python 依赖的环境中运行。
+## 1. Offline Test Suite (No Cubase Required)
+
+Run from the repository root inside your installed virtual environment:
 
 ```powershell
+# Main Python test suite (347 tests)
 python -B -m unittest discover -s tests -v
+
+# Optional Cubase Listen extension suite (37 tests — synthetic audio & mock mailbox)
+python -B -m unittest discover -s extensions/codex-listen/tests -v
+
+# End-to-end stdio smoke scripts (temporary files only)
+python scripts/catalog.py --profile full
+python scripts/midi_roundtrip.py
+python scripts/synth_roundtrip.py
 ```
 
-当前主分支的主套件共 347 项。工具清单测试在进程内注册 `core`、`full`，用模拟对象检查枚举时没有调用宿主。其余测试使用构造的音符、拍号、路由菜单和 MediaBay 返回值。无需启动 Cubase、连接桥接邮箱或准备插件。通过这些用例只能说明 Python 层行为符合预期。
+These tests verify MCP registration (`core` / `full`), schema contracts, musical time math, MIDI/SMF pipelines, synth preset codecs, and error recovery without starting Cubase or loading plugins.
 
-| 文件 | 重点 |
+### Key Test Modules
+
+| Test Module(s) | Coverage |
 | --- | --- |
-| `test_musical_time.py` | MIDI 音名、拍号切换、临界点进位、显示精度与原始 tick、自动化时间 |
-| `test_part_copy.py` | 踏板松开丢失或被重复踩下替代、读回前换工程、写入结果未知 |
-| `test_tool_contracts.py` | 工具可见性、批量参数、同名编组和过期菜单 |
-| `test_mediabay.py` | 搜索短暂忙、旧列表、多语言路径、用户改变选择或打开弹窗 |
-| `test_d92_audio_batch.py` | 大编排读回、文件导入、批量复制、跨工程及提交结果不明 |
-| `test_d93_channels.py` | 按通道导出、通道去重、真实选区语义、任务中断和用户改动 |
-| `test_d94_interaction.py` | 轨道身份歧义、参数改名、跨页一致性与自动化读回 |
-| `test_arrangement_detail.py`、`test_instrument_slots.py` | 1,200 个音频事件与 129 个 MIDI 块，槽位开关、批量及分页 |
-| `test_manual_capture.py`、`test_transport_handover.py` | 用户菜单、手动定位和部分完成 |
-| `test_preview_contracts.py`、`test_synth_preview.py` | 预期实例、最小环境、预设局部编辑和辅助程序 |
-| `test_kontakt_d129.py`、`test_joint130.py` | 合成的机架与乐器文件、槽位、控制及路由 |
+| `test_musical_time.py`, `test_note_units.py`, `test_units155.py` | Pitch notation (`C3=60` vs `sci:`), meter changes, carry boundaries, display precision vs. raw ticks, musical duration strings |
+| `test_part_copy.py` | Sub-tick CC64 preservation, project switches before readback, unknown write outcomes |
+| `test_tool_contracts.py`, `test_stdio_client.py`, `test_reports155.py` | Profile visibility, `cubase_batch` step references, compact `receipt` modes, stale routing menus |
+| `test_mediabay.py` | Transient MediaBay busy states, stale result lists, multilingual paths, concurrent user dialogs |
+| `test_d92_audio_batch.py`, `test_d99_audio_bounds.py`, `test_d99_facade_tree.py` | Large-arrangement readback, audio import, batch duplication, cross-project guards |
+| `test_d93_channels.py` | Multi-channel stem mixdown, deduplication, selection semantics, job interrupts |
+| `test_d94_interaction.py`, `test_arrangement_detail.py`, `test_instrument_slots.py` | Duplicate track names, dynamic parameter renames, 1,200-event pagination, slot toggles |
+| `test_manual_capture.py`, `test_transport_handover.py` | User menu handover, manual transport relocation, partial batch completion |
+| `test_preview_contracts.py`, `test_synth_preview.py`, `test_synth_init156.py`, `test_env155.py` | `synth_patch` partial edits, `init` workflows, envelope display units, plugin identity checks |
+| `test_kontakt_d129.py`, `test_joint130.py` | Synthetic Kontakt 8 multi-rack/instrument files, slots, controls, and MIDI routing |
 
-另有 37 项可选监听测试。运行 `python -B -m unittest discover -s extensions/codex-listen/tests -v`。合成信号和模拟邮箱足以运行这些测试，无需装载监听插件。
+---
 
-本轮请先按[1.3.1 试测清单](UPGRADE-1.3.md)检查 MIDI 回执、FX 着色和插件单位，再按[响应速度与多通道导出](INTERACTION.md)做大小工程对照。
+## 2. Live Cubase Pre-Flight Checklist
 
-## 实机测试前
+Before running live tests against **Cubase Pro 15.0.30.287 (Windows x64)**:
 
-以 Windows 上 **Cubase Pro 15.0.30** 为目标。先按 README 核对安装要求和具体构建，版本不匹配或桥接未就绪时，只做上面的离线测试。无需为试测关掉版本检查。先保存并关闭个人工程，使用单独的新目录和可丢弃空工程。启动 `full` 配置，调用 `cubase_status` 核对连接、构建 ID，再用 `project_overview` 确认活动工程确实是测试工程。保持停止播放，基础案例无需音源或 MIDI 硬件。
-
-如遇 `result_unknown`、未释放的回执、非预期弹窗或工程切换，先停止写操作并记录结果。先看 Cubase 实际状态，避免重发创建、重复装载或自动关闭窗口。
+1. Verify `Cubase15.exe` via `python scripts/check_host.py`. If the SHA-256 does not match, stop and stay with offline tests.
+2. Save and close personal projects; work inside a dedicated disposable test folder.
+3. Start the MCP server with `--profile full`, call `cubase_status` to verify `connected: true` and your expected `build_id`, and call `project_overview` to confirm the active project is your test project.
+4. If any write returns `result_unknown`, pending receipts, an unexpected modal dialog, or a project switch, stop writing and inspect live Cubase state before retrying.
 
 <a name="midi-copy"></a>
 
-## 固定案例 · 复制一小节 MIDI
+---
 
-新建 4/4、120 BPM 空工程，首小节为 1。以下给出 **工具名和输入参数**，请按顺序逐条执行。将 `<track>`、`<part>` 分别替换成真实返回的轨道 ID、原始 Part ID。以工程起点为时间原点，每四分音符 480 tick。
+## 3. Core Live Scenario: MIDI Part Duplication with Sub-Tick CC64
+
+Create an empty **4/4, 120 BPM** project (bar 1 at project start, 480 ticks per quarter note). Run the following tool calls sequentially, substituting `<track>` and `<part>` with the IDs returned by `tracks_create` and `part_create`:
 
 ```text
 tracks_create       {"tracks":[{"kind":"midi","name":"Test MIDI"}]}
@@ -50,37 +65,35 @@ midi_add_controls   {"part":"<part>","controls":[{"controller":64,"value":127,"p
 part_duplicate      {"source_part":"<part>","target_track":"<track>","name":"Copy","start":"3:1","include_controls":true}
 ```
 
-在原块和副本上分别调用 `midi_read_notes`、`midi_read_controls`，传入各自的 `{"part":"…"}`。同时打开 Cubase 编辑器核对。检查副本 ID 是否独立、原块是否保持原样。两块应各有两音和两个 CC64 点，音长、力度、通道不变。
+Call `midi_read_notes` and `midi_read_controls` on both `<part>` and the duplicated copy, and inspect both parts in the Cubase Key Editor. Verify that the copy has an independent ID, the original part is untouched, and all four events match:
 
-| 事件 | 原始 tick | 副本 tick |
+| Event | Source Tick | Duplicated Tick |
 | --- | ---: | ---: |
-| C3 · 通道 1 | 1920 | 3840 |
-| E3 · 通道 2 | 2160 | 4080 |
-| CC64 踩下 · 值 127 | 1920 | 3840 |
-| CC64 松开 · 值 0 | 2580.125 | 4500.125 |
+| C3 · Channel 1 (dur 240, vel 95) | `1920` | `3840` |
+| E3 · Channel 2 (dur 120, vel 79) | `2160` | `4080` |
+| CC64 Sustain Down · Value `127` | `1920` | `3840` |
+| CC64 Sustain Up · Value `0` | `2580.125` | `4500.125` |
 
-小数位置请对照读回的 `project_tick` 和宿主映射结果。界面的拍格显示可能取整。若副本缺控制点却报成功，请保留返回的计数与读回差异。
+> The Cubase grid UI may round fractional positions visually; verify fractional tick precision against the readback `project_tick`.
 
-## 任选一项交叉验证
+---
 
-- **用户与助手同时操作**　打开原生“另存为”窗口，调用一次只读 `project_overview`。窗口应保持打开，记录工具是否提示忙。完成后由你手动取消。
-- **批量与单条对照**　建立两个带音量自动化的轨道，分别用 `track_organize` 的 `scope` 取 `selection`、`tracks` 或 `all` 测试 `show_used_automation` 和 `collapse_automation`。记录受影响轨道、R/W 和点数，显示操作应保持音乐数据不变。
-- **同名编组**　如有自己制作的含编组多轨预设，先手工加载一次作对照。在另一空工程用 `track_preset` 搜索，再用一次 `load` 传两个相同完整路径。对每套分别用 `inspect` 传入对应的 `preset`、`track_ids`、`channel_ids`。核对两组内部路由、插入效果和独奏隔离。记录第一次和再次搜索的耗时。
-- **界面响应**　在空工程和你自己生成的多轨测试工程各运行一次 `project_overview`。调用期间拖动时间线，分别记录工具总耗时、界面最长连续停顿。注明是观察估算还是测量值。
-- **原生撤销**　在可丢弃工程中用 Cubase 的撤销和重做，记录原生历史中有几步，每步实际改变哪些对象。
+## 4. Additional Live Verification Scenarios
 
-## 反馈模板
+- **Modal Dialog Safety**: Open Cubase's native *Save As* dialog, then call read-only `project_overview`. Cubase MCP should report a busy/modal state without closing your dialog; cancel the dialog manually afterward.
+- **Automation Lane Visibility**: Create two tracks with volume automation and test `track_organize` (`show_used_automation` and `collapse_automation`) across `scope` values `selection`, `tracks`, and `all`. Musical automation data should remain unchanged.
+- **Duplicate Multi-Track Preset Loading**: Load two identical multi-track presets with `track_preset`, then inspect each returned `track_ids` / `channel_ids` set independently to confirm internal routing, inserts, and solo isolation.
+- **Native Undo Verification**: Perform edits in a disposable project and step through Cubase's Undo/Redo history to verify how many host history steps are created and which objects revert.
+- **v1.3 Feature Checks**: See [Release Notes & Upgrade Guide](UPGRADE-1.3.md) for compact `receipt`, FX return colors, Serum 2 envelope units, Kontakt 8 rack inspection, and [Multi-Channel Mixdown](INTERACTION.md) for stem export & large-project checks.
 
-打开[试测反馈](https://github.com/weixuyang0719-source/cubase-mcp/issues/new?template=field-test.md)，每个问题单独记录。公开文字只保留复现所需字段，删去账号、个人目录、素材路径、序列号和密钥。请勿上传完整日志、转储、商业音色、音频或音乐工程。如果测试过程中遇到未知写入结果，描述最后一次观察即可，无需重试。
+---
 
-```text
-仓库提交 / Windows / Cubase 完整版本 / Python / MCP 客户端及配置
-原生构建 ID / 工程规模 / 是否播放 / 是否切到后台
-我原本想完成的操作
-最少复现步骤与脱敏参数
-预期结果
-实际回执及 request_id
-Cubase 界面或独立读回的结果
-复现次数 / 总耗时 / 最长界面停顿
-最希望简化的一步
-```
+## 5. Submitting Clean Bug Reports
+
+File one issue per problem using the [Bug Report Template](https://github.com/XDSK-Phase/cubase-mcp/issues/new?template=bug_report.md) (English or Chinese).
+
+**Before posting, strip all sensitive or restricted data**: user paths, credentials, raw mailbox/SQLite logs, crash dumps, `.cpr` projects, commercial presets, and copyrighted audio. Include:
+- Repository commit / version and native bridge `build_id`
+- Windows version, exact `Cubase15.exe` version, Python version, MCP client, and `--profile`
+- Minimal sanitized tool calls, `request_id`, expected vs. actual response, and actual Cubase state
+- For latency reports: project scale, playback state, elapsed time, and longest UI stall (marking estimates clearly)
