@@ -38,8 +38,8 @@ async def run(root: Path):
     ]
     async with stdio_client(params) as (rd, wr), ClientSession(rd, wr) as session:
         ready = await session.initialize()
-        if ready.server_info.version != "1.3.0":
-            raise RuntimeError(f"Expected Cubase MCP 1.3.0, got {ready.server_info.version}")
+        if ready.server_info.version != "1.3.1":
+            raise RuntimeError(f"Expected Cubase MCP 1.3.1, got {ready.server_info.version}")
         reply = await session.call_tool("synth_patch", {"jobs": jobs})
     payload = reply.structured_content or {}
     if reply.is_error or payload.get("status") != "ok":

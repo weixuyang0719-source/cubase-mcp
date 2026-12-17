@@ -1,8 +1,17 @@
-# 1.3.0 更新和回退
+# 1.3.1 更新和回退
+
+## 从 1.3.0 升级
+
+1. 备份客户端配置和旧版构建。保留 `v1.3.0` 以便回退。更新 Python 包，重新连接后枚举接口。普通 full 仍有 81 项。若只处理预设文件或运行离线示例，可跳过宿主安装。
+2. 要直接为 FX 返回轨上色，请在自己的电脑上按[原生构建指南](../native/README.md)构建。空闲时正常退出 Cubase，按[安装说明](../native/INSTALL.md)切换桥。协作版标识从 `186d9d44222d88f8` 更新为 `580fc50bdfcf5aca`。回退时使用上一步保留的旧桥与客户端。
+3. 可以先在临时工程建两条 FX 轨，按 ID 只给一条改色，再用 Cubase 撤销。用 `mixer_read(fields=["pan"])` 取同名声像字段。试用 `cubase_batch(receipt="ids", steps=...)` 比较大批量音符与 CC 的回执。见[调用示例](STDIO-CLIENT.md)。
+4. Serum 2.0.20 的 ENV 1 Sustain 可写 `"-19 dB"`，ENV 2–4 的面板百分比可写 `{"display":"14%"}`。倍率参数的 `display="0.65 X"` 为绝对值，乘当前值用 `factor`。详见[音色操作](SYNTH.md)。
+
+## 1.3.0 的变化
 
 本次主要解决三件事。希望操作者能直接改音色和 Kontakt 机架，在别人换了插件时及时停下旧操作，在大工程里减少反复读取同一批对象的时间。
 
-## 从 1.2.0 升级
+### 从 1.2.0 升到 1.3.0 的历史说明
 
 - 只看源码或做离线试跑时，参照 [README](../README.md) 在新的虚拟环境安装 Python 包即可。`scripts/synth_roundtrip.py` 会核对连接上报的版本及文件读回。原有 79 个 full 工具全部保留，新增 `synth_patch` 和 `kontakt_rack`。
 - 需要进入工程时，先备份现有客户端配置并保留旧版构建目录。在空闲时段按[构建](../native/README.md)和[安装](../native/INSTALL.md)更新桥。正常退出 Cubase 后再切换。原生版本检查以 `native/build/build.json` 为准。1.3.0 协作版的桥标识为 `186d9d44222d88f8`。

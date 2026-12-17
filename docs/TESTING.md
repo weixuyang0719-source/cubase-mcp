@@ -10,7 +10,7 @@
 python -B -m unittest discover -s tests -v
 ```
 
-主套件共 234 项。工具清单测试在进程内注册 `core`、`full`，用模拟对象检查枚举时没有调用宿主。其余测试使用构造的音符、拍号、路由菜单和 MediaBay 返回值。无需启动 Cubase、连接桥接邮箱或准备插件。通过这些用例只能说明 Python 层行为符合预期。
+主套件共 315 项。工具清单测试在进程内注册 `core`、`full`，用模拟对象检查枚举时没有调用宿主。其余测试使用构造的音符、拍号、路由菜单和 MediaBay 返回值。无需启动 Cubase、连接桥接邮箱或准备插件。通过这些用例只能说明 Python 层行为符合预期。
 
 | 文件 | 重点 |
 | --- | --- |
@@ -28,7 +28,7 @@ python -B -m unittest discover -s tests -v
 
 另有 37 项可选监听测试。运行 `python -B -m unittest discover -s extensions/codex-listen/tests -v`。合成信号和模拟邮箱足以运行这些测试，无需装载监听插件。
 
-本轮请先按[1.3.0 试测清单](UPGRADE-1.3.md)检查换实例、乐器列表与两个新工具，再按[响应速度与多通道导出](INTERACTION.md)做大小工程对照。
+本轮请先按[1.3.1 试测清单](UPGRADE-1.3.md)检查 MIDI 回执、FX 着色和插件单位，再按[响应速度与多通道导出](INTERACTION.md)做大小工程对照。
 
 ## 实机测试前
 

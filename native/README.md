@@ -1,4 +1,4 @@
-# 在本地构建 Cubase 15 原生桥 · 1.3.0
+# 在本地构建 Cubase 15 原生桥 · 1.3.1
 
 这份桥用于 Windows x64 的 Cubase Pro 15.0.30.287。它在宿主内运行，负责读取工程和执行由本地 MCP 请求的编辑。只在自己的测试环境使用，先用空白工程验证。进程版本、宿主内部布局或插件版本不匹配时可能出现拒绝、停顿或宿主异常。请保留版本和状态检查。
 
@@ -25,7 +25,7 @@ python native\build.py
 ## 版本与校验
 
 - 本机验证过的目标 `Cubase15.exe` 文件版本为 `15.0.30.287`，SHA-256 为 `8da1ef82ab0d005ca87568308212629eb55fa4a0ae01ef0aefc720eccf373763`。界面显示相同的 15.0.30 仍可能是另一份构建。遇到不同哈希请停止安装，保留校验，把版本与哈希反馈给维护者。
-- 本版协作源码的原生 `build_id` 为 `186d9d44222d88f8`，对应 D153 开发基线。协作版保留按账户解析邮箱、用摘要做完整性比较、从本机读取原厂预设和补全生成依赖的处理。以自己生成的 `build.json` 对照启动后的 `cubase_status`。源文件内容或行尾变化会引起原生标识变化。同源重复编译的 DLL 哈希也可能不同。
+- 本版协作源码的原生 `build_id` 为 `580fc50bdfcf5aca`，对应 D155 开发基线。协作版保留按账户解析邮箱、用摘要做完整性比较、从本机读取原厂预设和补全生成依赖的处理。以自己生成的 `build.json` 对照启动后的 `cubase_status`。源文件内容或行尾变化会引起原生标识变化。同源重复编译的 DLL 哈希也可能不同。
 - `src/host_fingerprint.inc` 验证宿主整体身份。`src/compat-pins.hpp` 用 1,788 条长度和 SHA-256 记录代替原有的二进制比对样本。内部标记只用于查找对应摘要。原有地址、对象身份、可读性检查和输入长度约束保留。普通数据之间的比较仍使用标准库。节拍列表底层诊断的 `expected_hex` 返回 null，改由 `expected_sha256` 表达预期摘要。
 - 需要工厂 Pan One Shot 的 Note Expression 路径，会从本机 Cubase 安装目录读取 `Presets\Logical Edit\Note Expression\Create Pan One Shot.xml`，核验 XML 及其中单个载荷。若本机没有这个预设或内容不同，该项返回 `factory_pan_xml_missing_or_not_recognized`。本仓库未附预设。
 - `src/prepare_multi_bridge.py` 组装宿主端代码。构建流程检查原始内存、索引和栈界限，校验生成清单，再编译、运行离线检查并核对 x64、目标宿主摘要与构建标识。原生桥使用 MSVC 的 `/O2 /Ob1 /fp:precise /GS` 和链接器的 `/OPT:NOICF`，与维护版一致。请从 `native/build.py` 进入，以免在源码目录写入生成文件。
