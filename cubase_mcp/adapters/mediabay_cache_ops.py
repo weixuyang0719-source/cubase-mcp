@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import os
+from ..system_paths import folder as system_folder
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -20,7 +21,7 @@ def default_mediabay_db_path() -> Path:
     local_app = os.environ.get("LOCALAPPDATA")
     if local_app:
         return Path(local_app) / "Steinberg" / "Steinberg MediaBay Server" / "mediabay3.db"
-    return Path.home() / "AppData" / "Local" / "Steinberg" / "Steinberg MediaBay Server" / "mediabay3.db"
+    return system_folder("LOCALAPPDATA") / "Steinberg" / "Steinberg MediaBay Server" / "mediabay3.db"
 
 
 def _connect_readonly(db_path: Path) -> sqlite3.Connection:

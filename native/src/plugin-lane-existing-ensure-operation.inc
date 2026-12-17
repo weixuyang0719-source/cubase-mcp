@@ -2,6 +2,7 @@
 #include "bridge-edit-ambient.hpp"
 // Include after channel-volume-lane-operation.inc. Reuse current owner/key and constructor.
 #include "plugin-automation-section-core.hpp"
+#include "plugin-target-guard.hpp"
 struct ExistingPluginLaneEnsureScope {
  StripStandardTarget target;
  BridgeUnknown *access=nullptr,*owner=nullptr,*project=nullptr,*projectIdentity=nullptr,*generic=nullptr,*lane=nullptr,*descriptor=nullptr;
@@ -23,7 +24,7 @@ static void existingPluginLaneEmitParameterDiff(FILE*f,const PluginLaneParameter
  differenceCount+=a.rows.size()>common?a.rows.size()-common:b.rows.size()-common;
  fprintf(f,"\"parameter_diff\":{\"comparison_complete\":%s,\"before_count\":%zu,\"current_count\":%zu,\"difference_count\":%zu,\"max_reported\":8,\"rows\":[",captureComplete?"true":"false",a.rows.size(),b.rows.size(),differenceCount);
  for(size_t i=0;i<common&&shown<8;++i){const auto&x=a.rows[i];const auto&y=b.rows[i];bool meta=stripStandardInfoEqual(x.info,y.info);if(meta&&x.value==y.value)continue;
-  if(shown++)fputc(',',f);fprintf(f,"{\"index\":%zu,\"before_parameter_id\":%u,\"current_parameter_id\":%u,\"value_equal\":%s,\"before_value\":%.17g,\"current_value\":%.17g,\"metadata_equal\":%s,\"flags_equal\":%s,\"unit_id_equal\":%s,\"step_count_equal\":%s,\"default_value_equal\":%s,\"title_equal\":%s,\"short_title_equal\":%s,\"units_equal\":%s}",i,x.info.id,y.info.id,x.value==y.value?"true":"false",x.value,y.value,meta?"true":"false",x.info.flags==y.info.flags?"true":"false",x.info.unitId==y.info.unitId?"true":"false",x.info.stepCount==y.info.stepCount?"true":"false",x.info.defaultNormalizedValue==y.info.defaultNormalizedValue?"true":"false",! compat_pins::compare(x.info.title,y.info.title,sizeof(x.info.title))?"true":"false",! compat_pins::compare(x.info.shortTitle,y.info.shortTitle,sizeof(x.info.shortTitle))?"true":"false",! compat_pins::compare(x.info.units,y.info.units,sizeof(x.info.units))?"true":"false");
+  if(shown++)fputc(',',f);fprintf(f,"{\"index\":%zu,\"before_parameter_id\":%u,\"current_parameter_id\":%u,\"value_equal\":%s,\"before_value\":%.17g,\"current_value\":%.17g,\"metadata_equal\":%s,\"flags_equal\":%s,\"unit_id_equal\":%s,\"step_count_equal\":%s,\"default_value_equal\":%s,\"title_equal\":%s,\"short_title_equal\":%s,\"units_equal\":%s}",i,x.info.id,y.info.id,x.value==y.value?"true":"false",x.value,y.value,meta?"true":"false",x.info.flags==y.info.flags?"true":"false",x.info.unitId==y.info.unitId?"true":"false",x.info.stepCount==y.info.stepCount?"true":"false",x.info.defaultNormalizedValue==y.info.defaultNormalizedValue?"true":"false",controllerLabelEqual(x.info.title,y.info.title)?"true":"false",controllerLabelEqual(x.info.shortTitle,y.info.shortTitle)?"true":"false",controllerLabelEqual(x.info.units,y.info.units)?"true":"false");
  }
  for(size_t i=common;i<(a.rows.size()>b.rows.size()?a.rows.size():b.rows.size())&&shown<8;++i){bool added=i>=a.rows.size();const auto&r=added?b.rows[i]:a.rows[i];if(shown++)fputc(',',f);fprintf(f,"{\"index\":%zu,\"state\":\"%s\",\"parameter_id\":%u,\"value\":%.17g}",i,added?"added":"removed",r.info.id,r.value);}
  fprintf(f,"],\"reported\":%zu,\"truncated\":%s,\"index_aligned_strict_comparison\":true}",shown,differenceCount>shown?"true":"false");
@@ -38,6 +39,12 @@ static void ensureExistingPluginParameterLaneWire(FILE*f,void*channels,uint64_t 
  auto fail=[&](const char*e){fputs("\"ok\":false,\"create_called\":false,\"mutation_submitted\":false,\"error\":",f);jsonString(f,e);fputc('}',f);};
  unsigned long long pid=0,root=0;unsigned allowCreate=2;int consumed=0;
  if(!op||sscanf(op,"ensure_plugin_parameter_automation_lane:expected_pid=%llu:expected_root=%llx:create_if_missing=%u:%n",&pid,&root,&allowCreate,&consumed)!=3||!consumed||!root||pid!=GetCurrentProcessId()||allowCreate>1){fail("fresh_explicit_PID_root_and_create_policy_required");return;}
+ // D151 (plugin_target_identity_v1): optional "node=<hex>:controller=<hex>:" in front of the binding wire names the
+ // instance the caller observed (pid and root are this operation's own head). Checked on the target acquired below,
+ // before any owner/lane walk and long before the constructor; a different instance never gets a lane created.
+ plugin_target_guard::Guard guard;guard.pid=pid;guard.root=root;int guardBytes=0;
+ if(plugin_target_guard::parseNodeControllerPrefix(op+consumed,guard,guardBytes)){fail(plugin_target_guard::malformed);return;}
+ guard.present=guardBytes>0;consumed+=guardBytes;
  MixerAutomationBindingRequest r;
  // Deploy 19: loaded Channel Strip modules (section=Strips, slot 0..5, child 0) share this ensure join; see
  // plugin_automation_section::writerScope for the measured owner/collection evidence.
@@ -49,6 +56,10 @@ static void ensureExistingPluginParameterLaneWire(FILE*f,void*channels,uint64_t 
  NativeTransportState transport;const char*why=nullptr;if(!readNativeTransport(transport,&why)){fail("transport_unreadable");return;}
  ExistingPluginLaneEnsureScope s;const char*error=nullptr;
  if(!mixerAutomationBindingAcquire(channels,r,s.target,&error)){fail(error);return;}
+ if(guard.present){
+  auto rootNow=currentProjectOwned();unsigned long long observedRoot=(unsigned long long)(uintptr_t)rootNow,observedNode=(unsigned long long)(uintptr_t)s.target.nodeIdentity,observedController=(unsigned long long)(uintptr_t)s.target.controllerIdentity;if(rootNow)rootNow->release();
+  if(auto changed=plugin_target_guard::compare(guard,GetCurrentProcessId(),observedRoot,observedNode,observedController)){plugin_target_guard::emitRefusalMembers(f,guard,GetCurrentProcessId(),observedRoot,observedNode,observedController);fail(changed);return;}
+ }
  s.project=currentProjectOwned();s.projectIdentity=s.project?pluginStandardIdentity(s.project):nullptr;if(!s.project||(uintptr_t)s.project!=root||!s.projectIdentity||s.projectIdentity!=s.target.project||s.project->query(genericEventID,(void**)&s.generic)!=OK||!s.generic){fail("exact_current_project_root_required");return;}
  auto aq=((BridgeUnknown*)s.target.node)->query(controllerAccessIID,(void**)&s.access);void*unit=nullptr;
  if(aq!=OK||!s.access||!mixerAutomationBindingOwner(s.access,&unit)){fail("independent_controller_owner_required");return;}

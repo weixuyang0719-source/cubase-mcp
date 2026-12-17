@@ -4,6 +4,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
+from . import batch_scope
 from .mailbox import BridgeError, MailboxSession
 from .mixer import MixerChannel, read_mixer_state
 from .plugins import _CID, _RECEIPT, _channel_address, _integer, _page_wire, _parameter_page, _scan_cache
@@ -47,6 +48,7 @@ class InstrumentSlot(TypedDict):
     name: str | None
     plugin_id: NotRequired[str]
     parameter_read_error: NotRequired[str]
+    slot_power_on: NotRequired[bool | None]
 
 
 class InstrumentSlots(TypedDict):
@@ -119,10 +121,14 @@ def _instrument_rows(frame: dict, project: "Project", native: str | None) -> tup
     return rows, reported, total
 
 
+@batch_scope.fresh_reads()
 def read_instrument_slots(session: MailboxSession, project: "Project",
-                          channel_id: str | None = None, *, read_windows: Callable | None = None) -> InstrumentSlots:
+                          channel_id: str | None = None, *, read_windows: Callable | None = None,
+                          initial_mixer: dict | None = None, mixer_reader: Callable | None = None,
+                          include_power: bool = False) -> InstrumentSlots:
     native, serial = _channel_address(project, channel_id) if channel_id is not None else (None, None)
-    before = read_mixer_state(session, project)
+    reader = mixer_reader or read_mixer_state
+    before = initial_mixer if initial_mixer is not None else reader(session, project)
     candidates = {row["id"]: row for row in before["channels"] if row["role"] == "Synth"}
     if channel_id is not None and channel_id not in candidates:
         raise BridgeError("Choose a current Instrument mixer channel from mixer_state.")
@@ -131,7 +137,7 @@ def read_instrument_slots(session: MailboxSession, project: "Project",
     frame = session.call(command)
     rows, reported, total = _instrument_rows(frame, project, native)
 
-    after = read_mixer_state(session, project)
+    after = reader(session, project)
     channels = {row["id"]: row for row in after["channels"] if row["role"] == "Synth"}
     if channel_id is not None:
         if channel_id not in channels:
@@ -162,10 +168,14 @@ def read_instrument_slots(session: MailboxSession, project: "Project",
     for view, group in groups:
         for slot, channel_wire in group:
             try:
-                _, identity = _parameter_page(view, project, channel_wire, 0, 0, 1, section="Instrument")
+                verified_page, identity = _parameter_page(view, project, channel_wire, 0, 0, 1, section="Instrument")
             except BridgeError as exc:
                 slot["parameter_read_error"] = str(exc)
                 continue
+            # The optional switch belongs to the same qualified identity page.
+            # It is a point-in-time channel control, not a claim of DSP output.
+            if include_power and type(verified_page.get("instrument_slot_power_on")) is bool:
+                slot["slot_power_on"] = verified_page["instrument_slot_power_on"]
             slot["plugin_id"] = (
                 f"{slot['slot_id']}.0.{identity['node_identity_token']}.{identity['controller_identity_token']}"
             )

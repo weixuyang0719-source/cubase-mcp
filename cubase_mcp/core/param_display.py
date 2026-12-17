@@ -26,6 +26,17 @@ MAX_OPTIONS = 16               # legacy single-parameter requests only
 _UNIT_NAME_CACHE: dict[str, dict[int, str]] = {}
 
 
+def forget_unit_names(plugin_id: str | None = None, *, prefix: str | None = None) -> None:
+    """Clear cached IUnitInfo unit names for one instance, a slot/project prefix, or all instances."""
+    if plugin_id is not None:
+        _UNIT_NAME_CACHE.pop(plugin_id, None)
+    elif prefix is not None:
+        for key in [k for k in _UNIT_NAME_CACHE if k.startswith(prefix)]:
+            _UNIT_NAME_CACHE.pop(key, None)
+    else:
+        _UNIT_NAME_CACHE.clear()
+
+
 def unit_names(session: MailboxSession, project: Project, plugin_id: str) -> dict[int, str]:
     """Cached VST3 IUnitInfo unit_id -> hierarchical unit name ('Env 1', 'Filter > Env') for a plug-in instance.
 
@@ -39,7 +50,7 @@ def unit_names(session: MailboxSession, project: Project, plugin_id: str) -> dic
         reply = session.call(f"{PROGRAM_LISTS_OP}:{_head(project, plugin_id)}")
     except (BridgeError, ValueError):
         return {}
-    if reply.get("ok") is not True:
+    if reply.get("ok") is not True or not _instance(reply, plugin_id):
         return {}
     ui = reply.get("unit_info")
     rows = ui.get("units") if isinstance(ui, dict) else None
@@ -145,6 +156,8 @@ def options(session: MailboxSession, project: Project, plugin_id: str, parameter
         return None
     reply = session.call(f"inspect_mixer_parameter_options:{_scope(project, plugin_id, parameter_id)}"
                          f":option_offset=0:option_limit={step_count + 1}")
+    if not _instance(reply, plugin_id):
+        raise BridgeError("Plug-in instance changed during parameter read. Refresh plugins_read_slots.")
     rows = reply.get("options") if reply.get("ok") is True else None
     if not isinstance(rows, list) or len(rows) != step_count + 1 or not all(r.get("ok") is True for r in rows):
         return None
@@ -156,6 +169,8 @@ def current_text(session: MailboxSession, project: Project, plugin_id: str, para
     """Text for the current value of a continuous parameter whose plain value equals its normalized value."""
     reply = session.call(f"inspect_mixer_parameter_plain_values:{_scope(project, plugin_id, parameter_id)}"
                          f":plain_values={_double_hex(normalized)}")
+    if not _instance(reply, plugin_id):
+        raise BridgeError("Plug-in instance changed during parameter read. Refresh plugins_read_slots.")
     rows = reply.get("values") if reply.get("ok") is True else None
     if not isinstance(rows, list) or len(rows) != 1 or rows[0].get("ok") is not True:
         return None
@@ -232,6 +247,103 @@ def write_details(entry: dict) -> dict:
     if entry.get("display_status") == "no_text":
         details["normalized_only"] = True
     return details
+
+
+def _read_label_pages(session, project, plugin_id: str, ids: list[int]) -> dict[int, dict]:
+    """The native limit is per read. Never use page one as proof of page two's owner."""
+    from .batch_scope import fresh_reads
+
+    _, section, slot, _, _ = _parameter_address(project, plugin_id)
+    seen: dict[int, dict] = {}
+    with fresh_reads():
+        for start in range(0, len(ids), 256):
+            page = ids[start:start + 256]
+            reply = parameter_values(session, project, plugin_id, page, steps=False)
+            if (not isinstance(reply, dict) or reply.get("ok") is not True
+                    or reply.get("complete") is False or reply.get("table_complete") is False
+                    or reply.get("target_unchanged") is False or reply.get("project_root_unchanged") is False
+                    or reply.get("section", section) != section or reply.get("slot", slot) != slot
+                    or reply.get("setter_called") is True or reply.get("read_only") is False
+                    or not reply.get("node_identity_token") or not reply.get("controller_identity_token")
+                    or not _instance(reply, plugin_id) or not isinstance(reply.get("parameters"), list)):
+                break
+            eligible = set(page)
+            for row in reply["parameters"]:
+                pid = row.get("id") if isinstance(row, dict) else None
+                if type(pid) is int and pid in eligible:
+                    seen[pid] = row if pid not in seen else {}
+    return seen
+
+
+def refresh_current_text(session, project, plugin_id: str, result: dict) -> None:
+    """Some labels lag the controller until processing. Never retry a gesture to fill in text.
+
+    For changed parameters with late text, make one fresh list read, outside
+    the write / re-resolution branch. Merge missing-label work into that read.
+    Keep the value observed in the write, even if the user has since moved it.
+    """
+    from .mailbox import ModalDialogUp
+
+    wanted, ids = {}, []
+    for change in result.get("changes") or ():
+        if (not isinstance(change, dict) or type(change.get("parameter_id")) is not int
+                or change.get("confirmed") is not True or change.get("changed") is not True
+                or not _finite_number(change.get("after_normalized"))):
+            continue
+        inline = has_text(change.get("display_after"))
+        if change.get("target_formatter") != "current_only" and inline:
+            continue
+        pid = change["parameter_id"]
+        wanted[pid] = change
+        if inline or change.get("display_status") != "no_text":
+            ids.append(pid)
+    if not wanted:
+        return
+    seen = {}
+    reason = "post_read_unavailable"
+    if (ids and not result.get("result_unknown") and not result.get("receipt_pending")
+            and not result.get("pending_batch") and result.get("status") in ("applied", "no_change")):
+        try:
+            seen = _read_label_pages(session, project, plugin_id, ids)
+        except ModalDialogUp as exc:
+            reason = "post_read_busy"
+            result.update(status="partial", busy=True, reason="modal_dialog_open", dialogs=exc.names,
+                          post_read_request_id=str(exc.request_id), written=True, retryable=False,
+                          automatic_retry_allowed=False,
+                          error="Parameters were written. A dialog blocked the display read. Do not repeat the write.")
+        except MemoryError:
+            reason = "post_read_memory_pressure"
+        except (BridgeError, ValueError, OSError, TypeError, OverflowError):
+            pass
+
+    for pid, change in wanted.items():
+        row = seen.get(pid, {})
+        value = change["after_normalized"]
+        inline = change.get("display_after")
+        current = row.get("normalized")
+        txt = None
+        status = "no_text" if change.get("display_status") == "no_text" else reason
+        if row.get("known") is True and _finite_number(current) and 0 <= current <= 1:
+            if not math.isclose(current, value, abs_tol=1e-12, rel_tol=0):
+                status = "value_moved"
+            elif (("step_count" in change and row.get("step_count", change["step_count"]) != change["step_count"])
+                  or (change.get("units", "") != (row.get("units") or "") and "step_count" in change)
+                  or not isinstance(row.get("units") or "", str)):
+                status = "metadata_changed"
+            elif row.get("display_result", 0) == 0:
+                txt = write_text(row.get("display"), row.get("units"))
+                status = "plugin" if txt else "no_text"
+        extra = {"display_status": status, "display_source": "post_write_read" if txt else "unavailable"}
+        if has_text(inline) and txt != inline:
+            extra["display_in_write"] = inline
+        if not txt:
+            extra["normalized_only"] = True
+        elif _finite_number(row.get("plain")):
+            extra["plain_after"] = row["plain"]
+        # Do not replace the controller result or the target conversion.
+        change.update(extra, display_after=txt)
+        result.setdefault("_after_by_id", {})[pid] = txt, value
+        result.setdefault("_details_by_id", {}).setdefault(pid, {}).update(extra)
 
 
 def automation_displays(session, project, plugin_id: str, pid: int, points: list[dict]) -> dict:
@@ -348,6 +460,8 @@ def _add_ranges(session: MailboxSession, project: Project, plugin_id: str, param
                                  f":format={enc}")
         except (BridgeError, ValueError):
             continue
+        if isinstance(reply, dict) and not _instance(reply, plugin_id):
+            raise BridgeError("Plug-in instance changed during parameter read. Refresh plugins_read_slots.")
         for r in reply.get("formats") or [] if isinstance(reply, dict) else []:
             if r.get("formatter_ignores_requested_value") is True and r.get("id") in part:
                 native_blind.add(r["id"])
@@ -676,7 +790,11 @@ def parse_many(session: MailboxSession, project: Project, plugin_id: str, texts:
         return None
     try:
         reply = parameter_values(session, project, plugin_id, sorted(clean), steps=True, parse=clean)
-    except (BridgeError, ValueError):
+    except BridgeError as exc:
+        if "instance changed" in str(exc).casefold():
+            raise
+        return None
+    except ValueError:
         return None
     if reply is None or reply.get("ok") is not True:
         return None
@@ -690,6 +808,18 @@ NEEDS_PROBE = "display_text_needs_probe"
 class ProbeRefused(ValueError):
     """A display text that only a probe could map, and the probe was not possible (unsafe parameter, transport playing,
     an older bridge). Nothing was written."""
+
+
+class ProbeSideEffect(BridgeError):
+    """The display probe (a WRITE: set briefly, read text, restore) left or may have left a side effect: a value it
+    could not restore, or a set/restore that ran on another instance than the one named. Never an ordinary refusal:
+    it carries the native request id, the raw restore_failures (original_normalized / current_normalized) and the
+    instance difference in `detail`, and its outcome is never 'not_submitted', so no layer re-runs the call."""
+
+    def __init__(self, message: str, *, outcome: str = "applied", request_id: int | None = None,
+                 detail: dict | None = None) -> None:
+        super().__init__(message, outcome=outcome, request_id=request_id)
+        self.detail = dict(detail or {})
 
 
 def _resolve_by_probe(session: MailboxSession, project: Project, plugin_id: str, texts: dict[int, str],
@@ -711,12 +841,85 @@ def _resolve_by_probe(session: MailboxSession, project: Project, plugin_id: str,
         return reply
     wire = (f"{RESOLVE_OP}:{_head(project, plugin_id)}:ids={','.join(str(int(i)) for i in sorted(needs))}"
             ":parse=" + ",".join(f"{int(k)}@{_utf16_hex(v)}" for k, v in sorted(needs.items())))
-    res = session.call(wire, writes=True)
-    failures = res.get("restore_failures") or []
-    if failures:
-        raise BridgeError("Nothing was set by plugin_parameters_set, but the display probe could not put back the value "
-                          f"it tried: {failures} (Cubase Undo does not cover a probe). Set those parameters to their "
-                          "original_normalized with plugin_parameters_set(normalized=...).", outcome="applied")
+    # D151 (core/target_guard.py): the probe SETS values. On a bridge that advertises plugin_target_identity_v1 the
+    # request names the root/node/controller this plugin_id stands for and the bridge compares them with the target it
+    # acquired before the first set: an instance swapped in since the values read is never probed (nothing to restore).
+    from . import target_guard
+    _native, _section, _slot, node, controller = _parameter_address(project, plugin_id)
+    guard = target_guard.suffix(project, node, controller)
+    if guard is not None:
+        wire += f":{guard}"
+    try:
+        res = session.call(wire, writes=True)
+    except ValueError as exc:  # the mailbox words a first-write refusal as PreWriteRefusal
+        code = target_guard.refusal_code(exc) if guard is not None else None
+        if code is None:
+            raise
+        raise target_guard.refusal_error(code, getattr(exc, "reply", None),
+                                         request_id=getattr(exc, "request_id", None)) from exc
+    if not isinstance(res, dict):
+        raise ProbeSideEffect("The display probe returned no readable reply, so whether it set and restored the "
+                              "parameter is unknown. Read the parameter before any further write.",
+                              outcome="unknown", detail={"parameters": sorted(needs)})
+    # The side effect is read BEFORE the identity verdict: a probe that set a value and could not put it back is
+    # reported as exactly that, whatever else is wrong with the reply (review 2026-12-17, P0-3).
+    failures = [dict(f) for f in res.get("restore_failures") or [] if isinstance(f, dict)]
+    raw_failures = res.get("restore_failures")
+    setter = res.get("setter_called")
+    sets = res.get("probe_sets")
+    # Only an explicit native "no setter ran" counts as nothing touched.
+    touched = setter is True or (type(sets) is int and sets > 0) or bool(raw_failures)
+    untouched = not touched and (setter is False or res.get("write_attempted") is False)
+    same_instance = _instance(res, plugin_id) and res.get("target_unchanged") is not False
+    restore_failed = bool(raw_failures) or res.get("error") == "probe_restore_failed_after_retry_see_restore_failures"
+    if guard is not None and untouched and not restore_failed:
+        target_guard.raise_if_refused(res)
+    if restore_failed or not same_instance:
+        try:
+            _native, _section, _slot, want_node, want_ctrl = _parameter_address(project, plugin_id)
+        except Exception:  # noqa: BLE001 - the report must not fail on its own formatting
+            want_node = want_ctrl = None
+        detail = {
+            "request_id": str(res.get("id")) if res.get("id") is not None else None,
+            "native_error": res.get("error"),
+            "setter_called": setter, "probe_sets": sets,
+            "restore_failures": failures if failures else (raw_failures or []),
+            "host_undo_entry": bool(res.get("host_undo_entry")),
+            "parameters": sorted(needs),
+            "automatic_retry_allowed": False, "retryable": False,
+        }
+        if not same_instance:
+            detail["instance_changed"] = {
+                "requested": {"plugin_id": plugin_id, "node": want_node, "controller": want_ctrl},
+                "observed": {"node": res.get("node_identity_token"), "controller": res.get("controller_identity_token"),
+                             "target_unchanged": res.get("target_unchanged")},
+            }
+        if restore_failed:
+            where = ("the plug-in now in that slot (NOT the requested plugin_id)" if not same_instance
+                     else "this plug-in")
+            raise ProbeSideEffect(
+                "plugin_parameters_set did not write the requested value, but its display probe set a value on "
+                f"{where} and could not put it back: restore_failures={failures if failures else raw_failures} "
+                f"(request {detail['request_id']}; Cubase Undo does not cover a probe). "
+                + (f"The slot holds instance {res.get('node_identity_token')}.{res.get('controller_identity_token')}, "
+                   f"the request named {want_node}.{want_ctrl}: read plugins_read_slots and decide with the user "
+                   "which instance to repair; the old plugin_id is not written again. " if not same_instance else
+                   "To repair, set each listed id to its original_normalized with "
+                   "plugin_parameters_set(normalized=...). ")
+                + "Not repeated automatically.",
+                outcome="applied", request_id=res.get("id"), detail=detail)
+        if not untouched:
+            # Another instance was in the slot while the probe ran and the bridge reports no restore failure: its
+            # values were set briefly (or the reply does not say) on an instance this call did not name.
+            raise ProbeSideEffect(
+                "The plug-in in that slot changed during the display probe: the probe ran on instance "
+                f"{res.get('node_identity_token')}.{res.get('controller_identity_token')}, not on the requested "
+                f"{want_node}.{want_ctrl} (request {detail['request_id']}, probe_sets={sets}, no restore failure "
+                "reported). The requested value was not written and the conversion is discarded. Refresh "
+                "plugins_read_slots; not repeated automatically.",
+                outcome="applied" if touched else "unknown", request_id=res.get("id"), detail=detail)
+        raise BridgeError("Plug-in instance changed during parameter display probe (no value was set). "
+                          "Refresh plugins_read_slots.", request_id=res.get("id"))
     rows = {r.get("id"): r for r in res.get("parses") or [] if isinstance(r, dict)}
     parses = []
     for row in reply.get("parses") or []:
@@ -835,6 +1038,8 @@ def _normalized_for_text(session: MailboxSession, project: Project, plugin_id: s
     else:
         reply = session.call(f"inspect_mixer_parameter_display_values:{_scope(project, plugin_id, parameter_id)}"
                              f":display_values={_utf16_hex(text)}")
+        if not _instance(reply, plugin_id):
+            raise BridgeError("Plug-in instance changed during parameter read. Refresh plugins_read_slots.")
         rows = reply.get("values") if isinstance(reply.get("values"), list) else []
         row = rows[0] if rows else {}
         norm = row.get("mapped_normalized")

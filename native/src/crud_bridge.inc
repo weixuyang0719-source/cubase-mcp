@@ -20,6 +20,8 @@ static unsigned long long bridgeQpcMicros(const LARGE_INTEGER& from,const LARGE_
     if(!bridgeQpcFrequency.QuadPart||to.QuadPart<from.QuadPart)return 0;
     return (unsigned long long)((to.QuadPart-from.QuadPart)*1000000.0/(double)bridgeQpcFrequency.QuadPart);
 }
+#include "native-handler-phases.hpp"
+#include "volume-wal.hpp"
 static void bridgeRememberOp(const char* op){
     size_t n=0;for(;op&&op[n]&&op[n]!=':'&&n+1<sizeof(bridgeTimedOp);++n){const char c=op[n];bridgeTimedOp[n]=((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_')?c:'_';}
     bridgeTimedOp[n]=0;
@@ -35,8 +37,8 @@ static void bridgePublicationLog(const char* event,unsigned long long id,unsigne
          MoveFileExW(path,rotated,MOVEFILE_REPLACE_EXISTING);}}  // best effort: on failure the log keeps growing
     FILE* log=nullptr;_wfopen_s(&log,path,L"ab");
     if(log){
-        fprintf(log,"{\"event\":\"%s\",\"id\":%llu,\"pid\":%lu,\"thread\":%lu,\"tick_ms\":%llu,\"attempts\":%u,\"error\":%d,\"archive_saved\":%s,\"archive_error\":%lu,\"archive_retention_complete\":%s,\"archive_pruned\":%u,\"op\":\"%s\",\"handler_us\":%llu,\"pumped_ticks\":%u,\"max_stall_us\":%llu}\n",
-            event,id,GetCurrentProcessId(),GetCurrentThreadId(),GetTickCount64(),attempts,error,pendingReply.archive().saved?"true":"false",pendingReply.archive().error,pendingReply.archive().retentionComplete?"true":"false",pendingReply.archive().pruned,bridgeTimedOp,bridgeHandlerUs,bridgePumpedTicks,bridgeMaxStallUs);
+        fprintf(log,"{\"event\":\"%s\",\"id\":%llu,\"pid\":%lu,\"thread\":%lu,\"tick_ms\":%llu,\"attempts\":%u,\"error\":%d,\"archive_saved\":%s,\"archive_error\":%lu,\"archive_retention_complete\":%s,\"archive_pruned\":%u,\"op\":\"%s\",\"handler_us\":%llu,\"pumped_ticks\":%u,\"max_stall_us\":%llu%s%s}\n",
+            event,id,GetCurrentProcessId(),GetCurrentThreadId(),GetTickCount64(),attempts,error,pendingReply.archive().saved?"true":"false",pendingReply.archive().error,pendingReply.archive().retentionComplete?"true":"false",pendingReply.archive().pruned,bridgeTimedOp,bridgeHandlerUs,bridgePumpedTicks,bridgeMaxStallUs,native_phases::active.field(id),volume_wal::writer.receipt(id));
         fclose(log);
     }
     ReleaseSRWLockExclusive(&bridgeLogLock);
@@ -322,14 +324,14 @@ static void CALLBACK bridgeTick(HWND,UINT,UINT_PTR,DWORD){
     }
     lastRequest=id;bridgeBusy=true;bridgeBusySince=GetTickCount();bridgeBusyWarning=false;
     bridgeRememberOp(op);bridgeHandlerUs=0;bridgeMaxStallUs=0;bridgePumpedTicks=0;
-    LARGE_INTEGER handlerStart{};QueryPerformanceCounter(&handlerStart);bridgeLastTickQpc=handlerStart;
+    LARGE_INTEGER handlerStart{};QueryPerformanceCounter(&handlerStart);bridgeLastTickQpc=handlerStart;native_phases::active.start(id,handlerStart);
     struct RequestGuard{~RequestGuard(){bridgeBusy=false;if(bridgeStopping)stopBridge();}} requestGuard;
     {try{if(operationReadError)fprintf(out,"{\"id\":%llu,\"pid\":%lu,\"thread\":%lu,\"protocol\":1,\"ok\":false,\"error\":\"%s\",\"executed\":false}",id,GetCurrentProcessId(),GetCurrentThreadId(),operationReadError);else if(operationOverflow)fprintf(out,"{\"id\":%llu,\"pid\":%lu,\"thread\":%lu,\"protocol\":1,\"ok\":false,\"error\":\"operation_too_long_or_extra_token\",\"executed\":false}",id,GetCurrentProcessId(),GetCurrentThreadId());else writeSnapshot(out,id,op);}catch(...){
             fclose(out);pendingReply.discard();
             logEvent("bridge.reply_handler_exception");
             bridgePublicationLog("handler_exception_unknown_result",id,0,0);return;
         }
-        {LARGE_INTEGER handlerEnd{};QueryPerformanceCounter(&handlerEnd);bridgeHandlerUs=bridgeQpcMicros(handlerStart,handlerEnd);
+        {LARGE_INTEGER handlerEnd{};QueryPerformanceCounter(&handlerEnd);bridgeHandlerUs=bridgeQpcMicros(handlerStart,handlerEnd);native_phases::active.finish(handlerEnd);
          const auto tail=bridgeQpcMicros(bridgeLastTickQpc,handlerEnd);if(tail>bridgeMaxStallUs)bridgeMaxStallUs=tail;
          // Append the timing as the reply's last members, only when the handler closed a JSON object.
          int before=EOF;if(!ferror(out)&&!fflush(out)&&!fseek(out,-2,SEEK_END)&&(before=fgetc(out))!=EOF&&before!='{'&&fgetc(out)=='}'&&!fseek(out,-1,SEEK_END))

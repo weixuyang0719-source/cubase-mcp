@@ -85,6 +85,14 @@ class Playback(Frame):
             return dict(super().one(cmd),fast_path_bpm=self.bpm)
         if op == SET:
             _,action,scope=cmd.split(":",2)
+            # Batch stop and restart carry their preconditions into the bridge.
+            if action == "stop_for_move":
+                assert not self.recording
+                action = "stop"
+            elif action.startswith("play_after_move="):
+                assert not self.playing and not self.recording
+                assert float(action.split("=")[1]) == self.seconds
+                action = "play"
             assert scope==self.project.wire and action in ("play","stop")
             self.clock += self.costs.get(QUICK,0.)
             if self.manual:

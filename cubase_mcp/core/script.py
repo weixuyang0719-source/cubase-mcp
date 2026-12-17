@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from functools import cmp_to_key
 from typing import Any
 
+from .aci_errors import Receipt, receipt
 from .batch import ALWAYS_KEEP, NOT_BATCHABLE, dispatch_plan, failure_of, plan_not_submitted, plan_unknown
 from .cooperation import paused
 
@@ -70,6 +71,7 @@ class Host:
     # `plan([(real, args), ...]) -> [(result, failed, ran), ...]` when a result is needed (or before any other call).
     plannable: Callable[[str, dict[str, Any]], bool] | None = None
     plan: Callable[[list[tuple[str, dict[str, Any]]]], Awaitable[list[tuple[Any, str | None, bool]]]] | None = None
+    is_write_call: Callable[[str, dict[str, Any]], bool] | None = None
 
 
 class ScriptInvalid(Exception):
@@ -449,6 +451,7 @@ class _Interp:
         self.line = 0
         self.calls_run = self.writes_ok = self.calls_failed = 0
         self.log: list[dict[str, Any]] = []
+        self.receipts = Receipt()
         self.handled: list[dict[str, Any]] = []   # failed tool calls the script caught (full detail)
         self.printed: list[str] = []
         self.printed_chars = 0
@@ -1483,6 +1486,8 @@ class _Interp:
         for (name, args, pending, line), (result, failed, ran) in zip(queue, outcomes):
             if result is not None:
                 result = _private_result(result)
+                if ran:
+                    failed = failed or failure_of(result)
             pending.done, pending.value, pending.failed = True, result, failed
             self.line = line
             if not ran:
@@ -1566,7 +1571,7 @@ class _Interp:
             self.printed.extend(tail)
 
     def record(self, name: str, args: dict[str, Any], result: Any, failed: str | None, ran: bool) -> None:
-        write = self.host.is_write(name)
+        write = self.host.is_write_call(name, args) if self.host.is_write_call else self.host.is_write(name)
         action = args.get("action") if isinstance(args, dict) else None
         label = f"{name}:{action}" if isinstance(action, str) else name
         facts = {k: result[k] for k in LOG_FACTS if isinstance(result, dict) and k in result
@@ -1574,6 +1579,16 @@ class _Interp:
         entry: dict[str, Any] = {"line": self.line, "tool": label, "ok": 0 if failed else 1}
         if write:
             entry["write"] = True
+            if failed and ran:
+                risk = receipt(result)
+                self.receipts.include(risk)
+                facts.update(risk.flags())
+                if isinstance(result, dict):
+                    facts.update({k: result[k] for k in ("request_id", "receipt_id", "retain_request_id",
+                                  "failed_outcome", "failed_batch_outcome", "stage_outcome")
+                                  if isinstance(result.get(k), (str, int))})
+                    if isinstance(issue := result.get("kontakt_failure"), dict):
+                        facts["kontakt_failure"] = issue
         if facts:
             entry["facts"] = facts
         if failed:
@@ -1754,11 +1769,15 @@ async def run(code: str, host: Host, limits: Limits = Limits()) -> dict[str, Any
                            "the script did not finish" + (" (error.result is the failed call's full answer)."
                                                           if failed_tool else "."))
         else:
-            out["note"] = "No write completed; the script did not finish."
+            out["note"] = "No successful earlier write is recorded. Check the failed step for any effects."
     if stop is not None:
         out["resume"] = _resume_report(tree, host, it.log, out["stopped_at_line"], stop)
         if stop.get("uncertain_plan"):
             out.update(result_unknown=True, note=out["resume"]["how_to_resume"])
+    if it.receipts.no_retry:
+        out.update(it.receipts.flags(), note=it.receipts.advice())
+        if "resume" in out:
+            out["resume"]["how_to_resume"] = out["note"]
     if it.handled:
         out["handled_failures"] = it.handled
     out["elapsed_seconds"] = round(time.monotonic() - it.t0, 3)
@@ -1784,11 +1803,37 @@ def _resume_report(tree: ast.AST, host: Host, log: list[dict[str, Any]], line: i
                    or "Nothing was written" in err or "Nothing was run" in err
                    or "[no Cubase write was made by this call]" in err
                    or (isinstance(result, dict) and (result.get("written") is False or result.get("nothing_ran") is True)))
-        effect = "nothing written" if nothing else (
-            f"the tool answered status={status!r}: read error.result for what it did" if status else "unknown")
+        risk = receipt(result)
+        effect = ("receipt pending" if risk.pending else "unknown" if risk.unknown else
+                  "partial" if risk.partial else "nothing written" if nothing else
+                  f"the tool answered status={status!r}: read error.result for what it did" if status else "unknown")
         rep["failed_call"] = {"line": line, "tool": stop.get("tool"), "effect": effect}
-        if effect == "unknown" and host.is_write(str(stop.get("tool") or "")):
-            unknown.append({"line": line, "tool": stop.get("tool")})
+        name = str(stop.get("tool") or "")
+        write = host.is_write_call(name, stop.get("args") or {}) if host.is_write_call else host.is_write(name)
+        if isinstance(result, dict) and isinstance(result.get("kontakt_failure"), dict):
+            rep["failed_call"]["kontakt_failure"] = result["kontakt_failure"]
+        if effect == "unknown" and write and "kontakt_failure" not in rep["failed_call"]:
+            unknown.append({"line": line, "tool": name})
+    # Include earlier failures even if the script caught ToolFailed before stopping elsewhere.
+    for entry in log:
+        if not entry.get("write") or not entry.get("error") or entry.get("not_run"):
+            continue
+        facts = entry.get("facts", {})
+        location = {"line": entry["line"], "tool": entry["tool"].partition(":")[0]}
+        if facts.get("result_unknown"):
+            issue = facts.get("kontakt_failure", {})
+            stage = issue.get("unknown_stage") or issue
+            record = {**location, **{k: stage[k] for k in
+                      ("request_id", "receipt_id", "retain_request_id", "editor_receipt", "path", "track", "slot")
+                      if k in stage}}
+            if record not in unknown:
+                unknown.append(record)
+        if facts.get("receipt_pending"):
+            # A routing request can own a different receipt from the initial instrument load.
+            pending = facts.get("kontakt_failure") or facts
+            rep.setdefault("pending", []).append({**location, **{k: pending[k] for k in
+                    ("request_id", "receipt_id", "retain_request_id", "editor_receipt", "path", "track", "slot")
+                    if k in pending}})
     rep["unknown"] = unknown
     # An explicit finally may have run after the original failure, including a cleanup write.
     reached = {(e["line"], e["tool"].partition(":")[0]) for e in log}
@@ -1797,8 +1842,10 @@ def _resume_report(tree: ast.AST, host: Host, log: list[dict[str, Any]], line: i
                     and n.lineno > line} - reached)
     modal = isinstance(stop.get("result"), dict) and stop["result"].get("reason") == "modal_dialog_open"
     if stop.get("uncertain_plan") or (modal and stop["result"].get("result_unknown")):
-        rep["unknown"] = stop.get("uncertain_plan") or [{"line": line, "tool": stop.get("tool")}]
-        if {"line": line, "tool": stop.get("tool")} in rep["unknown"]:
+        for item in stop.get("uncertain_plan") or [{"line": line, "tool": stop.get("tool")}]:
+            if item not in rep["unknown"]:
+                rep["unknown"].append(item)
+        if "failed_call" in rep and {"line": line, "tool": stop.get("tool")} in rep["unknown"]:
             rep["failed_call"]["effect"] = "unknown"
         later = set(later) - {(item["line"], item["tool"]) for item in rep["unknown"]}
         rep["not_reached"] = [{"line": ln, "tool": name} for ln, name in sorted(later)]
@@ -1807,6 +1854,8 @@ def _resume_report(tree: ast.AST, host: Host, log: list[dict[str, Any]], line: i
                                 else "Read back every uncertain target. Do not replay this group.")
         return rep
     rep["not_reached"] = [{"line": ln, "tool": name} for ln, name in later]
-    rep["how_to_resume"] = ("Do not repeat written_ok calls; send a script with the failed call (fixed) and the "
-                            "not_reached calls. Calls inside a loop that stopped part-way are listed by line only.")
+    rep["how_to_resume"] = ("Read back every uncertain target. Do not replay the failed call or batch."
+                             if unknown else
+                             "Keep completed work. Check the failed call and not_reached list before continuing. "
+                             "A loop may have completed earlier iterations.")
     return rep

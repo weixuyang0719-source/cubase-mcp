@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable
 import os
+from ..system_paths import folder as system_folder
 from pathlib import Path
 import re
 import unicodedata
@@ -38,7 +39,7 @@ def _fold(text: str) -> str:
 
 
 def _catalog(roots: _Paths | None):
-    roaming = os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming"
+    roaming = system_folder("APPDATA")
     default = Path(roaming) / "Steinberg" / "Track Presets" / "Multi"
     directories = [default]
     if roots is not None:

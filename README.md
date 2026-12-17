@@ -1,4 +1,4 @@
-# Cubase MCP · 私人试测版
+# Cubase MCP · 私人试测版 1.3.0
 
 这是一个让 MCP 客户端读取和操作 Cubase 工程的 Windows 项目，包含 Python stdio 服务、Cubase 进程内的 C++ 桥和可选的音频监听扩展。这里最希望得到的反馈是，**换一台电脑、换一个制作人，哪些操作能一次做对，哪些回执看起来成功，工程里却没变。**
 
@@ -9,17 +9,19 @@
 | 有相同版本，想验证实机 | [第二步](#第二步-核对宿主与构建) · [试测步骤和反馈模板](docs/TESTING.md) |
 | 研究实时音频回听 | [可选监听扩展](extensions/codex-listen/README.md) |
 
-## 1.2.0 建议先测什么
+## 1.3.0 从哪里开始
 
-请先按[大工程对照指南](docs/PAGING.md)试一次读取 1 条、128 条和整条鼓轨。再手动改事件静音、插入一个事件，检查是否马上读到变化。另可测试[分轨导出与批量复制](docs/INTERACTION.md)和[可选乐句监听](extensions/codex-listen/README.md)。
+1. **想试试印象里最难改的音色**，可以先运行下方 `scripts/synth_roundtrip.py`。它会生成一个临时 Vital 文件，通过 `synth_patch` 把 Release 调到 85 ms，另存并读回。然后按[音色编辑示例](docs/SYNTH.md)换成自己的预设。需要用真实插件离线试听时，再构建[可选合成器宿主](extensions/synth-host/README.md)。
+2. **想测 Kontakt 8**，在测试工程中选择机架，用 `kontakt_rack` 读取槽位、控制来源，再试分层加载或路由。[1.3.0 试测清单](docs/UPGRADE-1.3.md)列出了调用和环境要求。
+3. **想测大工程协作**，按[大工程对照指南](docs/PAGING.md)读取音频事件，在两次读取之间改一次静音或换一次乐器。请分开记录等待回执的时间、拖动时最长的停顿和播放有没有断音。
 
-从上一版更新时，请在本仓库根目录用原虚拟环境的 Python 重新安装本包，重新编译配套原生桥，再按原生指南切换版本和重连客户端。仅试离线用例时不需要切换任何已安装的桥。
+从旧版升级请先看[更新和回退](docs/UPGRADE-1.3.md)。普通入口继续默认关闭监听。仅查看代码、枚举工具或跑离线用例时，原有 Cubase 和桥可以保持原样。
 
 ## 支持范围
 
 目标是 **Windows x64、Cubase Pro 15.0.30，Cubase15.exe 文件版本 15.0.30.287**。本桥依赖这一构建的内部对象布局与宿主行为。即使市场版本相同，文件指纹也可能不同。其他构建及 Cubase 16 可以先参考工具契约和离线测试，不能据此推定原生兼容。请使用自己的合法安装。
 
-本次私测版 1.2.0 在 1.1.0 上加入按范围取回乐句、播放与定位响应优化、回执后台归档和按页读取音频事件。未分发本机的 Windows 电源策略或系统调度配置。为了让另一台机器可用，调整了个人路径、空白模板来源和原生版本校验的表达方式。**本机原版的真机结果不等于这个移植版的真机结果。** 详见 [验收范围](docs/VALIDATION.md)。试测请先保存并关闭个人工程，在可丢弃工程进行。请勿转发仓库内容、配置文件、原始日志或未经授权的音乐。
+这一版基于 D153 的客户端和原生桥整理。通信邮箱、空白模板、素材库和辅助程序使用试测者本机的配置。仓库只提供源码及离线用例，保留了 Windows 上的目标版本检查。详见[验收范围](docs/VALIDATION.md)。实机试测请先保存个人工程并使用独立副本。请勿转发仓库内容、个人配置、原始日志或未经授权的音乐。
 
 ## 第一步 离线试跑
 
@@ -32,12 +34,13 @@ $python = ".\.venv\Scripts\python.exe"
 & $python -B -m unittest discover -s tests -v
 & $python scripts/catalog.py --profile full
 & $python scripts/catalog.py --tool part_duplicate
+& $python scripts/synth_roundtrip.py
 & $python scripts/midi_roundtrip.py
 ```
 
 最后一条会生成一个带变速、两条乐器轨和延音踏板的临时 MIDI 文件，让 MCP 依次检查、拆分、合并，再独立核对事件。看到 `PASS` 就完成了第一轮功能测试，材料会随临时目录一起清理。
 
-工具枚举在临时目录启动真正的 stdio 服务，只做初始化和 `tools/list`。三个配置依次为 `core` 49 项、`full` 79 项、`maintenance` 82 项。建议首轮使用 full。要导出接口供另一套程序对接，可以运行以下命令，新文件会落在本地。
+工具枚举在临时目录启动真正的 stdio 服务，只做初始化和 `tools/list`。三个配置依次为 `core` 49 项、`full` 81 项、`maintenance` 84 项。建议首轮使用 full。要导出接口供另一套程序对接，可以运行以下命令，新文件会落在本地。
 
 ```powershell
 & $python scripts/catalog.py --profile full --json tools.local.json

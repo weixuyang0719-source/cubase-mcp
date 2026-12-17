@@ -83,7 +83,7 @@ static const char* scan(Capture& capture, std::vector<Ptr>& cursors) {
     const auto begin = bridge_edit::nowUs();
     size_t observed = 0;
     while (!cursors.empty()) {
-        if (observed && (observed >= 32 || bridge_edit::nowUs() - begin >= 12000)) break;
+        if (observed && (observed >= 256 || bridge_edit::nowUs() - begin >= 6000)) break;
         auto& mark = capture.stack.back();
         auto* iterator = cursors.back().get();
         if (slot<Flag>(iterator,4)(iterator)) {
@@ -202,7 +202,16 @@ static void run(FILE* f, unsigned long long request, const char* arg) try {
             invalidate();
             return;
         }
-        if (const char* error = scan(pending,cursors)) {
+        // Scope page-region metadata to one synchronous walk. No cache or
+        // native cursor survives the callback. Check history and active root
+        // outside this window. Leave a separate turn for selection and output.
+        const char* error = nullptr;
+        auto visit = [&]{
+            NativeRegionCacheScope regions;
+            error = scan(pending,cursors);
+        };
+        if (!nativeGuardedWindow(visit,"overview_page_scan")) error="overview_scan_read_fault";
+        if (error) {
             pending = {};
             controlError(f,error);
             return;

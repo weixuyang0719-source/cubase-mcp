@@ -47,19 +47,22 @@ static const char* const kBridgeDynamicWirePrefixes[]={
  "inspect_existing_automation_points_batch:",   // build 59: owner list; apbParseV12 walks pointers into std::vector, no fixed copy
 };
 static bool bridgeDynamicWirePrefix(const std::string&op){for(const char*p:kBridgeDynamicWirePrefixes){const size_t n=strlen(p);if(op.size()==n&&! compat_pins::compare(op.data(),p,n))return true;}return false;}
-template<size_t Capacity>static int bridgeReadOperationDynamic(FILE*request,unsigned long long&id,std::string&op,bool&overflow,const char*&error){
+template<size_t Capacity>static int bridgeReadOperationDynamic(FILE*request,unsigned long long&id,std::string&op,bool&overflow,const char*&error,unsigned long long consumed=0){
  static_assert(Capacity>=2,"operation buffer needs payload and NUL");overflow=false;error=nullptr;op.clear();
  if(fscanf_s(request,"%llu",&id)!=1)return 0;
- int ch=fgetc(request);while(ch!=EOF&&isspace((unsigned char)ch))ch=fgetc(request);if(ch==EOF)return 1;
+ // This stream is opened for one UI pickup only. A consumed request cannot
+ // run again. Do not allocate for its body even while waiting for a new id.
+ if(consumed&&id&&id<=consumed)return 2;
+ int ch=_fgetc_nolock(request);while(ch!=EOF&&isspace((unsigned char)ch))ch=_fgetc_nolock(request);if(ch==EOF)return 1;
  bool dynamic=false;
  // Deploy 34: transaction:items=... is also read without the fixed buffer (bounded at 1 MiB here).
  try{
-  for(;ch!=EOF&&!isspace((unsigned char)ch);ch=fgetc(request)){
+  for(;ch!=EOF&&!isspace((unsigned char)ch);ch=_fgetc_nolock(request)){
    if(ch==0||(!dynamic&&op.size()+1>=Capacity)||op.size()>=bridge_ceiling::kWireBytes){overflow=true;return 2;}
    op.push_back((char)ch);
    if(!dynamic&&ch==':')dynamic=bridgeDynamicWirePrefix(op);   // the op name ends at its first colon
   }
-  while(ch!=EOF){if(!isspace((unsigned char)ch)){overflow=true;break;}ch=fgetc(request);}
+  while(ch!=EOF){if(!isspace((unsigned char)ch)){overflow=true;break;}ch=_fgetc_nolock(request);}
   if(ferror(request))error="operation_file_read_failed_no_execution";
  }catch(const std::bad_alloc&){error="operation_allocation_failed_no_execution";}
  catch(const std::length_error&){error="operation_size_unrepresentable_no_execution";}

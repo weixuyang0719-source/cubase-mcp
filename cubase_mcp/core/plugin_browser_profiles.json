@@ -255,9 +255,7 @@
       "method": "message",
       "hover": false,
       "library_markers": [],
-      "file_exts": [
-        ".nki"
-      ],
+      "file_exts": [],
       "steps": [
         [
           "click",

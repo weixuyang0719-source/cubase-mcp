@@ -322,7 +322,7 @@ def create_midi_part(session: MailboxSession, project: "Project", track_id: str 
         raise ValueError("Use a nonempty Part name of at most 255 UTF-16 code units without control characters.")
     started = perf_counter_ns()
     uses_grid = isinstance(start, Position) or isinstance(end, Position)
-    tracks, grid = project_track_grid(session, project, uses_grid)
+    tracks, grid = project_track_grid(session, project, uses_grid, view="tracks")
     # Resolve names and qualify the exact ref/path against the same fresh frame.
     if resolve_track is not None and track_id is not None:
         track_id = resolve_track(tracks, track_id)

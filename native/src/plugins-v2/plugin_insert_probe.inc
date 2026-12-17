@@ -45,7 +45,12 @@ static bool parsePluginCID(const char* text,NativePluginUID* output){
 static bool effectTypeParameterSupported(BridgeUnknown*p){
     if(!p)return false;
 #ifndef CUBASE_BRIDGE_TEST
-    return plugin_selector1530::parameter([](uintptr_t a,void*out,size_t n){if(!readableNative((void*)a,n))return false;memcpy(out,(void*)a,n);return true;},(uintptr_t)GetModuleHandleW(nullptr),(uintptr_t)p);
+    // One pure profile read. The standard page cache stores only page
+    // bounds and protection. Read the actual bytes again on every invocation.
+    // End the stretch before calling any host service or releasing its lease.
+    bool supported=false;
+    auto inspect=[&]{NativeRegionCacheScope regions;supported=plugin_selector1530::parameter([](uintptr_t a,void*out,size_t n){if(!readableNative((void*)a,n))return false;memcpy(out,(void*)a,n);return true;},(uintptr_t)GetModuleHandleW(nullptr),(uintptr_t)p);};
+    return nativeGuardedWindow(inspect,"instrument_selector_parameter")&&supported;
 #else
     return true;
 #endif
@@ -54,7 +59,12 @@ static BridgeUnknown* pluginSelectionService(){
     BridgeUnknown*s=nullptr;Result r=slot<Result(*)(void*,const unsigned char*,void**)>(liveBroker,3)(liveBroker,pluginSelectionID,reinterpret_cast<void**>(&s));
     if(r!=OK||!s)return nullptr;
 #ifndef CUBASE_BRIDGE_TEST
-    if(!plugin_selector1530::service([](uintptr_t a,void*out,size_t n){if(!readableNative((void*)a,n))return false;memcpy(out,(void*)a,n);return true;},(uintptr_t)GetModuleHandleW(nullptr),(uintptr_t)s)){s->release();return nullptr;}
+    // One pure profile read. The standard page cache stores only page
+    // bounds and protection. Read the actual bytes again on every invocation.
+    // End the stretch before calling any host service or releasing its lease.
+    bool supported=false;
+    auto inspect=[&]{NativeRegionCacheScope regions;supported=plugin_selector1530::service([](uintptr_t a,void*out,size_t n){if(!readableNative((void*)a,n))return false;memcpy(out,(void*)a,n);return true;},(uintptr_t)GetModuleHandleW(nullptr),(uintptr_t)s);};
+    if(!nativeGuardedWindow(inspect,"instrument_selector_service")||!supported){s->release();return nullptr;}
 #endif
     return s;
 }

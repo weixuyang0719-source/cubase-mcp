@@ -19,6 +19,11 @@
 //     the value is set on the edit controller, its text read and the captured value restored (one retry). Refused while
 //     the transport plays or records (or its state is unreadable): nothing set. A failed restore answers ok:false with
 //     restore_failures [{id, original_normalized, current_normalized}]. inspect_plugin_parameter_values never sets.
+//   D151 (plugin_target_identity_v1): all three accept the optional expected-target guard fields
+//     expected_pid=<dec>:expected_root=<hex>:node=<hex>:controller=<hex> (plugin-target-guard.hpp). When the target
+//     this request acquired is another project root / node / controller the answer is plugin_target_project_changed or
+//     plugin_target_instance_changed with write_attempted:false, setter_called:false, probe_sets:0, restore_failures:[]
+//     and the expected and observed tokens: checked before the first set, so there is nothing to restore.
 #include "plugin-parameter-values-core.hpp"
 
 // R92 #3: the probe runs only while the transport is known stopped and not recording. nullptr = allowed.
@@ -42,12 +47,29 @@ static void pluginParameterValuesOperation(FILE* f, void* channels, const char* 
     StripStandardTarget target; const char* error = nullptr;
     if (!mixerAutomationBindingAcquire(channels, r, target, &error)) { controlError(f, error ? error : "official_controller_unavailable"); return; }
     struct Cleanup { StripStandardTarget& t; ~Cleanup() { stripStandardRelease(t); } } cleanup{target};
+    // D151 (plugin_target_identity_v1): the caller's expected root / node / controller against the target this request
+    // holds, before the table is read and, for the probe, before any setParamNormalized. The probe's sets and its
+    // restore all go to target.controller (owned for the whole call), so a guard that holds here also fixes the object
+    // the restore is addressed to; a guard that fails answers with nothing set and nothing to restore.
+    if (w.guard.present) {
+        BridgeUnknown* root = currentProjectOwned();
+        const unsigned long long observedRoot = (unsigned long long)(uintptr_t)root, observedNode = (unsigned long long)(uintptr_t)target.nodeIdentity,
+                                 observedController = (unsigned long long)(uintptr_t)target.controllerIdentity;
+        if (root) root->release();
+        if (const char* changed = plugin_target_guard::compare(w.guard, GetCurrentProcessId(), observedRoot, observedNode, observedController)) {
+            plugin_target_guard::emitRefusalMembers(f, w.guard, GetCurrentProcessId(), observedRoot, observedNode, observedController);
+            fprintf(f, "\"probe_sets\":0,\"restore_failures\":[],\"node_identity_token\":\"%llx\",\"controller_identity_token\":\"%llx\",", observedNode, observedController);
+            controlError(f, changed);
+            return;
+        }
+    }
     const bool probing = probe && !programs;
     fprintf(f, "\"read_only\":%s,\"operation\":\"%s\",\"section\":\"%s\",\"slot\":%d,\"child\":%d,\"controller_source\":", probing ? "false" : "true",
             programs ? "inspect_plugin_program_lists" : probing ? "resolve_plugin_parameter_display" : "inspect_plugin_parameter_values", w.section.c_str(), w.slot, w.child);
     jsonString(f, target.controllerSource);
     fprintf(f, ",\"node_identity_token\":\"%llx\",\"controller_identity_token\":\"%llx\"",
             (unsigned long long)(uintptr_t)target.nodeIdentity, (unsigned long long)(uintptr_t)target.controllerIdentity);
+    plugin_target_guard::emitVerifiedMember(f, w.guard, "at_target_acquisition_before_any_read_or_set");
     fputc(',', f);
     bool complete = true;
     plugin_parameter_values::ProbeCtx ctx; ctx.enabled = probing;

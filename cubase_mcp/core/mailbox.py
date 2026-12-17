@@ -273,6 +273,8 @@ class _EventPickup:
             k32.SetEvent.restype = wintypes.BOOL
             k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
             k32.WaitForSingleObject.restype = wintypes.DWORD
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
             self._k32 = k32
 
     @staticmethod
@@ -288,8 +290,18 @@ class _EventPickup:
                 req = self._k32.OpenEventW(access, False, f"Local\\CodexMultiBridge.{pid}.Request")
                 resp = self._k32.OpenEventW(access, False, f"Local\\CodexMultiBridge.{pid}.Response")
                 # On failure (older bridge, kill switch file) this pid uses timer pickup.
+                if not (req and resp):
+                    for handle in (req,resp):
+                        if handle:self._k32.CloseHandle(handle)
                 self._pairs[pid] = (req, resp) if req and resp else None
             return self._pairs[pid]
+
+    def close(self):
+        with self._lock:
+            for pair in self._pairs.values():
+                if pair:
+                    for handle in pair:self._k32.CloseHandle(handle)
+            self._pairs.clear()
 
     def signal(self, pair: tuple[int, int]) -> None:
         self._k32.SetEvent(pair[0])
@@ -306,6 +318,8 @@ TRANSPORT_SEEN: dict = {"ns": 0, "recording": None}
 
 
 def _note_transport(reply: dict) -> None:
+    if turn := cooperation.current():
+        turn.transport_seen(reply)
     value = reply.get("recording")
     if type(value) is not bool:
         after = reply.get("after") if isinstance(reply.get("after"), dict) else {}

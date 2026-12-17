@@ -14,7 +14,15 @@ static_assert(offsetof(TypeInfo,valueDesc)==776&&offsetof(TypeInfo,associatedPar
 static const unsigned char iid[16]={0x59,0xf8,0xf8,0xb7,0x23,0x41,0x72,0x48,0x91,0x16,0x95,0x81,0x4f,0x37,0x21,0xa3};
 static bool text(const char16_t*x){for(unsigned i=0;i<128;++i)if(!x[i])return true;return false;}
 static bool valid(const TypeInfo&i){auto&v=i.valueDesc;return i.typeId!=0xffffffffu&&text(i.title)&&text(i.shortTitle)&&text(i.units)&&std::isfinite(v.defaultValue)&&std::isfinite(v.minimum)&&std::isfinite(v.maximum)&&v.minimum>=0&&v.maximum<=1&&v.minimum<=v.defaultValue&&v.defaultValue<=v.maximum&&v.stepCount>=0;}
-static bool equal(const TypeInfo&a,const TypeInfo&b){return a.typeId==b.typeId&&! compat_pins::compare(a.title,b.title,sizeof(a.title))&&! compat_pins::compare(a.shortTitle,b.shortTitle,sizeof(a.shortTitle))&&! compat_pins::compare(a.units,b.units,sizeof(a.units))&&a.unitId==b.unitId&&! compat_pins::compare(&a.valueDesc.defaultValue,&b.valueDesc.defaultValue,8)&&! compat_pins::compare(&a.valueDesc.minimum,&b.valueDesc.minimum,8)&&! compat_pins::compare(&a.valueDesc.maximum,&b.valueDesc.maximum,8)&&a.valueDesc.stepCount==b.valueDesc.stepCount&&a.associatedParameterId==b.associatedParameterId&&a.flags==b.flags;}
+// VST3 labels end at NUL. The plug-in does not own a contract for the remaining bytes.
+template <size_t N, size_t M> static bool sameLabel(const char16_t (&a)[N],const char16_t (&b)[M]) noexcept {
+    for (size_t i=0; i<N && i<M; ++i) {
+        if (a[i]!=b[i]) return false;
+        if (a[i]==0) return true;
+    }
+    return N==M;
+}
+static bool equal(const TypeInfo&a,const TypeInfo&b){return a.typeId==b.typeId&&sameLabel(a.title,b.title)&&sameLabel(a.shortTitle,b.shortTitle)&&sameLabel(a.units,b.units)&&a.unitId==b.unitId&&! compat_pins::compare(&a.valueDesc.defaultValue,&b.valueDesc.defaultValue,8)&&! compat_pins::compare(&a.valueDesc.minimum,&b.valueDesc.minimum,8)&&! compat_pins::compare(&a.valueDesc.maximum,&b.valueDesc.maximum,8)&&a.valueDesc.stepCount==b.valueDesc.stepCount&&a.associatedParameterId==b.associatedParameterId&&a.flags==b.flags;}
 struct Row{int index=0;TypeInfo info{};};
 struct Page{int count=-1;std::vector<Row>rows;unsigned callbacks=0;bool complete=false;const char*error="unobserved";};
 template<class Count,class Info>static Page read(int bus,int channel,int offset,int limit,Count count,Info info){

@@ -90,6 +90,9 @@ if ($build.host_sha256 -cne $hostSha -or $build.build_id -cnotmatch '^[0-9a-f]{1
     AlreadyPresent = $exists
     ReceiptPresent = $hasReceipt
     OwnedAndUnchanged = $owned
+    InstalledBuild = $(if ($owned) { $record.build_id })
+    InstalledBuildMatches = ($owned -and $record.build_id -ceq $build.build_id)
+    InstalledBytesMatch = ($owned -and $record.sha256 -ceq $build.dll_sha256)
     TargetFree = (-not $exists -and -not $hasReceipt)
 }
 if ($Action -eq 'Check') { return }

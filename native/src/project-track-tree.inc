@@ -22,11 +22,58 @@ static bool same(const Frame&a,const Frame&b){
  if(a.selectionRequested!=b.selectionRequested||!a.complete||!b.complete||a.nonGeneric!=b.nonGeneric||a.visited!=b.visited||a.nodes.size()!=b.nodes.size())return false;
  for(size_t i=0;i<a.nodes.size();++i){auto&x=a.nodes[i];auto&y=b.nodes[i];if(!sameSelection(x.selection,y.selection)||x.id!=y.id||x.parent!=y.parent||x.path!=y.path||x.name!=y.name||x.nameKnown!=y.nameKnown||x.track!=y.track||x.iteratorKnown!=y.iteratorKnown||x.vt!=y.vt||!project_track_type::same(x.type,y.type))return false;}return true;
 }
-static Node observeNode(BridgeUnknown* event,uintptr_t parent,const std::vector<unsigned>& path,bool root,bool selectionRequested,bool trackConfirmed=false){
- Node node;node.id=(uintptr_t)event;node.parent=parent;node.path=path;wchar_t name[256]{};node.nameKnown=copiedEventName(event,name);if(node.nameKnown)node.name=name;
+// D101. Keep ordinal, identity, class and parent evidence for both independent
+// scans. Fetch names only where a consumer will see them. The unfiltered tree
+// and every pre-existing reader keep their original contract.
+struct RowScope {
+ enum View { All, Tracks, Midi, Page };
+ View view=All;
+ unsigned long long offset=0,limit=0;
+ size_t clips=0, unknown=0;
+ bool parse(const char* suffix){
+  if(!*suffix)return true;
+  if(!strcmp(suffix,":view=tracks")){view=Tracks;return true;}
+  if(!strcmp(suffix,":view=midi")){view=Midi;return true;}
+  int end=0;
+  if(sscanf(suffix,":view=page:offset=%llu:limit=%llu%n",&offset,&limit,&end)!=2||!end||suffix[end]||!limit)return false;
+  char wire[96]{};
+  snprintf(wire,sizeof(wire),":view=page:offset=%llu:limit=%llu",offset,limit);
+  if(strcmp(suffix,wire))return false;
+  view=Page;
+  return true;
+ }
+ // Only children of formal tracks have non-root paths of depth >= 2.
+ bool wanted(const Node& node){
+  if(node.track||node.path.empty())return true;
+  if((node.path.size()==1&&view==Page)||view==Tracks)return false;
+  const char* kind=node.type.verified&&node.type.type?node.type.type->kind:"";
+  if(view==Midi)return !strcmp(kind,"midi_part");
+  if(strcmp(kind,"midi_part")&&strcmp(kind,"audio_event")&&strcmp(kind,"audio_part")){++unknown;return false;}
+  const auto pos=clips++;
+  return pos>=offset&&pos-offset<limit;
+ }
+ void project(Frame& frame){
+  size_t write=0;
+  for(size_t read=0;read<frame.nodes.size();++read){
+   if(!wanted(frame.nodes[read]))continue;
+   if(write!=read)frame.nodes[write]=std::move(frame.nodes[read]);
+   ++write;
+  }
+  frame.nodes.resize(write);
+ }
+ void describe(FILE* f)const{
+  if(view==All)return;
+  fprintf(f,"\"row_view\":\"%s\",",view==Tracks?"tracks":view==Midi?"midi":"page");
+  if(view==Page)fprintf(f,"\"clip_offset\":%llu,\"clip_limit\":%llu,\"clip_total\":%zu,\"clip_unclassified\":%zu,",offset,limit,clips,unknown);
+ }
+};
+
+static Node observeNode(BridgeUnknown* event,uintptr_t parent,const std::vector<unsigned>& path,bool root,bool selectionRequested,bool trackConfirmed=false,RowScope* projection=nullptr){
+ Node node;node.id=(uintptr_t)event;node.parent=parent;node.path=path;if(!projection){wchar_t name[256]{};node.nameKnown=copiedEventName(event,name);if(node.nameKnown)node.name=name;}
  BridgeUnknown*track=nullptr;node.track=trackConfirmed||(!root&&event->query(trackCompatibleID,(void**)&track)==OK&&track);if(track)track->release();
  void*vt=nullptr;if(nativePointerAt(event,0,&vt))node.vt=(uintptr_t)vt;
  node.type=project_track_type::inspect((uintptr_t)GetModuleHandleW(nullptr),node.id,node.vt,nativeWindowContextRead);
+ if(projection&&projection->wanted(node)){wchar_t name[256]{};node.nameKnown=copiedEventName(event,name);if(node.nameKnown)node.name=name;}
  if(selectionRequested&&node.track){node.selection=readSelection(event);if(node.type.verified&&node.selection.primary&&node.selection.primary!=node.type.primary){node.selection.known=false;node.selection.error="formal_primary_QI_and_source_class_primary_differ";}}
  return node;
 }
@@ -90,7 +137,104 @@ static Frame capture(BridgeUnknown*project,bool selection=false,const ConcreteMi
  }
  return frame;
 }
-static void emit(FILE*f,const Frame&frame){auto base=(uintptr_t)GetModuleHandleW(nullptr);fputs("[",f);for(size_t i=0;i<frame.nodes.size();++i){auto&n=frame.nodes[i];if(i)fputc(',',f);fprintf(f,"{\"event_ref\":\"%llx\",\"parent_event_ref\":\"%llx\",\"event_path\":[",(unsigned long long)n.id,(unsigned long long)n.parent);for(size_t j=0;j<n.path.size();++j)fprintf(f,"%s%u",j?",":"",n.path[j]);fputs("],\"name\":",f);emitRenameWideJson(f,n.nameKnown?n.name.c_str():nullptr);fprintf(f,",\"name_complete\":%s,\"formal_track_compatible\":%s,\"iterator_observed\":%s,\"native_class_rva\":",n.nameKnown?"true":"false",n.track?"true":"false",n.iteratorKnown?"true":"false");if(n.vt>=base&&n.vt-base<0x8000000)fprintf(f,"\"%llx\"",(unsigned long long)(n.vt-base));else fputs("null",f);fputs(",\"subtype\":null,\"native_concrete_class_verified\":",f);fputs(n.type.verified?"true":"false",f);fputs(",\"native_concrete_class\":",f);jsonString(f,n.type.verified?n.type.type->name:nullptr);fputs(",\"native_class_family\":",f);jsonString(f,n.type.verified?n.type.type->kind:nullptr);fputs(",\"native_primary_ref\":",f);if(n.type.verified)fprintf(f,"\"%llx\"",(unsigned long long)n.type.primary);else fputs("null",f);fputs(",\"type_evidence_error\":",f);jsonString(f,n.type.error);fputs(",\"typed_content_identity\":",f);if(n.type.verified&&!n.track&&(!strcmp(n.type.type->kind,"midi_part")||!strcmp(n.type.type->kind,"audio_event")||!strcmp(n.type.type->kind,"audio_part"))){fputs("{\"kind\":",f);jsonString(f,n.type.type->kind);fprintf(f,",\"generic_event_id\":\"%llx\",\"parent_event_ref\":\"%llx\",\"identity_only_not_payload_or_edit_eligibility\":true}",(unsigned long long)n.id,(unsigned long long)n.parent);}else fputs("null",f);fputs(",\"nontrack_payload_read\":false}",f);}fputs("]",f);}
+// D101. Preserve D99's exact ASCII wire format, including the two distinct
+// escaping rules. No frame-sized allocation, shared state or retry after output.
+struct TrackTreeJsonWriter {
+ FILE* file;
+ char block[2048];
+ size_t used=0;
+ bool failed=false;
+ explicit TrackTreeJsonWriter(FILE* stream):file(stream){}
+ void flush(){
+  if(used&&!failed&&fwrite(block,1,used,file)!=used)failed=true;
+  used=0;
+ }
+ void byte(char ch){
+  if(used>=sizeof(block))flush();
+  block[used++]=ch;
+ }
+ template<size_t N>void literal(const char(&s)[N]){
+  static_assert(N-1<=sizeof(block),"literal exceeds tree writer block");
+  if(used+N-1>sizeof(block))flush();
+  memcpy(block+used,s,N-1);
+  used+=N-1;
+ }
+ void flag(bool value){if(value)literal("true");else literal("false");}
+ void ref(uintptr_t value){
+  byte('"');
+  int shift=int(sizeof(value)*8)-4;
+  while(shift>0&&!(value>>shift))shift-=4;
+  for(;shift>=0;shift-=4)byte("0123456789abcdef"[(value>>shift)&15]);
+  byte('"');
+ }
+ void index(unsigned value){
+  unsigned divisor=1;
+  while(value/divisor>=10)divisor*=10;
+  do{byte(char('0'+value/divisor));value%=divisor;divisor/=10;}while(divisor);
+ }
+ void escape(unsigned ch){
+  byte('\\');byte('u');
+  for(int shift=12;shift>=0;shift-=4)byte("0123456789abcdef"[(ch>>shift)&15]);
+ }
+ // jsonString: null identifiers are empty strings, limit 256 bytes.
+ void identifier(const char* s){
+  byte('"');
+  if(s)for(size_t i=0;i<256&&s[i];++i){
+   unsigned char c=static_cast<unsigned char>(s[i]);
+   if(c<32||c>=127)escape(c);
+   else {if(c=='"'||c=='\\')byte('\\');byte(char(c));}
+  }
+  byte('"');
+ }
+ // emitRenameWideJson: wide quotes/backslashes are escaped as code units too.
+ void name(const wchar_t* s){
+  static_assert(sizeof(wchar_t)==2,"Cubase Windows UTF-16 required");
+  if(!s){literal("null");return;}
+  byte('"');
+  for(;*s;++s){
+   unsigned ch=static_cast<unsigned>(*s);
+   if(ch>=32&&ch<127&&ch!='"'&&ch!='\\')byte(char(ch));
+   else escape(ch);
+  }
+  byte('"');
+ }
+};
+static void emit(FILE*f,const Frame&frame){
+ const auto base=(uintptr_t)GetModuleHandleW(nullptr);
+ TrackTreeJsonWriter out(f);
+ out.byte('[');
+ for(size_t i=0;i<frame.nodes.size()&&!out.failed;++i){
+  const auto& n=frame.nodes[i];
+  if(i)out.byte(',');
+  out.literal("{\"event_ref\":");out.ref(n.id);
+  out.literal(",\"parent_event_ref\":");out.ref(n.parent);
+  out.literal(",\"event_path\":[");
+  for(size_t j=0;j<n.path.size();++j){if(j)out.byte(',');out.index(n.path[j]);}
+  out.literal("],\"name\":");out.name(n.nameKnown?n.name.c_str():nullptr);
+  out.literal(",\"name_complete\":");out.flag(n.nameKnown);
+  out.literal(",\"formal_track_compatible\":");out.flag(n.track);
+  out.literal(",\"iterator_observed\":");out.flag(n.iteratorKnown);
+  out.literal(",\"native_class_rva\":");
+  if(n.vt>=base&&n.vt-base<0x8000000)out.ref(n.vt-base);else out.literal("null");
+  out.literal(",\"subtype\":null,\"native_concrete_class_verified\":");out.flag(n.type.verified);
+  out.literal(",\"native_concrete_class\":");out.identifier(n.type.verified?n.type.type->name:nullptr);
+  const char* kind=n.type.verified?n.type.type->kind:nullptr;
+  out.literal(",\"native_class_family\":");out.identifier(kind);
+  out.literal(",\"native_primary_ref\":");
+  if(n.type.verified)out.ref(n.type.primary);else out.literal("null");
+  out.literal(",\"type_evidence_error\":");out.identifier(n.type.error);
+  out.literal(",\"typed_content_identity\":");
+  if(kind&&!n.track&&(!strcmp(kind,"midi_part")||!strcmp(kind,"audio_event")||!strcmp(kind,"audio_part"))){
+   out.literal("{\"kind\":");out.identifier(kind);
+   out.literal(",\"generic_event_id\":");out.ref(n.id);
+   out.literal(",\"parent_event_ref\":");out.ref(n.parent);
+   out.literal(",\"identity_only_not_payload_or_edit_eligibility\":true}");
+  }else out.literal("null");
+  out.literal(",\"nontrack_payload_read\":false}");
+ }
+ out.byte(']');
+ out.flush();
+}
 // Scope by complete formal Track identities without a recursion-depth limit.
 // Non-track rows stay visible but their content iterators are never invoked.
 
@@ -174,7 +318,7 @@ struct TrackRoute {
 };
 
 
-static Frame captureTrackRows(BridgeUnknown* project, bool selection, bool ownersOnly=false) try {
+static Frame captureTrackRows(BridgeUnknown* project, bool selection, bool ownersOnly=false, RowScope* projection=nullptr) try {
  using Iter=BridgeUnknown*(*)(void*);using End=bool(*)(void*);using Next=BridgeUnknown*(*)(void*);
  auto release=[](BridgeUnknown* p){p->release();};
  using Lease=std::unique_ptr<BridgeUnknown,decltype(release)>;
@@ -216,9 +360,11 @@ static Frame captureTrackRows(BridgeUnknown* project, bool selection, bool owner
    if(track)track->release();
    if(!qualifies)continue;
   }
+  if(projection&&(ordinal>=bridge_ceiling::kChildrenPerNode||f.visited>=bridge_ceiling::kProjectNodes||
+       f.nodes[cursor.row].path.size()>=bridge_ceiling::kNestingDepth))return fail("track_tree_safety_ceiling");
   auto path=f.nodes[cursor.row].path;
   path.push_back(ordinal);
-  f.nodes.push_back(observeNode(generic.get(),f.nodes[cursor.row].id,path,false,selection,ownersOnly));
+  f.nodes.push_back(observeNode(generic.get(),f.nodes[cursor.row].id,path,false,selection,ownersOnly,projection));
   if(f.nodes.back().track&&!descend(generic.get(),f.nodes.size()-1)&&!iteratorlessLeaf(f.nodes.back()))return fail("formal_track_iterator_unavailable");
  }
  return f;

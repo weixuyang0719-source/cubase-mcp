@@ -349,8 +349,59 @@ def _track_row_nodes(session: MailboxSession, project: "Project", rows: dict) ->
     }, project)
 
 
+def read_with_grid(session: MailboxSession, project: "Project", command: str) -> tuple[dict, dict | None]:
+    """Pair a read-only tree or ID-checked detail with this call's grid. Never reuse timing."""
+    commands = [command, "inspect_time_grid"]
+    if (transaction.READ_BATCH and project.supports("read_batch") and project.supports("audio_geometry_detail_v1")
+            and all(transaction.read_batchable(op) for op in commands)):
+        reply = session.call(transaction.encode_read_batch(commands), defer=False)
+        if reply.get("read_batch") is True:
+            items = reply.get("items")
+            if (not _same_host(reply, project) or reply.get("build_id", project.build_id) != project.build_id
+                    or not isinstance(items, list) or len(items) != 2
+                    or any(not isinstance(item, dict) or item.get("pid", project.pid) != project.pid
+                           or item.get("thread", project.thread) != project.thread
+                           or item.get("build_id", project.build_id) != project.build_id
+                           or item.get("active_root", project.root) != project.root for item in items)):
+                raise BridgeError("Cubase changed during the audio event lookup.")
+            return {"id": reply.get("id"), **items[0]}, items[1]
+    return session.call(command, defer=False), None
+
+
+def _populate_midi(session: MailboxSession, project: "Project", midi) -> None:
+    for group in batched(midi, _NATIVE_PART_BATCH_SIZE):
+        paths = ";".join(clip.wire_path for clip, _ in group)
+        command = f"inspect_midi_part_endpoint_frames:{project.wire}:part_paths={paths}:scope=part_bounds"
+        rows = _part_rows(_read(session, command), project, len(group))
+        for clip, item in group:
+            _midi_timing(item, clip, rows.get(clip.wire_path, {}))
+
+
+def track_midi_bounds(session: MailboxSession, project: "Project", track_id: str, rows: dict,
+                      *, requested: set[str] | None = None):
+    """Consume this call's MIDI inventory once, hydrating only requested bounds, eight per turn."""
+    if rows.get("row_view") not in (None, "midi"):
+        raise BridgeError("A partial track view cannot identify the MIDI parts on a track.")
+    if "node_count" in rows:
+        nodes = _track_row_nodes(session, project, rows)
+    else:
+        nodes = _tree_nodes(_read(session, f"inspect_project_track_tree:{project.wire}"), project)
+    if nodes is None:
+        raise BridgeError("Cubase could not identify the current MIDI parts on the track.")
+    clips, _ = _clip_inventory(nodes, project, [track_id])
+    prefix = project.id + "."
+    midi = ((clip, ArrangementItem(id=prefix + clip.ref, track_id=track_id, name=clip.name,
+                                   kind=clip.kind, timing_status="unavailable"))
+            for clip in clips if clip.kind == "midi_part" and (requested is None or prefix + clip.ref in requested))
+    for group in batched(midi, _NATIVE_PART_BATCH_SIZE):
+        _populate_midi(session, project, group)
+        for _, item in group:
+            yield item
+
+
 def read_arrangement(session: MailboxSession, project: "Project", track_ids: list[str] | None = None,
-                     offset: int = 0, limit: int = 32, *, track_rows: dict | None = None) -> ArrangementPage:
+                     offset: int = 0, limit: int = 32, *, track_rows: dict | None = None,
+                     paged: bool = False) -> ArrangementPage:
     """Page through clip identities in tree order and observe timing for the requested page."""
     from .host import HEX_HANDLE
 
@@ -367,6 +418,13 @@ def read_arrangement(session: MailboxSession, project: "Project", track_ids: lis
                            next_offset=None, items=[])
     # D99 selection replies include the independently reported node count. Reuse
     # only this invocation's observation. A malformed new frame stays incomplete.
+    if paged and (not isinstance(track_rows, dict) or track_ids is not None
+                  or track_rows.get("row_view") != "page" or "node_count" not in track_rows):
+        page["inventory_issue"] = "Cubase did not return the requested arrangement page."
+        return page
+    if not paged and track_rows is not None and "row_view" in track_rows:
+        page["inventory_issue"] = "A partial track view cannot serve a full arrangement."
+        return page
     if track_rows is not None and "node_count" in track_rows:
         nodes = _track_row_nodes(session, project, track_rows)
     else:  # Direct callers and older bridges still use the dedicated inventory.
@@ -377,10 +435,25 @@ def read_arrangement(session: MailboxSession, project: "Project", track_ids: lis
 
     clips, unclassified = _clip_inventory(nodes, project, track_ids)
     end = offset + limit
-    page.update(track_tree_complete=True, total_items=len(clips), unclassified_item_count=unclassified,
-                next_offset=end if end < len(clips) else None)
+    total = len(clips)
+    if paged:
+        # Only tracks + this exact slice are serialized. Totals were counted on
+        # the entire twice-observed tree; never derive them from the short list.
+        total = track_rows.get("clip_total")
+        unknown = track_rows.get("clip_unclassified")
+        if (any(type(track_rows.get(k)) is not int for k in
+                ("clip_offset", "clip_limit", "clip_total", "clip_unclassified"))
+                or track_rows["clip_offset"] != offset or track_rows["clip_limit"] != limit
+                or total < 0 or unknown < 0 or unclassified
+                or len(clips) != max(0, min(limit, total - offset))
+                or sum(1 for n in nodes if not n.get("formal_track_compatible") and n.get("event_path")) != len(clips)):
+            page["inventory_issue"] = "The native clip page and the requested interval did not agree."
+            return page
+        unclassified = unknown
+    page.update(track_tree_complete=True, total_items=total, unclassified_item_count=unclassified,
+                next_offset=end if end < total else None)
     midi, audio = [], []
-    for clip in clips[offset:end]:
+    for clip in (clips if paged else clips[offset:end]):
         item = ArrangementItem(id=prefix + clip.ref, track_id=prefix + clip.track_ref, name=clip.name,
                                kind=clip.kind, timing_status="unavailable")
         page["items"].append(item)
@@ -392,12 +465,7 @@ def read_arrangement(session: MailboxSession, project: "Project", track_ids: lis
         else:
             item["timing_issue"] = "The native Audio event reader does not report Audio Part bounds."
 
-    for group in batched(midi, _NATIVE_PART_BATCH_SIZE):
-        paths = ";".join(clip.wire_path for clip, _ in group)
-        command = f"inspect_midi_part_endpoint_frames:{project.wire}:part_paths={paths}:scope=part_bounds"
-        rows = _part_rows(_read(session, command), project, len(group))
-        for clip, item in group:
-            _midi_timing(item, clip, rows.get(clip.wire_path, {}))
+    _populate_midi(session, project, midi)
     if audio:
         # The exact Audio geometry read compares a bounded, whole-project graph.
         # Its targeted sibling can still read an Audio event when the graph cannot qualify.

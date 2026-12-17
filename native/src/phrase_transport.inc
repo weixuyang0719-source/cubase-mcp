@@ -74,6 +74,13 @@ static void tick(){
                 refusal=unavailable;return false;
             }
             return dispatch(false,gate,out);
+        },[](double& position,bool& playing){
+            bridgeBusy=true;bridgeBusySince=GetTickCount();bridgeBusyWarning=false;
+            struct Restore { ~Restore(){bridgeBusy=false;} } done;
+            NativeTransportState s{};const char* error=nullptr;
+            if(!readNativeTransport(s,&error)||s.recording||bridgeStopping)return false;
+            position=s.position;playing=s.playing;
+            return true;
         });
     } catch(...) {job.close(uncertain);}
 }

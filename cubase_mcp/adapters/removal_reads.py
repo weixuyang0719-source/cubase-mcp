@@ -120,12 +120,22 @@ def packet(session, project, commands):
     return _Packet(session, project, answers, elapsed)
 
 
-def windows(session, project, rows, wires):
+def instrument_windows(session, project, rows, wires):
+    # One genuine read, then size only this enumeration from its own host cost.
+    # A pair of heavy instrument pages can pin the UI before feedback even starts.
+    return windows(session, project, rows, wires, initial_width=1)
+
+
+def windows(session, project, rows, wires, *, initial_width=2):
     """Return to Cubase between packets. Slow channels shrink the next window, never split a write."""
-    offset, width = 0, 2
+    offset, width = 0, initial_width
     while offset < len(rows):
         chunk = rows[offset:offset + width]
         view = packet(session, project, [cmd for row in chunk for cmd in wires(row)])
+        if initial_width == 1 and isinstance(view, _Packet) and len(view.answers) == 1:
+            cost = next(iter(view.answers.values())).get("main_thread_us")
+            if type(cost) is int and cost > 0:
+                view.elapsed_us = cost
         yield view, chunk
         offset += len(chunk)
         if isinstance(view, _Packet) and view.elapsed_us:

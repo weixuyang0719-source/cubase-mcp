@@ -5,11 +5,13 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable
 import os
+from ..system_paths import folder as system_folder
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 from xml.etree import ElementTree
 
+from . import batch_scope, transaction
 from .mailbox import BridgeError, MailboxSession
 from .mixer import MixerChannel, MixerState, _NATIVE_ID, read_mixer_state
 
@@ -21,6 +23,8 @@ _HANDLE = re.compile(r"[1-9a-f][0-9a-f]{0,15}")
 _RECEIPT = re.compile(r"([1-9a-f][0-9a-f]{0,15})-([1-9][0-9]{0,19})")
 _CID = re.compile(r"[0-9A-F]{32}")
 _INSERT_SLOTS = 16
+_SELECTOR_CHANNELS = 8  # Return to the UI between packets. No plug-in pages in these packets.
+_GROUP_CHANNELS = 5  # 5 x 16 x 64 fits the scope reader's 5200-unit budget.
 _MAX_CACHE_BYTES = 16 * 1024 * 1024
 _INSERT_PREFLIGHT_FAILURES = frozenset((
     "invalid_plugin_request", "plugin_receipt_capacity_reached", "stale_session_track_id",
@@ -158,28 +162,41 @@ def _parameter_address(project: Project, plugin_id: str) -> tuple[str, PluginSec
     return native, "Inserts", slot, node, controller
 
 
-def _selectors_wire(serial: int, indexes: range | tuple[int, ...]) -> str:
+def _selectors_wire(serial: int | list[int], indexes: range | tuple[int, ...]) -> str:
     names = ",".join(f"inserts_slot{index + 1}_effectType" for index in indexes)
-    return f"inspect_mixer_scopes:serial={serial}:channel=1:names={names}"
-
-
-def _scoped_channel(session: MailboxSession, serial: int, wire: str) -> dict:
-    reply = session.call(wire)
-    rows = reply.get("channels")
-    if (reply.get("ok") is not True or reply.get("read_only") is not True or reply.get("truncated") is not False
-            or not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
-            or rows[0].get("serial") != serial):
-        raise BridgeError("Cubase could not read the insert scopes of this mixer channel.", request_id=reply.get("id"))
-    return rows[0]
+    target = "serials=" + ",".join(map(str, serial)) if isinstance(serial, list) else f"serial={serial}"
+    return f"inspect_mixer_scopes:{target}:channel=1:names={names}"
 
 
 def _slot_selectors(session: MailboxSession, serial: int, indexes: range | tuple[int, ...]) -> dict[int, dict]:
+    return _parse_selectors(session.call(_selectors_wire(serial, indexes)), serial, indexes)
+
+
+def _parse_selectors(reply: dict, serial: int, indexes: range | tuple[int, ...]) -> dict[int, dict]:
+    rows = _scope_rows(reply)
+    if len(rows) != 1:
+        raise BridgeError(f"Cubase did not return one insert scope for channel {serial}.", request_id=reply.get("id"))
+    return _channel_selectors(rows[0], serial, indexes, reply.get("id"))
+
+
+def _scope_rows(reply: dict) -> list[dict]:
+    rows = reply.get("channels")
+    if (reply.get("ok") is not True or reply.get("error") or reply.get("read_only") is not True
+            or reply.get("truncated") is not False or reply.get("reply_truncated") or reply.get("host_fault")
+            or reply.get("executed") in (False, "unknown") or not isinstance(rows, list)):
+        detail = reply.get("error") or "incomplete or truncated scope"
+        raise BridgeError(f"Cubase could not read insert scopes: {detail}.", request_id=reply.get("id"))
+    return rows
+
+
+def _channel_selectors(row: dict, serial: int, indexes: range | tuple[int, ...],
+                       request_id: int | None) -> dict[int, dict]:
     # Direct keys avoid the generic scope walk's per-channel reply budget. Zero is
     # the selector's None value. The native loader also checks the slot's child count and CID.
-    row = _scoped_channel(session, serial, _selectors_wire(serial, indexes))
-    values = row.get("channel_candidates")
-    if row.get("channel_only") is not True or not isinstance(values, list):
-        return {}
+    if (not isinstance(row, dict) or type(row.get("serial")) is not int or row["serial"] != serial
+            or row.get("channel_only") is not True or not isinstance(row.get("channel_candidates"), list)):
+        raise BridgeError(f"Incomplete or mismatched insert scope for channel {serial}.", request_id=request_id)
+    values = row["channel_candidates"]
     result = {}
     seen, repeated = set(), set()
     for item in values:
@@ -200,6 +217,77 @@ def _slot_selectors(session: MailboxSession, serial: int, indexes: range | tuple
     return {index: value for index, value in result.items() if index not in repeated}
 
 
+def _check_scope_host(reply: dict, project: Project, request_id: int | None) -> None:
+    if reply.get("host_fault") or reply.get("executed") == "unknown":
+        raise BridgeError("Cubase reported a host fault or unknown execution during the insert inventory.",
+                          request_id=request_id, outcome="unknown")
+    for key, expected in (("pid", project.pid), ("thread", project.thread), ("active_root", project.root),
+                          ("build_id", project.build_id), ("id", request_id)):
+        if key in reply and reply[key] != expected:
+            raise BridgeError("The Cubase project or request changed during the insert inventory.",
+                              request_id=request_id)
+
+
+def _selector_group(session: MailboxSession, project: Project, serials: list[int]) -> list[dict[int, dict]]:
+    """One native mixer traversal. The host enumerates mixer order, not request order."""
+    indexes = range(_INSERT_SLOTS)
+    reply = session.call(_selectors_wire(serials, indexes), defer=False)
+    rid = reply.get("id")
+    _check_scope_host(reply, project, rid)
+    rows = _scope_rows(reply)
+    if reply.get("group_selected") is not True:
+        raise BridgeError("Cubase did not confirm the requested mixer channel group.", request_id=rid)
+    by_serial = {}
+    for row in rows:
+        serial = row.get("serial") if isinstance(row, dict) else None
+        if type(serial) is not int or serial not in serials or serial in by_serial:
+            raise BridgeError("Unexpected or duplicate mixer channel in the insert inventory.", request_id=rid)
+        by_serial[serial] = _channel_selectors(row, serial, indexes, rid)
+    if len(by_serial) != len(serials):
+        raise BridgeError("Cubase omitted a mixer channel from the insert inventory.", request_id=rid)
+    return [by_serial[serial] for serial in serials]
+
+
+def _selector_packet(session: MailboxSession, project: Project,
+                     channels: list[MixerChannel]) -> list[dict[int, dict]] | None:
+    """One ordered selector vector. Only an explicit pre-dispatch refusal permits the old path."""
+    indexes = range(_INSERT_SLOTS)
+    serials = [_channel_address(project, ch["id"])[1] for ch in channels]
+    wires = [_selectors_wire(serial, indexes) for serial in serials]
+    reply = session.call(transaction.encode_read_batch(wires), defer=False)
+    rid = reply.get("id")
+    _check_scope_host(reply, project, rid)
+    items = reply.get("items")
+    if (reply.get("ok") is False and "read_batch" not in reply and items is None
+            and not reply.get("run") and not reply.get("executed")
+            and reply.get("error") in ("unsupported_operation",
+                                      "read_batch_item_is_not_a_read_only_op_send_writes_in_a_transaction")):
+        return None
+    if (reply.get("read_batch") is not True or reply.get("read_only") is not True or reply.get("ok") is not True
+            or reply.get("error") or reply.get("reply_truncated") or reply.get("truncated") or not isinstance(items, list)
+            or len(items) != len(wires) or any(not isinstance(i, dict) for i in items)
+            or any(reply.get(k, len(wires)) != len(wires) for k in ("count", "run", "ok_count"))):
+        detail = reply.get("error") or "incomplete read batch"
+        raise BridgeError(f"Cubase could not read the insert inventory: {detail}.", request_id=rid)
+    # Validate the whole packet before issuing any more reads, including the optional controller identities.
+    selectors = []
+    for serial, item in zip(serials, items):
+        _check_scope_host(item, project, rid)
+        if (item.get("reply_truncated") is True and item.get("ok") is True
+                and item.get("executed") is not False and not item.get("error")):
+            # The bridge can replace an otherwise successful reply at its aggregate byte budget.
+            selectors.append(None)
+        else:
+            selectors.append(_parse_selectors(item, serial, indexes))
+    for i, values in enumerate(selectors):
+        if values is None:
+            single = session.call(wires[i], defer=False)
+            _check_scope_host(single, project, single.get("id"))
+            selectors[i] = _parse_selectors(single, serials[i], indexes)
+    return selectors
+
+
+@batch_scope.fresh_reads()
 def strip_plugin_id(session: MailboxSession, project: Project, channel_id: str, slot: int) -> str | None:
     """plugin_id of the loaded Channel Strip module in `slot` (0..5), or None when the slot cannot be verified."""
     native, _ = _channel_address(project, channel_id)
@@ -237,10 +325,11 @@ def _check_page(reply: dict, project: Project, native: str, slot: int, section: 
 
 
 def _read_channel_inserts(session: MailboxSession, project: Project, channel: MixerChannel,
-                          *, identities: bool = True) -> ChannelInserts:
+                          *, identities: bool = True, selectors: dict[int, dict] | None = None) -> ChannelInserts:
     channel_id = channel["id"]
     native, serial = _channel_address(project, channel_id)
-    selectors = _slot_selectors(session, serial, range(_INSERT_SLOTS))
+    if selectors is None:
+        selectors = _slot_selectors(session, serial, range(_INSERT_SLOTS))
     slots = []
     # g7: the identity pages of all occupied slots in ONE exchange (read_batch), not one exchange per slot.
     occupied = [i for i in range(_INSERT_SLOTS) if selectors and selectors.get(i) is not None and selectors[i]["raw"] != 0]
@@ -277,6 +366,7 @@ def _read_channel_inserts(session: MailboxSession, project: Project, channel: Mi
                           complete=len(selectors) == _INSERT_SLOTS)
 
 
+@batch_scope.fresh_reads()
 def read_insert_slots(session: MailboxSession, project: Project, channel_id: str | None = None, *,
                       initial_mixer: MixerState | None = None,
                       mixer_reader: Callable[[MailboxSession, Project], MixerState] | None = None) -> InsertSlots:
@@ -287,7 +377,27 @@ def read_insert_slots(session: MailboxSession, project: Project, channel_id: str
     selected = [channel for channel in mixer["channels"] if channel_id is None or channel["id"] == channel_id]
     if channel_id is not None and not selected:
         raise BridgeError("The mixer channel is stale or unavailable. Refresh mixer_state.")
-    records = [_read_channel_inserts(session, project, channel) for channel in selected]
+    grouped = len(selected) > 1 and "mixer_serial_groups_v1" in project.capabilities
+    if grouped:
+        serials = [_channel_address(project, ch["id"])[1] for ch in selected]
+        if len(set(serials)) != len(serials):
+            raise BridgeError("Cubase returned duplicate mixer channel serials. Refresh mixer_state.")
+    batched = (not grouped and len(selected) > 1 and transaction.READ_BATCH
+               and "read_batch" in (getattr(session, "capabilities", None) or ())
+               and transaction.read_batchable("inspect_mixer_scopes"))
+    records = []
+    width = _GROUP_CHANNELS if grouped else _SELECTOR_CHANNELS
+    for start in range(0, len(selected), width):
+        group = selected[start:start + width]
+        packets = None
+        if grouped and len(group) > 1:
+            packets = _selector_group(session, project, serials[start:start + width])
+        elif batched and len(group) > 1:
+            packets = _selector_packet(session, project, group)
+            batched = packets is not None
+        for index, channel in enumerate(group):
+            records.append(_read_channel_inserts(session, project, channel,
+                                                  selectors=packets[index] if packets is not None else None))
     closing = reader(session, project)
     opening_ids = {row["id"] for row in mixer["channels"]}
     closing_ids = {row["id"] for row in closing["channels"]}
@@ -297,6 +407,7 @@ def read_insert_slots(session: MailboxSession, project: Project, channel_id: str
     return InsertSlots(project_id=project.id, complete=complete, channels=records, source="native_insert_effect_selectors")
 
 
+@batch_scope.fresh_reads()
 def read_plugin_parameters(session: MailboxSession, project: Project, plugin_id: str,
                            offset: int = 0, limit: int = 32) -> PluginParameters:
     if not _integer(offset, 0, 65536) or not _integer(limit, 1, 256):
@@ -306,6 +417,7 @@ def read_plugin_parameters(session: MailboxSession, project: Project, plugin_id:
     return _parameters_from_page(reply, context, plugin_id, offset, limit, node, controller)
 
 
+@batch_scope.fresh_reads()
 def read_plugin_parameter_pages(session: MailboxSession, project: Project, plugin_id: str,
                                 offsets: list[int], limit: int = 256) -> list[PluginParameters]:
     """d53c (HALion 7: 9,793 parameters, ~70 ms native per page whatever its size, 256 rows at most): several pages in
@@ -392,7 +504,7 @@ def _scan_file(path: Path, *, optional: bool = False) -> ElementTree.Element | N
 def _scan_cache(cache_dir: Path | None, *,
                 kind: Literal["effect", "instrument"] = "effect") -> tuple[list[CatalogEffect], bool]:
     if cache_dir is None:
-        roaming = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+        roaming = system_folder("APPDATA")
         cache_dir = roaming / "Steinberg" / "Cubase 15_64" / "Cubase Pro VST3 Cache"
     cache = _scan_file(cache_dir / "vst3plugins.xml")
     blocklist = _scan_file(cache_dir / "vst3blocklist.xml", optional=True)

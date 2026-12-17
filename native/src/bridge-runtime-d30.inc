@@ -40,8 +40,74 @@ static bool gestureAtPickup = false;
 static bool dragging() {
     return GetCapture() && ((GetKeyState(VK_LBUTTON) | GetKeyState(VK_RBUTTON) | GetKeyState(VK_MBUTTON)) & 0x8000);
 }
+// D107. Account the complete outer pickup separately from the handler.
+// Only report completed callbacks, excluding re-entrant ticks. Gaps exclude
+// our previous callback's work. They include normal timer intervals, scheduling,
+// and unrelated host work. They are NOT a measure of UI freezes.
+struct PollWindow {
+ unsigned long long count=0, peak=0, total=0, gap=0, gapEnd=0;
+};
+static PollWindow between, atAcceptance;
+static unsigned long long lastExit=0,previousCallback=0,previousTail=0,acceptedTail=0,acceptedCallback=0;
+static unsigned callbackDepth=0;
+struct TickScope {
+ const bool outer;
+ const unsigned long long entered;
+ bool tookRequest=false;
+ TickScope():outer(callbackDepth++==0),entered(outer?qpcUs():0) {
+  if(outer&&lastExit&&entered>lastExit&&entered-lastExit>between.gap){
+   between.gap=entered-lastExit;between.gapEnd=entered;
+  }
+ }
+ void accept(){
+  if(!outer)return;
+  tookRequest=true;atAcceptance=between;between={};
+  acceptedTail=previousTail;acceptedCallback=previousCallback;
+ }
+ ~TickScope(){
+  --callbackDepth;
+  if(!outer)return;
+  const auto now=qpcUs();
+  const auto dt=now>=entered?now-entered:0;
+  lastExit=now;
+  if(tookRequest){
+   previousCallback=dt;previousTail=endQpc>=entered&&endQpc<=now?now-endQpc:0;
+  }else{
+   ++between.count;between.total+=dt;
+   if(dt>between.peak)between.peak=dt;
+  }
+ }
+};
+// D105. Let Cubase dispatch its own input during a gesture. This is before
+// reservation on BOTH pickup paths. Do not hold an op, object, file, lease,
+// project selection or receipt. Never pump a nested message loop. The next
+// ordinary poll re-reads the current request. Time-sensitive commands bypass.
+struct GestureBudget {
+ unsigned long long key=0,first=0,acceptedWait=0;
+ unsigned attempts=0,acceptedYields=0;
+ static bool timely(const char*op){
+  if(!op||!*op)return true;
+  for(auto prefix:{"transport_","set_transport_","inspect_transport_","inspect_native_transport_",
+                   "cancel_","poll_","stop_","release_","retain_","inspect_receipt_",
+                   "inspect_native_project_activation_gate","status","ui_","dispatch_command:"}){
+    if(!strncmp(op,prefix,strlen(prefix)))return true;
+  }
+  return false;
+ }
+ bool defer(unsigned long long id,const char*op,unsigned long long now,bool gesture,bool poll){
+  if(key!=id){key=id;first=now;attempts=0;}
+  if(!poll||!now||!gesture||timely(op)||now<first||now-first>=150000ull||attempts>=4)return false;
+  ++attempts;return true;
+ }
+ void accept(unsigned long long now){
+  acceptedYields=attempts;acceptedWait=attempts&&now>=first?now-first:0;
+  key=first=0;attempts=0;
+ }
+};
+static GestureBudget gestureBudget;
 // Called by bridgeTick when it accepts a request id (values measured when the file was opened).
 static void accepted(unsigned long long written, unsigned long long sq, unsigned long long su) {
+    gestureBudget.accept(sq);
     writtenUtc = written; seenQpc = sq; seenUtc = su; requestByEvent = pickupByEvent;
     acceptedHint = queuedHint; queuedHint = 0; gestureAtPickup = dragging();
 }
@@ -54,7 +120,10 @@ static void published(unsigned long long id) { lastPublishQpc = qpcUs(); lastPub
 static unsigned long long lastStageUs = 0, lastRenameUs = 0, lastArchiveUs = 0, lastSelfCheckUs = 0, lastCloseToPublishUs = 0;
 static bool lastBackground=false;
 static unsigned long long lastQueueUs=0;
+static unsigned long long previousCommitUs=0;
+static bool previousCommitFailed=false;
 static void phases(unsigned long long stage, unsigned long long rename, unsigned long long archive, unsigned long long selfcheck) {
+    previousCommitUs=pendingReply.postJournalUs();previousCommitFailed=pendingReply.postJournalFailed();
     lastBackground=pendingReply.archive().background; lastQueueUs=pendingReply.archive().queueUs;
     lastStageUs = stage; lastRenameUs = rename; lastArchiveUs = archive; lastSelfCheckUs = selfcheck;
     lastCloseToPublishUs = lastPublishQpc > endQpc && endQpc ? lastPublishQpc - endQpc : 0;
@@ -64,22 +133,36 @@ static bool replyHasBuildId(FILE* out) {
     static const char key[] = "\"build_id\":";
     const long pos = ftell(out);
     if (pos <= 0 || fflush(out) || fseek(out, 0, SEEK_SET)) return false;
-    bool found = false; size_t matched = 0; int c;
-    for (long i = 0; i < pos && (c = fgetc(out)) != EOF; ++i) {
-        matched = c == key[matched] ? matched + 1 : (c == key[0] ? 1 : 0);
-        if (matched == sizeof(key) - 1) { found = true; break; }
+    bool found = false; size_t matched = 0;
+    // Private update stream. Scan in blocks, retaining prefix matches at
+    // boundaries, and restore the exact append offset even on a short read.
+    char bytes[1024];
+    long remaining = pos;
+    while (remaining > 0 && !found) {
+        const size_t want = remaining < long(sizeof(bytes)) ? size_t(remaining) : sizeof(bytes);
+        const size_t count = fread(bytes, 1, want, out);
+        if (!count) break;
+        remaining -= long(count);
+        for (size_t i = 0; i < count && i < sizeof(bytes); ++i) {
+            const char c = bytes[i];
+            matched = c == key[matched] ? matched + 1 : (c == key[0] ? 1 : 0);
+            if (matched == sizeof(key) - 1) { found = true; break; }
+        }
     }
     fseek(out, pos, SEEK_SET);
     return found;
 }
 static void append(FILE* out) {
+    const char* breakdown=native_phases::active.field(lastRequest);
+    if(*breakdown)fputs(breakdown,out);
+    const char* wal=volume_wal::writer.receipt(lastRequest);if(*wal)fputs(wal,out);
     fprintf(out, ",\"timing\":{\"request_file_written_utc_us\":%llu,\"request_seen_qpc_us\":%llu,\"request_seen_utc_us\":%llu,\"exec_start_qpc_us\":%llu,\"exec_start_utc_us\":%llu,"
                  "\"exec_end_qpc_us\":%llu,\"exec_end_utc_us\":%llu,\"pickup\":\"%s\",\"timer_interval_ms\":50,\"event_pickup_available\":%s,"
-                 "\"yield_for_ui\":%u,\"gesture_active\":%s,\"previous_publish_id\":%llu,\"previous_publish_qpc_us\":%llu,\"previous_publish_utc_us\":%llu,"
-                 "\"previous_exec_end_to_publish_us\":%llu,\"previous_archive_stage_us\":%llu,\"previous_rename_us\":%llu,\"previous_archive_after_publish_us\":%llu,\"previous_selfcheck_after_publish_us\":%llu,\"previous_archive_background\":%s,\"previous_archive_queue_us\":%llu}",
+                 "\"yield_for_ui\":%u,\"gesture_active\":%s,\"gesture_yields\":%u,\"gesture_wait_us\":%llu,\"previous_journal_us\":%llu,\"previous_journal_failed\":%s,\"previous_publish_id\":%llu,\"previous_publish_qpc_us\":%llu,\"previous_publish_utc_us\":%llu,"
+                 "\"previous_exec_end_to_publish_us\":%llu,\"previous_archive_stage_us\":%llu,\"previous_rename_us\":%llu,\"previous_archive_after_publish_us\":%llu,\"previous_selfcheck_after_publish_us\":%llu,\"previous_archive_background\":%s,\"previous_archive_queue_us\":%llu,\"idle_ticks\":%llu,\"idle_max_us\":%llu,\"idle_total_us\":%llu,\"outside_tick_max_us\":%llu,\"outside_tick_end_qpc_us\":%llu,\"previous_callback_us\":%llu,\"previous_tail_us\":%llu}",
             writtenUtc, seenQpc, seenUtc, startQpc, startUtc, endQpc, endUtc, requestByEvent ? "event" : "timer", eventsAvailable ? "true" : "false",
-            acceptedHint, (gestureAtPickup || dragging()) ? "true" : "false",
-            lastPublishId, lastPublishQpc, lastPublishUtc, lastCloseToPublishUs, lastStageUs, lastRenameUs, lastArchiveUs, lastSelfCheckUs, lastBackground?"true":"false", lastQueueUs);
+            acceptedHint, (gestureAtPickup || dragging()) ? "true" : "false", gestureBudget.acceptedYields, gestureBudget.acceptedWait, previousCommitUs, previousCommitFailed?"true":"false",
+            lastPublishId, lastPublishQpc, lastPublishUtc, lastCloseToPublishUs, lastStageUs, lastRenameUs, lastArchiveUs, lastSelfCheckUs, lastBackground?"true":"false", lastQueueUs, atAcceptance.count, atAcceptance.peak, atAcceptance.total, atAcceptance.gap, atAcceptance.gapEnd, acceptedCallback, acceptedTail);
     // Deploy 34: build id and THIS reply's archive path in every reply, so an auditor need not wait for the archive.
 #ifdef MIXER_SCENE_BUILD_ID
     // Build 56 (coordinator item 2, duplicate keys): status and four mixer/routing reads write build_id themselves; the

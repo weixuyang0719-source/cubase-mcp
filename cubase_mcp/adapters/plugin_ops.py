@@ -11,10 +11,11 @@ import time
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
 from ..core.mailbox import BridgeError, MailboxSession, ModalDialogUp
+from ..core import target_guard
 from . import load_progress
 from ..core.batch_scope import fresh_reads
-from ..core.plugins import (PluginParameter, PluginParameters, _channel_address, _parameter_address, _slot_selectors,
-                            read_plugin_parameter_pages, read_plugin_parameters)
+from ..core.plugins import (PluginParameter, PluginParameters, _channel_address, _parameter_address, _parameter_page,
+                            _slot_selectors, read_plugin_parameter_pages, read_plugin_parameters)
 
 _SLOT_INSTANCE_TOKEN = re.compile(r"0|[1-9a-f][0-9a-f]{0,15}")
 
@@ -76,6 +77,16 @@ _PARAMETER_NOT_WRITTEN = frozenset({
     "instrument_parameter_identity_or_value_unverified",  # bridge could not read the parameter before any write
 })
 
+_INSTANCE_REFUSAL_ERRORS = frozenset({
+    "no_plugin_in_that_slot",
+    "controller_unavailable",
+    "stale_session_track_id",
+    "instrument_parameter_instance_changed_refresh_slots",
+    "exact_Mixer_Instrument_channel_unavailable",
+    "instrument_slot_empty",
+    "plugin_instance_changed",
+})
+
 
 def value_not_accepted(reply: dict) -> bool:
     """A parameter write the plugin ignored and the bridge verifiably restored (value equals the value before)."""
@@ -112,6 +123,10 @@ def settle_deferred_instrument_parameter(session: MailboxSession, project: "Proj
         _sleep(DEFERRED_POLL_S)
         reply = session.call(f"{base}:action=check")
         if reply.get("deferred_pending") is not True:
+            if reply.get("receipt_pending") is True or (reply.get("submitted") is False
+                    and reply.get("receipt_released") is not True):
+                raise BridgeError("No confirmation for the pending parameter edit.", outcome="unknown",
+                                  request_id=reply.get("id"))
             return reply
         if reply.get("error") == "instrument_parameter_receipt_instance_unverified":
             break
@@ -120,6 +135,11 @@ def settle_deferred_instrument_parameter(session: MailboxSession, project: "Proj
             last_read = value
 
     released = session.call(f"{base}:action=release_unknown", writes=True)
+    if (released.get("deferred_pending") or released.get("receipt_pending")
+            or (released.get("ok") is False and released.get("receipt_released") is not True
+                and released.get("receipt_pending") is not False)):
+        raise BridgeError("Release of the pending parameter edit was not confirmed.", outcome="unknown",
+                          request_id=released.get("id"))
     # Releasing the receipt takes no new sample. Keep the last same-instance observation.
     return {**pending, **released, "ok": False, "unconfirmed": True, "write_kept": True, "restored": False,
             "after_controller": last_read, "result_unknown": True, "release_request_id": released.get("id"),
@@ -168,8 +188,14 @@ def _instrument_id(plugin_id: str) -> bool:
     return isinstance(plugin_id, str) and ".instrument." in plugin_id and ".strip." not in plugin_id
 
 
-def forget_published(plugin_id: str) -> None:
-    _PUBLISHED_CACHE.pop(plugin_id, None)
+def forget_published(plugin_id: str | None = None, *, prefix: str | None = None) -> None:
+    if plugin_id is not None:
+        _PUBLISHED_CACHE.pop(plugin_id, None)
+    elif prefix is not None:
+        for key in [k for k in _PUBLISHED_CACHE if k.startswith(prefix)]:
+            _PUBLISHED_CACHE.pop(key, None)
+    else:
+        _PUBLISHED_CACHE.clear()
 
 
 @fresh_reads()
@@ -249,6 +275,36 @@ def parameter_ids_error(requested: list[int], known: dict[int, PluginParameter] 
     )
 
 
+def _missing_parameter_slice(result: SetPluginParamsResult, remaining, sent: int, exc, *, pending=None):
+    """Never classify a later failure as 'nothing written' for preceding slices."""
+    missing = [item.parameter_id for item in remaining[:sent]]
+    not_sent = [item.parameter_id for item in remaining[sent:]]
+    unknown = list(dict.fromkeys([*result.get("unconfirmed_parameter_ids", ()), *missing]))
+    result.update(status="incomplete", error=str(exc), result_unknown=bool(unknown),
+                  not_attempted_parameter_ids=not_sent,
+                  request_id=str(exc.request_id) if exc.request_id is not None else None,
+                  request_outcome=exc.outcome)
+    if unknown:
+        result.update(unconfirmed_parameter_ids=unknown, automatic_retry_allowed=False, retryable=False)
+    if getattr(exc, "pending_batch", None):
+        result.update(pending_batch=exc.pending_batch, automatic_retry_allowed=False, retryable=False)
+    if getattr(exc, "target_changed", False):
+        # D151: the bridge found another instance (or project) where this plugin_id pointed and stopped before its
+        # setter. What was written before stays as reported; the rest was never sent and is not sent anywhere else.
+        result.update(target_changed=True, automatic_retry_allowed=False, retryable=False)
+        if getattr(exc, "target_guard", None):
+            result.update(target_guard=exc.target_guard)
+    if pending is not None:
+        result.update(receipt_id=pending.get("receipt_id"), receipt_pending=True,
+                      edit_request_id=str(pending.get("id")), automatic_retry_allowed=False, retryable=False)
+    if result.get("changes"):
+        result.update(written=True, retryable=False)
+    if isinstance(exc, ModalDialogUp):
+        result.update(busy=True, reason="modal_dialog_open", dialogs=exc.names,
+                      automatic_retry_allowed=False, retryable=False)
+    return result
+
+
 def set_plugin_parameters(
     session: MailboxSession,
     project: Project,
@@ -280,8 +336,20 @@ def set_plugin_parameters(
         if type(item.normalized) not in (int, float) or not math.isfinite(item.normalized) or not 0.0 <= item.normalized <= 1.0:
             raise ValueError(f"Normalized parameter value must be in 0.0..1.0, got {item.normalized!r}.")
 
-    # Deploy 33: no parameter listing before the write (Cubase refuses an unknown/read-only id itself, before writing
-    # it); a listing the caller already holds is still used to catch a bad id before the first write.
+    # Deploy 33: no full parameter listing before the write (Cubase refuses an unknown/read-only id itself, before
+    # writing it); a listing the caller already holds is still used to catch a bad id before the first write.
+    # D151: a bridge that advertises plugin_target_identity_v1 takes the expected root/node/controller on the Insert
+    # write itself and compares them with the instance it has just acquired, in the dispatch that writes (no window
+    # between an identity read and the write, and one request fewer). The guard then rides on EVERY Insert write of
+    # this call; a refusal is final (never re-sent without it, see core/target_guard.py).
+    # Older bridge: Insert writes address the slot alone on the native wire, so one fresh 1-row metadata identity
+    # check precedes the write (a short window remains between that read and the write; only the bridge can close it).
+    guard = None if instrument else target_guard.suffix(project, node, controller)
+    if not instrument and guard is None:
+        with fresh_reads():
+            _, ctx = _parameter_page(session, project, native, slot, 0, 1, section="Inserts")
+        if ctx["node_identity_token"] != node or ctx["controller_identity_token"] != controller:
+            raise BridgeError("The plugin instance changed. Refresh plugins_read_slots.")
     if published:
         problem = parameter_ids_error([w.parameter_id for w in writes], published)
         if problem:
@@ -295,6 +363,27 @@ def set_plugin_parameters(
     }
     caps = getattr(project, "capabilities", None)
     use_native_batch = isinstance(caps, frozenset) and "set_plugin_parameters" in caps
+
+    def _send(wire: str) -> dict:
+        """One write exchange. With the guard on the wire, a refusal by it (answered before any setter) becomes
+        BridgeError(not_submitted, target_changed) on every path - also when the mailbox words it as a pre-write
+        refusal - so the handlers below report 'nothing sent' for this request and never send it again unguarded."""
+        try:
+            reply = session.call(wire, writes=True, checkpoint=checkpoint)
+        except ValueError as exc:
+            code = target_guard.refusal_code(exc) if guard is not None else None
+            if code is None:
+                raise
+            raise target_guard.refusal_error(code, getattr(exc, "reply", None),
+                                             request_id=getattr(exc, "request_id", None)) from exc
+        if guard is not None and not isinstance(reply.get("results"), list):
+            code = target_guard.refusal_code(reply)
+            if code is not None and reply.get("write_attempted") is not True:
+                raise target_guard.refusal_error(code, reply)
+        return reply
+
+    def _nothing_done() -> bool:
+        return not (result["changes"] or result["unchanged_parameter_ids"] or result.get("unconfirmed_parameter_ids"))
 
     def _apply_one_reply(item: PluginParamWrite, reply: dict, *,
                          display_after: str | None = None,
@@ -378,6 +467,12 @@ def set_plugin_parameters(
             )
             return True, False
         if reply.get("ok") is not True or reply.get("changed") is not True:
+            err_code = str(reply.get("error") or "")
+            if (not result["changes"] and not result["unchanged_parameter_ids"]
+                    and reply.get("submitted") is not True
+                    and err_code in _INSTANCE_REFUSAL_ERRORS):
+                raise BridgeError(f"Cubase refused parameter set ({err_code}). Nothing was written.",
+                                  outcome="not_submitted", request_id=reply.get("id"))
             result.update(
                 status="incomplete",
                 error=reply.get("error") or f"Cubase did not confirm setting parameter {item.parameter_id}.",
@@ -429,40 +524,58 @@ def set_plugin_parameters(
                 )
             else:
                 batch_wire = f"set_plugin_parameters:{native}:{slot}:{entries_str}"
+                if guard is not None:
+                    batch_wire += f":{guard}"
             try:
-                batch_reply = session.call(batch_wire, writes=True, checkpoint=checkpoint)
-            except BridgeError as exc:
-                if len(remaining) == len(writes) and exc.outcome == "not_submitted":
+                batch_reply = _send(batch_wire)
+            except (BridgeError, ModalDialogUp) as exc:
+                if (len(remaining) == len(writes) and exc.outcome == "not_submitted"
+                        and not exc.pending_batch):
                     raise
-                result.update(status="incomplete", error=str(exc),
-                              request_id=str(exc.request_id) if exc.request_id is not None else None,
-                              result_unknown=bool(result.get("unconfirmed_parameter_ids")) or exc.outcome == "unknown")
-                return result
+                sent = 0 if exc.outcome == "not_submitted" and not exc.pending_batch else len(chunk)
+                return _missing_parameter_slice(result, remaining, sent, exc)
             rows = batch_reply.get("results")
             if not isinstance(rows, list) or len(rows) != len(chunk):
                 err_code = str(batch_reply.get("error") or "")
-                if len(remaining) == len(writes) and err_code in (
-                    "no_plugin_in_that_slot", "controller_unavailable", "stale_session_track_id"
-                ):
+                if len(remaining) == len(writes) and batch_reply.get("write_attempted") is not True and err_code in _INSTANCE_REFUSAL_ERRORS:
                     raise BridgeError(f"Cubase refused batch parameter set ({err_code}). Nothing was written.",
-                                      request_id=batch_reply.get("id"))
+                                      outcome="not_submitted", request_id=batch_reply.get("id"))
                 if batch_reply.get("write_attempted") is False:
                     break  # the current slice has not run
-                result.update(status="incomplete", error=err_code or "Cubase did not return per-entry batch results.",
-                              request_id=str(batch_reply.get("id")), result_unknown=True)
-                return result
+                return _missing_parameter_slice(result, remaining, len(chunk), BridgeError(
+                    err_code or "Cubase did not return per-entry batch results.",
+                    request_id=batch_reply.get("id"), outcome="unknown"))
 
             req_id = batch_reply.get("id")
             advance = len(chunk)
             settle_tail = False
             first_failure = None
             for idx, (item, entry) in enumerate(zip(chunk, rows, strict=True)):
-                sub = dict(entry.get("set") or {}) if isinstance(entry, dict) else {}
-                if not isinstance(entry, dict) or entry.get("param_id", item.parameter_id) != item.parameter_id:
-                    result.update(status="incomplete", error="Cubase returned an unexpected parameter batch row.",
-                                  request_id=str(req_id), result_unknown=True)
-                    return result
+                if (not isinstance(entry, dict) or not isinstance(entry.get("set"), dict)
+                        or entry.get("param_id", item.parameter_id) != item.parameter_id):
+                    return _missing_parameter_slice(result, remaining[idx:], len(chunk)-idx, BridgeError(
+                        "Cubase returned an unexpected parameter batch row.", request_id=req_id, outcome="unknown"))
+                sub = dict(entry["set"])
                 sub.setdefault("id", req_id)
+                if (entry.get("outcome") in ("refused_target_changed", "not_attempted")
+                        and sub.get("ok") is False and sub.get("submitted") is False):
+                    # D151: the bridge met another instance at this entry, stopped before its setter and ran none of
+                    # the entries after it (each answers not_attempted). Entries before it keep their own result.
+                    tail = rows[idx + 1:]
+                    if not all(isinstance(r, dict) and r.get("outcome") == "not_attempted"
+                               and isinstance(r.get("set"), dict) and r["set"].get("submitted") is False for r in tail):
+                        return _missing_parameter_slice(result, remaining[idx:], len(chunk) - idx, BridgeError(
+                            "Cubase returned an unexpected parameter batch row.", request_id=req_id, outcome="unknown"))
+                    if not (instrument and _nothing_done() and entry.get("outcome") == "refused_target_changed"
+                            and sub.get("error") in _INSTANCE_REFUSAL_ERRORS):
+                        code = target_guard.refusal_code(sub) or target_guard.INSTANCE_CHANGED
+                        lost = target_guard.refusal_error(code, sub, request_id=req_id)
+                        if _nothing_done():
+                            raise lost
+                        out = _missing_parameter_slice(result, remaining[idx:], 0, lost)
+                        out["native_error"] = sub.get("error")  # type: ignore[typeddict-unknown-key]
+                        return out
+                    # Instrument with nothing done yet: the existing refusal below words it (nothing was written).
                 from ..core.param_display import write_details, write_text
                 disp = write_text(entry.get("display_after"), entry.get("units"))
                 details = write_details(entry)
@@ -470,7 +583,15 @@ def set_plugin_parameters(
                 pending = instrument and (entry.get("outcome") == "deferred_pending" or
                                           (sub.get("deferred_pending") is True and type(sub.get("receipt_id")) is int))
                 if pending:
-                    sub = settle_deferred_instrument_parameter(session, project, sub)
+                    try:
+                        sub = settle_deferred_instrument_parameter(session, project, sub)
+                    except (BridgeError, ModalDialogUp) as exc:
+                        # Treat only explicitly skipped tail rows as not submitted.
+                        tail = rows[idx + 1:]
+                        skipped = all(isinstance(r, dict) and isinstance(r.get("set"), dict)
+                                      and r["set"].get("submitted") is False for r in tail)
+                        return _missing_parameter_slice(result, remaining[idx:], 1 if skipped else len(chunk)-idx,
+                                                        exc, pending=sub)
                     settled = observed_normalized(sub.get("after_controller"))
                     if norm_a is None or settled is None or abs(norm_a - settled) > 1e-7:
                         disp = None
@@ -511,6 +632,11 @@ def set_plugin_parameters(
                 result["not_attempted_parameter_ids"] = [w.parameter_id for w in remaining[advance:]]
                 return result
             remaining = remaining[advance:]
+            if result.get("result_unknown") and (settle_tail or any(
+                    (row.get("set") or {}).get("result_unknown") is True for row in rows)):
+                result.update(not_attempted_parameter_ids=[w.parameter_id for w in remaining],
+                              automatic_retry_allowed=False, retryable=False)
+                return result
             if settle_tail:
                 break
             if instrument and remaining:
@@ -526,7 +652,7 @@ def set_plugin_parameters(
                 else:
                     slice_size = 1
 
-    for item in remaining:
+    for offset, item in enumerate(remaining):
         if checkpoint is not None:
             checkpoint()
         # plugin_surface.inc parses 1..8 hex digits as IEEE-754 float32 bits.
@@ -538,10 +664,15 @@ def set_plugin_parameters(
             )
         else:
             wire = f"set_plugin_parameter:{native}:{slot}:{item.parameter_id}:{bits_hex}"
+            if guard is not None:
+                wire += f":{guard}"
         try:
-            reply = session.call(wire, writes=True, checkpoint=checkpoint)
+            reply = _send(wire)
             if instrument and reply.get("deferred_pending") is True and type(reply.get("receipt_id")) is int:
-                reply = settle_deferred_instrument_parameter(session, project, reply)
+                try:
+                    reply = settle_deferred_instrument_parameter(session, project, reply)
+                except (BridgeError, ModalDialogUp) as exc:
+                    return _missing_parameter_slice(result, remaining[offset:], 1, exc, pending=reply)
         except ValueError as exc:  # PreWriteRefusal: Cubase refused this id before writing it
             done = [c["parameter_id"] for c in result["changes"]]
             if not done:
@@ -553,13 +684,16 @@ def set_plugin_parameters(
                           f"attempted: {done}; not attempted: {left}.", refused_parameter_id=item.parameter_id,  # type: ignore[typeddict-unknown-key]
                           not_attempted_parameter_ids=left, result_unknown=bool(result.get("unconfirmed_parameter_ids")))  # type: ignore[typeddict-unknown-key]
             return result
-        except BridgeError as exc:
-            result.update(status="incomplete", error=str(exc),
-                          request_id=str(exc.request_id) if exc.request_id is not None else None,
-                          result_unknown=bool(result.get("unconfirmed_parameter_ids")) or exc.outcome == "unknown")
-            return result
+        except (BridgeError, ModalDialogUp) as exc:
+            if isinstance(exc, ModalDialogUp) and not (result["changes"] or result["unchanged_parameter_ids"]):
+                raise
+            if getattr(exc, "target_changed", False) and _nothing_done():
+                raise  # D151: guard refusal before anything was written - the same error as the client-side check
+            sent = 0 if exc.outcome == "not_submitted" and not exc.pending_batch else 1
+            return _missing_parameter_slice(result, remaining[offset:], sent, exc)
         _, stop = _apply_one_reply(item, reply)
-        if stop:
+        if stop or reply.get("result_unknown") or reply.get("receipt_pending") or reply.get("deferred_pending"):
+            result.setdefault("not_attempted_parameter_ids", [w.parameter_id for w in remaining[offset+1:]])
             return result
     return result
 
@@ -698,6 +832,10 @@ def search_plugin_parameters(
                 wanted = max(1, -(-(offset + limit + 1 - len(all_matched)) // 256))
             else:
                 wanted = 16
+            # A single read_batch is synchronous on the GUI thread. Yield to
+            # Cubase between short groups, retaining all rows and identity checks.
+            if ".instrument." in plugin_id:
+                wanted = min(wanted, 2)
             offsets = list(range(start, total, 256))[:wanted]
             queue = _parameter_pages(session, project, plugin_id, offsets)
 
@@ -847,10 +985,18 @@ def clear_scoped_plugin_slot(
     slot_index: int | None = None,
     track_ref: str | None = None,
     checkpoint: Callable[[], None] | None = None,
+    expected_instance: str | None = None,
 ) -> dict:
     """Deploy 25: empty an Insert slot (slot_index) or an Instrument track's Synth slot (track_ref) through the slot
     selector's own "No connection" entry, without Cubase's discard prompt. class_id must be the plug-in now in the slot.
-    No receipt: the clear is final, and it is not a Cubase history step (measured b1/b2)."""
+    No receipt: the clear is final, and it is not a Cubase history step (measured b1/b2).
+
+    expected_instance (D151): the node token of the plugin_id the caller was asked to remove. Pass it only when the
+    request named one instance by plugin_id; removal by channel name or slot means "what is there now" and omits it.
+    On a bridge with plugin_target_identity_v1 the clear is then refused before anything is removed when the slot
+    holds another device (also a same-class one): status "refused", target_changed, error
+    plugin_target_instance_changed. An older bridge cannot check it natively and the field is not sent (the class
+    check remains, as before)."""
     from ..core.prewrite_refusals import PreWriteRefusal
 
     native, _ = _channel_address(project, channel_id)
@@ -864,7 +1010,16 @@ def clear_scoped_plugin_slot(
             raise ValueError("slot_index must be an integer from 0 to 15.")
         section, where = "Inserts", f"slot={slot_index}"
     wire = f"{SCOPED_CLEAR}:{project.wire}:track_id={native}:section={section}:{where}:cid={cid}:discard_state=1"
+    guarded = False
+    if expected_instance is not None:
+        if not isinstance(expected_instance, str) or not re.fullmatch(r"[1-9a-f][0-9a-f]{0,15}", expected_instance):
+            raise ValueError("expected_instance must be the node token of a current plugin_id.")
+        if target_guard.supported(project):
+            wire += f":expected_instance={expected_instance}"
+            guarded = True
     out: dict = {"channel_id": channel_id, "section": section, "slot_index": slot_index, "status": "incomplete"}
+    if expected_instance is not None:
+        out["instance_checked_by_bridge"] = guarded
     try:
         reply = session.call(wire, writes=True, checkpoint=checkpoint)
     except PreWriteRefusal as exc:
@@ -884,6 +1039,12 @@ def clear_scoped_plugin_slot(
     out["error"] = reply.get("error") or "Cubase did not verify clearing the slot."
     if reply.get("submitted") is not True:
         out["status"] = "refused"
+        if guarded and target_guard.refusal_code(reply) is not None:
+            # D151: another device sits where the named instance was. Nothing was removed; not retried without the
+            # instance, and not redirected to what is there now (that would be the caller's explicit choice).
+            out.update(target_changed=True, retryable=False, automatic_retry_allowed=False)
+            if target_guard.evidence(reply):
+                out["target_guard"] = target_guard.evidence(reply)
     else:
         out["result_unknown"] = reply.get("result_unknown") is True
     return out
@@ -1234,6 +1395,8 @@ def apply_slot_preset(
     preset_path: str,
     archive_root,
     checkpoint: Callable[[], None] | None = None,
+    *,
+    expected_insert: tuple[str, str, str] | None = None,
 ) -> dict:
     """Apply a local .vstpreset file onto an occupied Insert/Strip slot (capture -> apply_dirty -> retain) (f994+)."""
     from hashlib import sha256
@@ -1253,6 +1416,14 @@ def apply_slot_preset(
     native, _ = _channel_address(project, channel_id)
     cid = before["plugin_class_id"]
     inst = before["plugin_instance"]
+    if expected_insert is not None:
+        # Compound load. Reuse this same observation for the native capture CAS.
+        # The VST3 page node and preset instance are the standard plugin identity.
+        plugin_id, expected_cid, expected_file = expected_insert
+        bound, area, position, node, _ = _parameter_address(project, plugin_id)
+        if (area != "Inserts" or area != section or bound != native or position != slot_index
+                or node != inst or expected_cid != cid.upper() or expected_file != file_sha):
+            raise ValueError("The insert or source preset changed. No preset submitted.")
 
     arch_dir = Path(archive_root) / f"slot-{uuid.uuid4().hex[:12]}"
     arch_dir.mkdir(parents=True, exist_ok=True)
@@ -1281,7 +1452,8 @@ def apply_slot_preset(
     wire = (f"insert_plugin_preset_state:action=apply_dirty:{scope}:receipt={receipt_id}"
             f":path_hex={path_hex}:file_sha256={file_sha}")
     return execute(session, scope, cap, before, result, wire, checkpoint,
-                   lambda: inspect_slot_preset_state(session, project, channel_id, section, slot_index))
+                   lambda: inspect_slot_preset_state(session, project, channel_id, section, slot_index),
+                   preserve_dispatch=expected_insert is not None)
 
 
 def load_plugin_suppress_editor(
@@ -1293,10 +1465,11 @@ def load_plugin_suppress_editor(
     *,
     slot_index: int | None = None,
     track_ref: str | None = None,
+    require_empty: bool = False,
     checkpoint: Callable[[], None] | None = None,
 ) -> dict:
     return _scoped_load(session, project, channel_id, kind, class_id, slot_index=slot_index, track_ref=track_ref,
-                        checkpoint=checkpoint)
+                        checkpoint=checkpoint, require_empty=require_empty)
 
 
 # d54.1 blind d7 (stopped the run): the bridge re-checks the slot, pending edits, recording and the desktop's foreground
@@ -1332,11 +1505,13 @@ def _scoped_load(
     slot_index: int | None = None,
     track_ref: str | None = None,
     checkpoint: Callable[[], None] | None = None,
+    require_empty: bool = False,
 ) -> dict:
     """Load a VST3 effect or instrument with host editor auto-open suppressed. Build 33: an OCCUPIED slot is replaced
-    in place through the same SetFx entry the slot menu uses (reply "replaced"); Cubase's MixConsole history (Undo in
-    the MixConsole) brings the previous plug-in back - not undo_scoped_plugin_load."""
+    in place through the same SetFx entry the slot menu uses. The history entry is host-dependent."""
     native, _ = _channel_address(project, channel_id)
+    if require_empty and (kind != "effect" or not project.supports("empty_insert_load_v1")):
+        raise ValueError("An atomic, editor-suppressed empty-slot load needs the newer bridge. Use an existing fx_plugin_id.")
     if kind == "effect":
         if type(slot_index) is not int or not 0 <= slot_index <= 15:
             raise ValueError("slot_index must be 0..15 for effect loading.")
@@ -1344,6 +1519,8 @@ def _scoped_load(
             f"insert_plugin_suppress_editor_window:{project.wire}:track_id={native}"
             f":slot={slot_index}:cid={class_id}:suppress_editor_window=1"
         )
+        if require_empty:
+            load_wire += ":require_empty=1"
         retain_prefix = f"retain_scoped_plugin_load:{project.wire}:track_id={native}:section=Inserts:slot={slot_index}"
         undo_prefix = f"undo_scoped_plugin_load:{project.wire}:track_id={native}:section=Inserts:slot={slot_index}"
     else:
@@ -1368,14 +1545,24 @@ def _scoped_load(
         reply = _load_once_more_if_moved(session, load_wire, checkpoint, result)
     except BridgeError as exc:
         result.update(request_id=str(exc.request_id) if exc.request_id is not None else None, error=str(exc))
+        if require_empty:
+            result.update(outcome=exc.outcome, result_unknown=exc.outcome == "unknown")
         return result
 
     result["request_id"] = str(reply["id"])
+    if require_empty:
+        if reply.get("result_unknown"):
+            result.update(result_unknown=True, outcome="unknown", automatic_retry_allowed=False)
+        if reply.get("receipt_id"):
+            result["receipt_id"] = str(reply["receipt_id"])
+        elif reply.get("submitted") is False and not reply.get("result_unknown"):
+            result["outcome"] = "not_submitted"
     after = reply.get("after")
     result["after"] = after
     if isinstance(reply.get("replaced"), dict):
         result["replaced"] = reply["replaced"]
-        result["replace_undo"] = reply.get("replace_undo") or "host_mixconsole_history"
+        result["replace_undo"] = reply.get("replace_undo") or "unknown"
+        result["replace_undo_verified"] = False
     suppressed = reply.get("host_auto_open_suppressed") is True
     editor_closed = isinstance(after, dict) and after.get("editor_open") is False
     result["host_auto_open_suppressed"] = suppressed and editor_closed
@@ -1404,6 +1591,12 @@ def _scoped_load(
                 result["receipt_released"] = restored.get("receipt_released") is True
                 if restored.get("ok") is not True:
                     result["restore_error"] = restored.get("error") or "Cubase did not confirm restoring the original slot."
+            except ModalDialogUp as exc:
+                if not require_empty:
+                    raise
+                result.update(busy=True, reason="modal_dialog_open", receipt_pending=True, receipt_released=False,
+                              error=str(exc), restore_request_id=str(exc.request_id))
+                return result
             except BridgeError as exc:
                 result["restore_request_id"] = str(exc.request_id) if exc.request_id is not None else None
                 result["restore_error"] = str(exc)
@@ -1460,8 +1653,8 @@ def _scoped_load(
     if result.get("replaced"):
         prev = result["replaced"]
         label = prev.get("name") or prev.get("plugin_name") or prev.get("class_id") or "the previous plug-in"
-        result["note"] = (f"Replaced {label} in that slot. Undo in Cubase's MixConsole (Edit > Undo with the MixConsole "
-                          "focused) brings the previous plug-in back.")
+        result["note"] = (f"Replaced {label} in that slot. Check the actual MixConsole history entry before undo. "
+                          "Undo may revert an unrelated mixer edit.")
     return result
 
 

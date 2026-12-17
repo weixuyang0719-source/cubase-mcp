@@ -7,6 +7,16 @@ namespace instrument_preset_dirty {
 static const unsigned char unknownID[16]={0,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
 static const unsigned char handlerID[16]={0xa3,0xbe,0xa0,0x93,0xd0,0x0b,0xdb,0x45,0x8e,0x89,0x0b,0x0c,0xc1,0xe4,0x6a,0xc6};
 static const unsigned char handler2ID[16]={0xb3,0xb4,0x40,0xf0,0x60,0xa3,0xec,0x45,0xab,0xcd,0xc0,0x45,0xb4,0xd5,0xa2,0xcc};
+// The same official interface returned by query(handlerID) above setDirty.
+// Only value and title invalidation. No component reload, I/O change,
+// parameter gestures, automation, selection, or state resubmission.
+struct ValueHandler:BridgeUnknown{
+ virtual int32_t beginEdit(uint32_t)=0;
+ virtual int32_t performEdit(uint32_t,double)=0;
+ virtual int32_t endEdit(uint32_t)=0;
+ virtual int32_t restartComponent(int32_t)=0;
+};
+constexpr int32_t presetChangeFlags=(1<<2)|(1<<4); // kParamValuesChanged | kParamTitlesChanged
 struct Handler2:BridgeUnknown{virtual int32_t setDirty(uint8_t state)=0;};
 struct Lease {
  BridgeUnknown*handler=nullptr;Handler2*extended=nullptr;BridgeUnknown*deviceIdentity=nullptr;
@@ -29,6 +39,18 @@ template<class Current>Observation acquire(BridgeUnknown*device,Current&&current
   if(!match||!current()){z.error="handler2_standard_owner_identity_mismatch";return z;}
   z.qualified=true;
  }catch(...){z.error="dirty_interface_probe_exception_no_notification";}
+ return z;
+}
+template<class Current>Observation invalidateValues(Lease&lease,Current&&current){
+ Observation z;z.qualified=lease.extended&&lease.deviceIdentity&&lease.handler;
+ if(!z.qualified||!current()){z.error="current_owner_unavailable_no_refresh";return z;}
+ z.called=true;
+ try{
+    z.result=static_cast<ValueHandler*>(lease.handler)->restartComponent(presetChangeFlags);
+    z.accepted=z.result==0;
+    if(!z.accepted)z.error="parameter_invalidation_declined_no_retry";
+ }catch(...){z.unknown=true;z.error="parameter_invalidation_exception_no_retry";return z;}
+ if(!current()){z.accepted=false;z.unknown=true;z.error="owner_changed_after_parameter_invalidation";}
  return z;
 }
 template<class Current>Observation notify(Lease&lease,Current&&current){

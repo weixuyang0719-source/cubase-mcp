@@ -29,18 +29,38 @@ static unsigned long long pendingSerial(){return receipt.serial;}
 static int index(const MidiNoteRead&r,uintptr_t id){for(int i=0;i<r.count;++i)if(r.rows[i].eventId==id)return i;return -1;}
 // Reordering is an observed outcome; identity and payload values still come from expected.
 static bool reorderExpected(NormalLeftFrame&e,const NormalLeftFrame&actual){static NormalLeftFrame copy;copy=e;int count=e.part.all.read.count;if(count!=actual.part.all.read.count)return false;for(int i=0;i<count;++i){uintptr_t id=actual.part.all.read.rows[i].eventId;int old=index(copy.part.all.read,id),curve=index(copy.curves.read,id);if(old<0||curve<0)return false;for(int j=0;j<i;++j)if(actual.part.all.read.rows[j].eventId==id)return false;e.part.all.read.rows[i]=copy.part.all.read.rows[old];e.part.childNativeStart[i]=copy.part.childNativeStart[old];e.part.childNativeLength[i]=copy.part.childNativeLength[old];e.curves.read.rows[i]=copy.curves.read.rows[curve];}return true;}
-static int index(const MidiDynamicRead&r,uintptr_t id){for(int i=0;i<r.count;++i)if(r.rows[i].eventId==id)return i;return -1;}
-// Reordering is an observed outcome; identity and payload values still come from expected.
+// D145. Dynamic reads already reject duplicate event IDs at capture.
+// Check that the index still points at the requested row on each use.
+static int index(const MidiDynamicRead&r,uintptr_t id){
+ const int i=midiDynamicIndex(r,id);
+ return i>=0&&i<r.count&&size_t(i)<r.rows.size()&&r.rows[i].eventId==id?i:-1;
+}
+// Reorder only comparison copies. A changed order does not supply any values.
 static bool reorderExpected(DynamicNormalLeftFrame&e,const DynamicNormalLeftFrame&actual)try{
- static DynamicNormalLeftFrame copy;copy=e;int count=e.part.all.read.count;
- if(count!=actual.part.all.read.count||count<0||e.part.all.read.rows.size()!=size_t(count)||actual.part.all.read.rows.size()!=size_t(count))return false;
- for(int i=0;i<count;++i){uintptr_t id=actual.part.all.read.rows[i].eventId;int old=index(copy.part.all.read,id);if(old<0)return false;
-  for(int j=0;j<i;++j)if(actual.part.all.read.rows[j].eventId==id)return false;
-  e.part.all.read.rows[i]=copy.part.all.read.rows[old];e.part.all.extra[i]=copy.part.all.extra[old];
-  e.part.all.nativeStarts[i]=copy.part.all.nativeStarts[old];e.part.all.nativeNoteLengths[i]=copy.part.all.nativeNoteLengths[old];
+ auto&dst=e.part.all;const auto&src=actual.part.all;const int count=dst.read.count;
+ if(count!=src.read.count||count<0)return false;
+ const size_t n=size_t(count);
+ if(dst.read.rows.size()!=n||src.read.rows.size()!=n||dst.read.index.size()!=n||src.read.index.size()!=n||
+    dst.extra.size()!=n||dst.nativeStarts.size()!=n||dst.nativeNoteLengths.size()!=n||
+    e.part.childNativeStart.size()!=n||e.part.childNativeLength.size()!=n)return false;
+ bool ordered=true;
+ for(int i=0;i<count;++i){
+  const auto id=src.read.rows[i].eventId;
+  // Each key must map to its own ordinal, so a duplicate cannot pass.
+  if(index(src.read,id)!=i||index(dst.read,dst.read.rows[i].eventId)!=i)return false;
+  ordered=ordered&&id==dst.read.rows[i].eventId;
+ }
+ if(ordered)return true;
+ const DynamicNormalLeftFrame copy=e;
+ for(int i=0;i<count;++i){
+  const auto id=src.read.rows[i].eventId;const int old=index(copy.part.all.read,id);
+  if(old<0)return false;
+  dst.read.rows[i]=copy.part.all.read.rows[old];dst.extra[i]=copy.part.all.extra[old];
+  dst.nativeStarts[i]=copy.part.all.nativeStarts[old];dst.nativeNoteLengths[i]=copy.part.all.nativeNoteLengths[old];
   e.part.childNativeStart[i]=copy.part.childNativeStart[old];e.part.childNativeLength[i]=copy.part.childNativeLength[old];
-  e.part.all.read.index[id]=i;
- }return true;
+  dst.read.index.at(id)=i;
+ }
+ return true;
 }catch(const std::bad_alloc&){return false;}catch(const std::length_error&){return false;}
 static DynamicNormalLeftFrame orderScratch;
 static family_undo_order::Assessment orderAssessment(const DynamicNormalLeftFrame&current)try{

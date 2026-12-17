@@ -1,7 +1,9 @@
 #pragma once
 #include "p0_insert_preset_core.hpp"
+#include "plugin-target-guard.hpp"
 #include <cstdio>
 #include <string>
+#include <string_view>
 
 namespace p0_background_plugin_load {
 
@@ -20,6 +22,10 @@ struct Request {
     TargetKind kind = TargetKind::Insert;
     unsigned long long trackRef = 0;
     Placement placement = Placement::AsIs;
+    bool requireEmpty = false;
+    // D151 (plugin_target_identity_v1): Clear only, optional. Standard FUnknown identity of the device the caller
+    // means to remove (the node token of its plugin_id). 0 = not given: the slot's current plug-in of class `cid`.
+    unsigned long long expectedInstance = 0;
 };
 
 inline bool parse(std::string_view text, Request& request) {
@@ -70,7 +76,17 @@ inline bool parse(std::string_view text, Request& request) {
     memcpy(scope.cid, field.data(), field.size());
     // Clear: the caller must acknowledge that the removed plug-in's settings are discarded (the host's own
     // "discard changes?" question is skipped, exactly as the selector does when the answer is known).
-    if (request.action == Action::Clear) return text == "discard_state=1";
+    // D151: `discard_state=1[:expected_instance=<hex>]`. The class id says WHICH KIND is removed; a same-class
+    // instance loaded since the caller looked has the same class id. A caller that addressed one instance (a
+    // plugin_id) names its node here and the clear is refused before SetFx when the slot holds another device.
+    // Removal by channel/slot ("whatever is there now") simply omits the field. Old form unchanged.
+    if (request.action == Action::Clear) {
+        if (text == "discard_state=1") return true;
+        static constexpr std::string_view guarded = "discard_state=1:expected_instance=";
+        if (text.size() <= guarded.size() || text.substr(0, guarded.size()) != guarded) return false;
+        const auto token = text.substr(guarded.size());
+        return plugin_target_guard::hexToken(token.data(), token.data() + token.size(), request.expectedInstance);
+    }
     if (request.action == Action::EditorOpen) {
         if (text == "placement=asis") { request.placement = Placement::AsIs; return true; }
         if (text == "placement=offscreen") { request.placement = Placement::Offscreen; return true; }
@@ -78,6 +94,10 @@ inline bool parse(std::string_view text, Request& request) {
     }
     if (request.action == Action::EditorClose)
         return consume(text, "editor_receipt=", field) && number(field, 10, scope.receipt) && scope.receipt && text.empty();
+    if(operation=="insert_plugin_suppress_editor_window" && text=="suppress_editor_window=1:require_empty=1"){
+        request.requireEmpty=true;
+        return true;
+    }
     return text == "suppress_editor_window=1";
 }
 

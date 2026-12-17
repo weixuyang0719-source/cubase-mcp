@@ -21,12 +21,18 @@ static midi_part_create_core::Geometry geometry(Held&c,double start,double end){
 static bool stableRoot(Held&c){auto p=currentProjectOwned();bool same=p==c.project;if(p)p->release();return same;}
 static bool partData(BridgeUnknown*generic,std::tuple<uintptr_t,uintptr_t,uintptr_t>&out){auto h=(uintptr_t)GetModuleHandleW(nullptr);auto primary=normalLeftPrimary(generic,(const unsigned char*)h);if(!primary)return false;uintptr_t vt=0,method=0,data=0,dataVT=0;unsigned char bytes[5]{};static constexpr const auto& leaf = ::compat_pins::tokens.k253;bool ok=nativeWindowContextRead((uintptr_t)primary,&vt,8)&&vt==h+0x5f3f960&&nativeWindowContextRead(vt+0x230,&method,8)&&method==h+0x1bc0400&&nativeWindowContextRead(h+0x31baef0,bytes,5)&&! compat_pins::compare(bytes,leaf,5)&&nativeWindowContextRead((uintptr_t)primary+0x58,&data,8)&&(!data||nativeWindowContextRead(data,&dataVT,8));primary->release();if(ok)out=std::make_tuple((uintptr_t)generic,data,dataVT);return ok;}
 static bool sameSnapshot(const Snapshot&a,const Snapshot&b,bool history=true){return a.data==b.data&&track_folder::same(a,b,history);}
-static bool capture(BridgeUnknown*p,Snapshot&o,bool partCreation=false){
- if(!track_folder::captureState(p,(uintptr_t)GetModuleHandleW(nullptr),o,nullptr,false,partCreation))return false;
+static bool captureFrame(BridgeUnknown*p,Snapshot&o,bool partCreation){
+ if(!track_folder::captureState(p,(uintptr_t)GetModuleHandleW(nullptr),o,nullptr,false,partCreation,false,true))return false;
  o.data.clear();
  auto readData=[&]{for(auto&m:o.music){std::tuple<uintptr_t,uintptr_t,uintptr_t>d;if(!partData((BridgeUnknown*)m.part,d)){o.complete=false;o.error="formal_Part_shared_Data_identity_unavailable";return false;}o.data.push_back(d);}return true;};
  if(!track_folder::partReadWindow(partCreation,o,readData,"part_create_data_recheck_fault"))return false;
  if(receipt.created){bool present=false;for(auto&n:o.tree.nodes)if(n.id==receipt.created)present=true;if(present){MidiNoteReadArgument selector;selector.hasPartId=true;selector.partId=receipt.created;MidiCensusFind fresh;bool resolved=midiNoteTimeResolve(p,selector,fresh)&&fresh.event&&(uintptr_t)fresh.event==receipt.created;bool zero=resolved&&midiRawChildCount(fresh.event,fresh.event,0);releaseMidiCensusFind(fresh);if(!zero){o.complete=false;o.error="created_Part_fresh_iterator_and_End_zero_children_proof_failed";return false;}}}return true;}
+// D104. One metadata window per single read, never across preview, deferred
+// edit, submit, independent confirmation, control or undo. No cached musical values.
+static bool capture(BridgeUnknown*p,Snapshot&o,bool partCreation=false){
+ auto take=[&]{return captureFrame(p,o,partCreation);};
+ return track_folder::partReadWindow(true,o,take,"midi_part_capture_frame_fault");
+}
 // D79. Diagnose only after sameSnapshot has refused. These are local,
 // already captured frames. No host reads, object lookup or automatic retry.
 static const char* changedBoundary(const Snapshot&a,const Snapshot&b){
@@ -51,7 +57,7 @@ static const char* changedBoundary(const Snapshot&a,const Snapshot&b){
 // overlap the total. No extra read or QPC call is made per Note or CC.
 struct CreateTrace{
  using Count=unsigned long long;
- Count frames=0,total=0,longest=0,queries=0,hits=0,ticks=0,graph=0,midi=0;
+ Count frames=0,total=0,longest=0,queries=0,hits=0,ticks=0,graph=0,midi=0,peerReads=0;
  bool take(BridgeUnknown*p,Snapshot&o){
   const auto q=nativeVirtualQueryCount,h=nativeVirtualQueryHits,t=nativeVirtualQueryTicks;
   const auto start=std::chrono::steady_clock::now();
@@ -60,7 +66,7 @@ struct CreateTrace{
   ++frames;total+=elapsed;if(elapsed>longest)longest=elapsed;
   queries+=nativeVirtualQueryCount-q;hits+=nativeVirtualQueryHits-h;ticks+=nativeVirtualQueryTicks-t;
   if(o.audioGraph){
-   graph+=(Count)(o.audioGraph->captureMilliseconds*1000.);
+   peerReads+=o.audioGraph->audioPeers.size();graph+=(Count)(o.audioGraph->captureMilliseconds*1000.);
    midi+=(Count)(o.audioGraph->midiMilliseconds*1000.);
   }
   return ok;
@@ -70,8 +76,8 @@ struct CreateTrace{
   const Count queryUs=freq.QuadPart?(Count)((double)ticks*1000000./(double)freq.QuadPart):0;
   fprintf(f,"\"part_capture\":{\"frames\":%llu,\"elapsed_us\":%llu,\"max_frame_us\":%llu,"
             "\"region_queries\":%llu,\"region_hits\":%llu,\"region_query_us\":%llu,"
-            "\"graph_us\":%llu,\"graph_midi_us\":%llu},",
-          frames,total,longest,queries,hits,queryUs,graph,midi);
+            "\"graph_us\":%llu,\"graph_midi_us\":%llu,\"audio_peer_reads\":%llu},",
+          frames,total,longest,queries,hits,queryUs,graph,midi,peerReads);
  }
  void beforeFactory(FILE*f,const char*stage,const char*detail=nullptr)const{
   emit(f);
@@ -82,7 +88,24 @@ struct CreateTrace{
  }
 };
 static bool emptyDetached(BridgeUnknown*part){return midiRawChildCount(part,part,0);}
-static bool oldProtected(const Snapshot&a,const Snapshot&b,uintptr_t created){for(auto&old:a.data){bool found=false;for(auto&now:b.data)if(std::get<0>(old)==std::get<0>(now)&&old==now)found=true;if(!found)return false;}if(!a.complete||!b.complete||b.music.size()!=a.music.size()+1||a.mutes.size()!=b.mutes.size()||!track_folder_associated::same(a.associated,b.associated))return false;if(!midi_note_mute::sameByKey(a.mutes,b.mutes))return false;for(auto&x:a.music){const track_folder::Music*y=nullptr;for(auto&v:b.music)if(v.part==x.part)y=&v;if(!y||!normalLeftFramesEqual(*x.frame,*y->frame))return false;}if(bool(a.audioGraph)!=bool(b.audioGraph))return false;if(a.audioGraph){if(a.audioGraph->audio.size()!=b.audioGraph->audio.size())return false;for(auto&x:a.audioGraph->audio){auto y=audio_event_geometry::find(*b.audioGraph,x.id);if(!y||!audio_event_geometry::audioSame(x,*y))return false;}}if(!midi_part_create_core::singleInsertionPaths(a.tree.nodes,b.tree.nodes,created))return false;if(b.tree.visited!=a.tree.visited+1)return false;auto tree=b.tree;tree.visited=a.tree.visited;tree.nodes.erase(std::remove_if(tree.nodes.begin(),tree.nodes.end(),[&](const project_track_tree::Node&n){return n.id==created;}),tree.nodes.end());for(auto&n:tree.nodes)for(auto&old:a.tree.nodes)if(n.id==old.id)n.path=old.path;return project_track_tree::same(a.tree,tree);}
+// D145. Addition usually preserves the existing Data order. Match
+// entire triples, permitting the new item anywhere, then retain the general
+// membership check for a reordered or otherwise unusual snapshot.
+static bool preservedPartData(const Snapshot&a,const Snapshot&b){
+ size_t j=0;
+ for(const auto&old:a.data){
+  while(j<b.data.size()&&b.data[j]!=old)++j;
+  if(j==b.data.size()){
+   for(auto&item:a.data){bool found=false;for(auto&now:b.data)if(std::get<0>(item)==std::get<0>(now)&&item==now)found=true;if(!found)return false;}
+   return true;
+  }
+  ++j;
+ }
+ return true;
+}
+static bool oldProtected(const Snapshot&a,const Snapshot&b,uintptr_t created){if(!preservedPartData(a,b))return false;if(!a.complete||!b.complete||b.music.size()!=a.music.size()+1||a.mutes.size()!=b.mutes.size()||!track_folder_associated::same(a.associated,b.associated))return false;if(!midi_note_mute::sameByKey(a.mutes,b.mutes))return false;if(!track_folder::preservedMusicFrames(a,b))return false;if(bool(a.audioGraph)!=bool(b.audioGraph))return false;if(a.audioGraph){if(a.audioGraph->audio.size()!=b.audioGraph->audio.size())return false;if(!audio_event_geometry::sameAudioInventory(*a.audioGraph,*b.audioGraph))return false;}if(!midi_part_create_core::singleInsertionPaths(a.tree.nodes,b.tree.nodes,created))return false;if(b.tree.visited!=a.tree.visited+1)return false;auto tree=b.tree;tree.visited=a.tree.visited;tree.nodes.erase(std::remove_if(tree.nodes.begin(),tree.nodes.end(),[&](const project_track_tree::Node&n){return n.id==created;}),tree.nodes.end());// singleInsertionPaths proved the same ordered survivors and legal ordinal shift.
+ if(tree.nodes.size()!=a.tree.nodes.size())return false;
+ for(size_t i=0;i<tree.nodes.size();++i){if(tree.nodes[i].id!=a.tree.nodes[i].id)return false;tree.nodes[i].path=a.tree.nodes[i].path;}return project_track_tree::same(a.tree,tree);}
 static bool emptyAttached(const Snapshot&s,uintptr_t created,const midi_part_create_core::Geometry&g,uintptr_t parent,const std::wstring&name){const project_track_tree::Node*n=nullptr;for(auto&v:s.tree.nodes)if(v.id==created)n=&v;if(!n||n->parent!=parent||!n->type.verified||strcmp(n->type.type->kind,"midi_part")||!n->nameKnown||n->name!=name)return false;for(auto&m:s.music)if(m.part==created){auto&f=*m.frame;return f.part.all.read.count==0&&f.part.all.partStart==g.start&&f.part.all.partDuration==g.end-g.start&&f.part.nativeStart==g.localStart&&f.part.nativeLength==g.length&&f.end==g.end;}return false;}
 static void emitGeometry(FILE*f,const Request&r,const midi_part_create_core::Geometry&g){fprintf(f,"\"time_basis\":\"project_canonical_seconds\",\"requested_start_seconds\":%.17g,\"requested_end_seconds\":%.17g,\"effective_start_seconds\":%.17g,\"effective_end_seconds\":%.17g,\"parent_native_start\":%.17g,\"parent_native_end\":%.17g,\"parent_origin_native\":%.17g,\"new_content_policy\":\"new_factory_empty_Part_no_shared_copy_requested\",\"shared_edit_propagation_verified\":false,\"new_Data_address_uniqueness_required\":false,\"overlap_policy\":\"%s\",",r.start,r.end,g.start,g.end,g.nativeStart,g.nativeEnd,g.origin,r.allowOverlap?"allow_overlap":"refuse_overlap");}
 static bool ownedOnly(){auto p=collectNativeOrdinaryEditPending();return !p.overflow&&p.count==1&&!strcmp(p.names[0],"midi_part_create_owned_or_unknown")&&p.receiptIds[0]==receipt.serial;}

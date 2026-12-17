@@ -1,19 +1,9 @@
-"""One searchable index over the producer's sounds: samples, presets, patches, kits (and MIDI files), backed by SQLite.
+"""Names-only search index for configured sounds, kits, snapshots and MIDI files.
 
-Built from a names-only walk of the configured roots (no file contents are read except the 48-byte header of a
-.vstpreset, which names the plug-in class). The walk and the tagging rules come from the deploy-25 library survey
-(sound-library/inventory_libraries.py + build_compact_index.py). The index is a cache: it is built on first use and
-rebuilt on demand (refresh); searching never walks the disk.
-
-Every row has a stable `sound_id` (hash of the normalised path) and, at query time, a route verdict: whether the MCP
-can load it by itself today (`auto_loadable`) and if not, why. Only routes proven live are marked auto-loadable
-(deploy 27, build de1515c33f189e73):
-  - WAV samples: zero-dialog headless WAV import onto an Audio track (proven since Ticket 3; re-checked in deploy 27).
-  - .vstpreset files (incl. snapshots this MCP saves) of instruments whose state capture/apply was proven live:
-    Retrologue and Serum 2.
-Not auto-loadable (deploy 27 measurements): plug-in native files (.vital/.SerumPreset/.nki/.nbkt/.fxp ...) - the
-in-process editor file drop loaded nothing (Serum 2 refused at DragEnter; Vital/Nexus expose no controller state;
-Kontakt/Battery state differs on every read, so the bridge cannot capture/restore them).
+The index records normalized path IDs and reads the header of .vstpreset files
+for plug-in identity. Rebuild it with refresh after adding material. Availability
+depends on the file type, target and installed plug-ins. Use the route reported
+by route_for for each result, including the dedicated Kontakt loader.
 """
 
 from __future__ import annotations
@@ -22,6 +12,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 import hashlib
 import os
+from ..system_paths import folder as system_folder
 from pathlib import Path, PurePosixPath
 import re
 import sqlite3
@@ -119,15 +110,15 @@ STATE_APPLY_UNSUPPORTED: dict[str, str] = {}
 # Native files proven to load by an in-process drop on the plug-in's editor (plugin -> extensions). Deploy 29 f8 (build
 # a9e8dadedb3882a5): NOIRE Pure.nki on Kontakt 8 loaded with no dialog and rendered sound; .nki only when its library
 # content checks complete (kontakt_content_check).
-DROP_LOADABLE: dict[str, tuple[str, ...]] = {"Kontakt 8": (".nki",)}
+DROP_LOADABLE: dict[str, tuple[str, ...]] = {"Kontakt 8": (".nki", ".nksn", ".nkm")}
 DROP_PLUGIN_CLASS = {"Kontakt 8": "5653544E694B386B6F6E74616B742038"}
 _NATIVE_FILE_REASON = {
     "Vital": ("A .vital preset opens only inside Vital; dropping it on Vital's editor in-process was refused by Vital at "
               "every point tried (deploy 29 build 29: 9 scanned points; a .wav on the same editor was accepted), so there is no unattended route."),
     "Serum 2": ("Serum 2 refuses a dropped .SerumPreset at every point of its editor (deploy 29, build 29: 9 scanned "
                 "points, DragEnter effect 0, nothing changed); no other route loads .SerumPreset files."),
-    "Kontakt 8": ("Only Kontakt .nki instruments load unattended (dropped on Kontakt's editor, proven live); multis, "
-                  "snapshots and banks are not proven. Load this file inside Kontakt."),
+    "Kontakt 8": ("Kontakt .nki instruments, .nksn snapshots, and .nkm multis route via Kontakt loading; .nkb banks "
+                  "are not supported yet. Load .nkb banks inside Kontakt."),
     "Battery 4": "Battery kits load only inside Battery; no unattended loading route is proven.",
     "Nexus": "Nexus .fxp presets load only inside Nexus; no unattended loading route is proven.",
 }
@@ -144,7 +135,7 @@ DEFAULT_LIBRARY_ROOTS: tuple[str, ...] = ()
 
 
 def _app_dir() -> Path:
-    return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Cubase MCP"
+    return system_folder("LOCALAPPDATA") / "Cubase MCP"
 
 
 def sound_index_path() -> Path:
@@ -159,7 +150,7 @@ def snapshot_dir() -> Path:
 def default_sound_roots() -> list[Path]:
     env = os.environ.get("CUBASE_MCP_SOUND_ROOTS")
     roots = [Path(r) for r in env.split(os.pathsep) if r.strip()] if env else [Path(r) for r in DEFAULT_LIBRARY_ROOTS]
-    roots += [Path.home() / "Documents" / "VST3 Presets", Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "VST3 Presets"]
+    roots += [system_folder("Documents") / "VST3 Presets", Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "VST3 Presets"]
     return [r for r in roots if r.is_dir()]
 
 
@@ -248,64 +239,17 @@ class Route:
     why_not: str | None
 
 
-_NKX_PART = re.compile(r"(?i)^(.*?)(?:_(\d+))?\.nkx$")
-_CONTENT_CACHE: dict[str, tuple[bool, str | None]] = {}
+# Preserve the historical cache invalidator used by local library refresh clients.
+from ..kontakt_codec import _DIR_SCAN_CACHE as _CONTENT_CACHE
 
 
 def kontakt_content_check(nki_path: str | os.PathLike) -> tuple[bool, str | None]:
-    """Is this .nki's library content verifiably complete? (deploy 29: Kontakt answers missing content with its own
-    'Content Missing' modal, which the bridge cannot answer, so this is checked before a drop, not left to Kontakt.)
+    """Verify whether a Kontakt .nki/.nksn/.nkm file is ready to load without directory-heuristic false positives.
 
-    Confident only for monolith libraries: <library>/Instruments/... .nki with <library>/Samples/*.nkx whose numbered
-    parts are contiguous from _0 with every part but the last near the same size (a complete split). Loose samples (.ncw/.wav)
-    cannot be checked without reading the .nki (live: 8Dio Basses_Legato had 155 loose samples and was still missing
-    content), so they are reported as not verifiable."""
-    p = Path(nki_path)
-    root = next((a.parent for a in p.parents if a.name.casefold() == "instruments"), None)
-    if root is None:
-        return False, ("Kontakt content cannot be checked for this file (it is not inside a library's Instruments folder); "
-                       "Kontakt would open its own 'Content Missing' dialog if samples are missing, which the MCP cannot answer.")
-    key = os.path.normcase(str(root))
-    if key in _CONTENT_CACHE:
-        return _CONTENT_CACHE[key]
-    samples = next((d for d in (root / "Samples", root / "samples") if d.is_dir()), None)
-    verdict: tuple[bool, str | None]
-    try:
-        files = [f for f in samples.iterdir() if f.is_file()] if samples else []
-    except OSError:
-        files = []
-    groups: dict[str, dict[int, int]] = {}
-    for f in files:
-        m = _NKX_PART.match(f.name)
-        if m and f.suffix.lower() == ".nkx":
-            try:
-                groups.setdefault(m.group(1).casefold(), {})[int(m.group(2) or 0)] = f.stat().st_size
-            except OSError:
-                pass
-    if not groups:
-        loose = samples is not None and any(f.suffix.lower() in (".ncw", ".wav", ".aif", ".aiff") for f in files[:2000]) \
-            or (samples is not None and any(d.is_dir() for d in samples.iterdir()))
-        verdict = (False, ("This Kontakt library keeps loose samples, whose completeness the MCP cannot check; if any are "
-                           "missing Kontakt opens its own 'Content Missing' dialog, which the MCP cannot answer. Load it "
-                           "inside Kontakt." if loose else
-                           "This Kontakt library has no sample content next to its instruments (no Samples folder with "
-                           ".nkx files); Kontakt would ask for the missing content in a dialog the MCP cannot answer."))
-    else:
-        bad = []
-        for name, parts in groups.items():
-            idx = sorted(parts)
-            if idx != list(range(idx[-1] + 1)):
-                bad.append(f"{name}: parts {idx} are not contiguous from 0")
-            elif len(idx) > 1 and (min(parts[i] for i in idx[:-1]) < 0.97 * max(parts[i] for i in idx[:-1])
-                                   or parts[idx[-1]] > 1.03 * max(parts[i] for i in idx[:-1])):
-                # A complete split has near-equal parts (live Noire: 2.094-2.097 GB) and a smaller last part.
-                bad.append(f"{name}: split parts are uneven (a part may be truncated)")
-            elif parts[idx[-1]] == 0:
-                bad.append(f"{name}: last part is empty")
-        verdict = (False, "This Kontakt library's sample monolith looks incomplete (" + "; ".join(bad)[:200] +
-                   "); Kontakt would ask for the missing content in a dialog the MCP cannot answer.") if bad else (True, None)
-    _CONTENT_CACHE[key] = verdict
-    return verdict
+    Delegates to `kontakt_codec.check_kontakt_content` so `sound_id`, `preset_path`, and `name` share one verdict.
+    """
+    from ..kontakt_codec import check_kontakt_content
+    return check_kontakt_content(nki_path).to_tuple()
 
 
 def route_for(sound_type: str, ext: str, plugin: str | None, class_id: str | None,
@@ -330,13 +274,20 @@ def route_for(sound_type: str, ext: str, plugin: str | None, class_id: str | Non
                      f"for {plugin or 'this plug-in'} it is attempted and refused without changes if the plug-in cannot be captured.")
     if ext in DROP_LOADABLE.get(plugin or "", ()):
         if not path:
-            return Route(False, None, "A Kontakt .nki loads (dropped on Kontakt's editor) only when its library content "
-                                      "checks complete; otherwise Kontakt opens its own 'Content Missing' dialog, which "
-                                      "the MCP cannot answer. No file path was given to check.")
-        if ext == ".nki":
+            return Route(False, None, f"A Kontakt {ext} file requires a local file path to verify before loading into Kontakt.")
+        if ext in (".nki", ".nksn", ".nkm"):
             ok, why = kontakt_content_check(path)
             if not ok:
                 return Route(False, None, why)
+        if ext == ".nksn":
+            return Route(
+                False,
+                "kontakt_rack_snapshot",
+                "Snapshot (.nksn) applies parameters onto a loaded matching parent .nki; "
+                "use kontakt_rack(action='load_snapshot', track=..., sound_id=...) or pass preset_path with the Kontakt track.",
+            )
+        if ext == ".nkm":
+            return Route(True, "kontakt_rack_multi", None)
         return Route(True, "plugin_file_drop", None)
     if path:
         # Deploy 30: the plug-in's own browser lists files of its library folders; they load by name through it.
@@ -718,7 +669,7 @@ class SoundLibrary:
             where.append("s.path LIKE ? ESCAPE '!'"); args.append(_like_prefix(folder))
         if loadable_only:  # WAV, proven .vstpreset, and plugin-browser/drop candidates (exact route_for filter below)
             where.append(
-                f"(s.ext IN ('.wav', '.vital', '.serumpreset', '.fxp', '.nki') "
+                f"(s.ext IN ('.wav', '.vital', '.serumpreset', '.fxp', '.nki', '.nkm') "
                 f"OR (s.ext = '.vstpreset' AND s.class_id IN ({','.join('?' * len(PROVEN_PRESET_CLASSES))})))"
             )
             args += list(PROVEN_PRESET_CLASSES)

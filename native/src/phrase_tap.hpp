@@ -86,12 +86,15 @@ public:
         ring_ = control_ = nullptr;
         src_ = {};
         cur_ = {};
-        first_ = stamp_ = frequency_ = nextClock_ = 0;
+        first_ = firstStamp_ = stamp_ = frequency_ = nextClock_ = 0;
         nextOffset_ = starts_ = stops_ = discontinuity_ = 0;
         width_ = flags_ = 0;
         firstPrefetch_ = false;
+        firstFrames_=0;
     }
+    uint32_t firstFrames() const noexcept { return firstFrames_; }
     int64_t first() const noexcept { return first_; } // meaningful only for serial > armed
+    int64_t firstStamp() const noexcept { return firstStamp_; }
     bool firstPrefetch() const noexcept { return firstPrefetch_; } // flag of the same initial block
     bool arm(const Source& s) noexcept {
         close();
@@ -169,10 +172,11 @@ private:
     const void* ring_ = nullptr;
     Source src_{};
     Head cur_{};
-    int64_t first_ = 0, stamp_ = 0, frequency_ = 0, nextClock_ = 0;
+    int64_t first_ = 0, firstStamp_ = 0, stamp_ = 0, frequency_ = 0, nextClock_ = 0;
     uint64_t nextOffset_ = 0, starts_ = 0, stops_ = 0, discontinuity_ = 0;
     uint32_t width_ = 0, flags_ = 0;
     bool firstPrefetch_ = false;
+    uint32_t firstFrames_=0;
 
     bool fail() noexcept { close(); return false; }
     bool identity() const noexcept {
@@ -213,7 +217,7 @@ private:
             project > maxSample - n || ((flags & clock) && continuous > maxSample - n) ||
             stamp < stamp_ || (flags & (2u | 4u | 8u)) != 2u) return false;
         if (cur_.serial == src_.armed) {
-            first_ = project;
+            first_ = project; firstStamp_ = stamp; firstFrames_ = static_cast<uint32_t>(n);
             firstPrefetch_ = (flags & 0x80000000u) != 0;
         } else if (epoch != cur_.epoch || project != cur_.end || width_ != static_cast<uint32_t>(ch) ||
                    ((flags & flags_ & clock) && continuous != nextClock_)) return false;

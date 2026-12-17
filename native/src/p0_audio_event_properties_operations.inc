@@ -75,7 +75,7 @@ static bool snapshotTwice(ProjectFrame& project, Graph& first) {
 // by identity only). Same two-capture agreement and history checks; writes keep snapshotTwice.
 static bool snapshotTwiceLite(ProjectFrame& project, Graph& first, Graph& second, uintptr_t target) {
     return audio_event_geometry::captureGraphLite(project.project.value, project.host(), first, target) &&
-        audio_event_geometry::captureGraphLite(project.project.value, project.host(), second, target) &&
+        audio_event_geometry::captureGraphLite(project.project.value, project.host(), second, target, &first) &&
         audio_event_geometry::same(first, second) && project.unchangedHistory();
 }
 
@@ -218,7 +218,14 @@ static void editProperties(FILE* f, unsigned long long requestId, const char* wi
     }
     const auto stable = [&]() { return project.unchangedHistory() && !project.runtime.pending().any(); };
     auto before = std::make_shared<Graph>();
-    if (!stable() || !snapshotTwice(project, *before)) {
+    // D149. Keep the independently captured second graph as the expected
+    // snapshot, instead of destroying it and cloning the full first graph.
+    // The before receipt remains untouched, with all native pins retained.
+    Graph expected;
+    audio_event_geometry::captureCache.propertySource = before;
+    if (!stable() || !captureGraph(project.project.value, host, *before) ||
+        !captureGraph(project.project.value, host, expected, {}, false, before.get()) ||
+        !audio_event_geometry::same(*before, expected) || !project.unchangedHistory()) {
         fail(before->error ? before->error : "fresh_audio_properties_graph_and_no_pending_receipts_required");
         return;
     }
@@ -245,7 +252,6 @@ static void editProperties(FILE* f, unsigned long long requestId, const char* wi
         fail("editable_exact_audio_event_parent_content_and_clip_required");
         return;
     }
-    Graph expected = *before;
     auto found = std::find_if(expected.audio.begin(), expected.audio.end(),
         [&](const Audio& row) { return row.id == audio->id; });
     if (found == expected.audio.end()) {
@@ -288,7 +294,7 @@ static void editProperties(FILE* f, unsigned long long requestId, const char* wi
     }
     auto after = std::make_shared<Graph>();
     Graph check;
-    if (!queued(edit.value, image, commands) || !captureGraph(project.project.value, host, check) ||
+    if (!queued(edit.value, image, commands) || !captureGraph(project.project.value, host, check, {}, false, before.get()) ||
         !audio_event_geometry::same(*before, check) || !stable()) {
         fail("audio_properties_queue_or_project_changed_before_submit");
         return;
@@ -320,8 +326,10 @@ static void editProperties(FILE* f, unsigned long long requestId, const char* wi
         ownedHistoryLabel(top, label)) {
         receipt.entryPin = own(partLengthRetainHistoryEntry(top));
     }
-    const bool complete = captureGraph(project.project.value, host, *after) &&
-        captureGraph(project.project.value, host, check) && audio_event_geometry::same(*after, check) &&
+    audio_event_geometry::captureCache.propertySource = after;
+    const bool complete = captureGraph(project.project.value, host, *after, {}, false, before.get()) &&
+        captureGraph(project.project.value, host, check, {}, false, after.get()) &&
+        audio_event_geometry::same(*after, check) &&
         project.stillActive() && bridge_edit::top<Entry>(project.history) == top;
     if (complete) receipt.after = after;
     receipt.applied = receipt.entryPin != nullptr;

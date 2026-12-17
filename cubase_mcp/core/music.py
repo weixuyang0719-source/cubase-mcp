@@ -138,7 +138,7 @@ class ScoreGrid:
 
     def tick(self, position: Position) -> int:
         bar_index = position.bar - 1
-        meter = self.meters[bisect_right([item.bar_index for item in self.meters], bar_index) - 1]
+        meter = self.meters[bisect_right(self.meters, bar_index, key=lambda item: item.bar_index) - 1]
         beat_ticks = meter.beat_ticks(self.ppq)
         if position.beat > meter.beats:
             raise ValueError(f"Bar {position.bar} has {meter.beats} beats of {beat_ticks} ticks.")

@@ -112,6 +112,7 @@ static const char* const kReadOnlyOps[] = {
     "inspect_mixer_channel_meter",
     "inspect_mixer_channel_meters",
     "inspect_mixer_channel_state",
+    "inspect_mixer_controls_state",
     "inspect_mixer_field_raw",
     "inspect_mixer_parameter_display_values",
     "inspect_mixer_parameter_normalized_samples",

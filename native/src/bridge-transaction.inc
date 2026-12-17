@@ -272,6 +272,25 @@ static unsigned long long transactionSubId(unsigned long long id, unsigned long 
     const unsigned long long v = (id + seq * 0x9E3779B97F4A7C15ULL) & 0x7FFFFFFFFFFFFFFFULL;
     return v ? v : 1;
 }
+// D104. One private, temporary CRT stream per read batch. Truncate and
+// rewind before reuse because handlers may seek relative to EOF. No reuse
+// between batches. Writes keep runOne unchanged. No handler can run twice.
+struct ReadScratch {
+ FILE* f=nullptr;
+ ReadScratch()=default;
+ ReadScratch(const ReadScratch&)=delete;
+ ReadScratch&operator=(const ReadScratch&)=delete;
+ ~ReadScratch(){if(f)fclose(f);}
+ bool prepare(){
+  if(f){
+   if(!ferror(f)&&!fseek(f,0,SEEK_SET)&&!_chsize_s(_fileno(f),0))return true;
+   fclose(f);f=nullptr;
+  }
+  wchar_t path[1024]{};
+  if(swprintf_s(path,L"%lsbridge-read-%lu-%lu-%llu.tmp",bridgeDir,GetCurrentProcessId(),GetCurrentThreadId(),static_cast<unsigned long long>(GetTickCount64()))<0)return false;
+  return !_wfopen_s(&f,path,L"w+bTDx")&&f;
+ }
+};
 static bool runOne(unsigned long long id, const std::string& op, std::string& reply) {
     wchar_t path[1024]{};
     swprintf_s(path, L"%lsbridge-transaction-item.tmp", bridgeDir);
@@ -290,6 +309,19 @@ static bool runOne(unsigned long long id, const std::string& op, std::string& re
     fclose(t);
     DeleteFileW(path);
     return ok;
+}
+
+static bool readOnce(ReadScratch& s, unsigned long long id, const std::string& op, std::string& reply) {
+    if(!s.prepare())return runOne(id,op,reply);
+    if(!sehWriteSnapshot(s.f,id,op.c_str())){
+        reply="{\"ok\":false,\"executed\":\"unknown\",\"error\":\"item_raised_a_structured_exception_host_fault\"}";
+        return true;
+    }
+    if(ferror(s.f)||fflush(s.f))return false;
+    const long size=ftell(s.f);
+    if(size<=0||fseek(s.f,0,SEEK_SET))return false;
+    reply.assign(size_t(size),'\0');
+    return fread(&reply[0],1,size_t(size),s.f)==size_t(size);
 }
 
 struct Options {
@@ -1459,13 +1491,14 @@ static void readBatch(FILE* f, unsigned long long id, const char* arg) {
     std::vector<unsigned long long> us;
     LARGE_INTEGER freq{}; QueryPerformanceFrequency(&freq);
     size_t okCount = 0, bytes = 0;
+    ReadScratch scratch;
     bool faulted = false;
     for (size_t k = 0; k < ops.size(); ++k) {
         std::string op = ops[k], reply;
         LARGE_INTEGER a{}, b{}; QueryPerformanceCounter(&a);
         if (const char* e = substitute(op, replies)) reply = std::string("{\"ok\":false,\"executed\":false,\"error\":\"") + e + "\"}";
         else if (!readOnlyOp(op.c_str()) || !batchReadableOp(op.c_str())) reply = "{\"ok\":false,\"executed\":false,\"error\":\"read_batch_substituted_item_is_not_a_read_only_op\"}";
-        else if (!runOne(id, op, reply)) reply = "{\"ok\":false,\"executed\":\"unknown\",\"error\":\"read_batch_item_reply_capture_failed\"}";
+        else if (!readOnce(scratch,id, op, reply)) reply = "{\"ok\":false,\"executed\":\"unknown\",\"error\":\"read_batch_item_reply_capture_failed\"}";
         QueryPerformanceCounter(&b);
         us.push_back(freq.QuadPart ? (unsigned long long)((b.QuadPart - a.QuadPart) * 1000000 / freq.QuadPart) : 0ULL);
         bytes += reply.size();

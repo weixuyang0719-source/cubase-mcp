@@ -17,7 +17,11 @@ static bool mixerInstrumentParameterAcquireBound(void*channels,const StripStanda
  uintptr_t track=0;unsigned matches=0;
  for(auto&n:tree.nodes)if(n.track&&n.type.verified&&!strcmp(n.type.type->kind,"native_instrument_track_event")){
   vst_instrument_routing::Instrument receiver;std::string why;
-  if(!vst_instrument_routing::receiver(read,image,n.id,n.type.primary,receiver,why))return fail("formal_Instrument_receiver_directory_incomplete");
+  // D152: reuse only Windows region checks during one pure receiver read.
+  // End the scope before any COM, error cleanup or the next receiver.
+  bool valid=false;
+  { NativeRegionCacheScope regions; valid=vst_instrument_routing::receiver(read,image,n.id,n.type.primary,receiver,why); }
+  if(!valid)return fail("formal_Instrument_receiver_directory_incomplete");
   BridgeUnknown*identity=pluginStandardIdentity((BridgeUnknown*)receiver.channel);if(!identity)return fail("formal_Instrument_channel_identity_unavailable");
   bool same=identity==canonical;identity->release();if(same){if(receiver.empty)return fail("formal_Instrument_slot_is_empty");track=n.id;++matches;}
  }
@@ -27,8 +31,11 @@ static bool mixerInstrumentParameterAcquireBound(void*channels,const StripStanda
  char scope[180]{};sprintf_s(scope,"expected_pid=%u:expected_root=%llx:track_ref=%llx",GetCurrentProcessId(),(unsigned long long)(uintptr_t)project,(unsigned long long)track);
  bool acquired=false;std::string reason;
  instrument_preset_state_native::withSession(nullptr,scope,[&](auto&,const vst_instrument_routing::Instrument&target,BridgeUnknown*ownedProject,auto&current,auto&memory,uintptr_t base,uint64_t){
-  if(!current()||!instrument_state_return_operation::resolvedChannelCanonicalMatches((void*)target.channel,canonical)){reason="Instrument_target_changed_before_parameter_QI";return;}
-  auto roles=instrument_state_reader::borrowed(memory,base,target);instrument_state_reader::NativeOps interfaces(current);uintptr_t component=0,controller=0;
+  // withSession checked current() immediately before this callback.
+  // The intervening work only formats a verified UID and constructs closures.
+  // Keep the exact channel join and the full current() after official QI.
+  if(!instrument_state_return_operation::resolvedChannelCanonicalMatches((void*)target.channel,canonical)){reason="Instrument_target_changed_before_parameter_QI";return;}
+  auto roles=[&]{ NativeRegionCacheScope regions; return instrument_state_reader::borrowed(memory,base,target); }();instrument_state_reader::NativeOps interfaces(current);uintptr_t component=0,controller=0;
   if(!roles.complete||!interfaces.acquireOfficial(roles,component,controller)){reason="qualified_formal_Instrument_official_controller_required";return;}
   out.project=pluginStandardIdentity(ownedProject);out.channel=channel;out.node=(void*)target.device;out.nodeIdentity=pluginStandardIdentity((BridgeUnknown*)target.device);
   out.controller=interfaces.controller;interfaces.controller=nullptr;out.controllerIdentity=pluginStandardIdentity(out.controller);out.controllerQI=0;out.controllerSource="formal_Instrument_receiver_standard_IEditController";
@@ -74,9 +81,9 @@ static bool reacquireInstrumentBatchTarget(void* channels, const StripStandardSe
  const auto base=(uintptr_t)GetModuleHandleW(nullptr);
  auto memory=[](uintptr_t a,void*d,size_t n){return nativeWindowContextRead(a,d,n);};
  vst_instrument_routing::Instrument live;std::string why;
- if(!vst_instrument_routing::receiver(memory,base,held.instrumentTrack,held.instrumentPrimary,live,why) ||
+ if(![&]{ NativeRegionCacheScope regions; return vst_instrument_routing::receiver(memory,base,held.instrumentTrack,held.instrumentPrimary,live,why); }() ||
     live.empty || live.channel!=held.receiverChannel || live.device!=(uintptr_t)held.node) return false;
- auto roles=instrument_state_reader::borrowed(memory,base,live);
+ auto roles=[&]{ NativeRegionCacheScope regions; return instrument_state_reader::borrowed(memory,base,live); }();
  instrument_state_reader::NativeOps interfaces(current);
  uintptr_t component=0,controller=0;
  if(!roles.complete || !interfaces.acquireOfficial(roles,component,controller))return false;

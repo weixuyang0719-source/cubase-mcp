@@ -26,17 +26,18 @@ from typing import Any, Iterator
 _ANY = ("dispatch", "command", "ui_", "transaction", "apply_to_set")
 _TEMPO = ("tempo", "time_signature", "history", "project", "import_midi_file", "undo_", "redo_") + _ANY
 _STRUCTURE = ("track", "insert_plugin", "load_instrument", "remove_plugin", "reorder", "unload", "plugin_automation",
-              "insert", "strip", "automation_lane", "render_in_place", "import",
+              "insert", "strip", "automation_lane", "render_in_place", "import", "clear_",
               "load", "project", "history", "module", "channel", "sidechain", "routing", "undo_", "redo_") + _ANY
+_PLUGIN_BINDINGS = _STRUCTURE + ("plugin", "instrument", "preset", "drop_file")
 _AUTOMATION = ("automation", "plugin", "instrument", "insert", "parameter", "strip", "channel", "track", "mixer",
-               "volume", "pan", "load") + _TEMPO
+               "volume", "pan", "load", "clear_") + _TEMPO
 _AUDIO_GEOM_MUTATORS = ("audio_event_geometry", "audio_event_properties", "duplicate_audio_event", "split_audio_event",
                         "delete_audio_events", "crossfade", "import", "render_in_place", "track",
                         "tempo", "time_signature", "project", "undo_", "redo_", "history") + _ANY
 CACHEABLE: dict[str, tuple[str, ...] | None] = {
     "inspect_time_grid": _TEMPO,
     "inspect_project_native_coordinates": _TEMPO,
-    "inspect_mixer_automation_parameter_bindings": _STRUCTURE,
+    "inspect_mixer_automation_parameter_bindings": _PLUGIN_BINDINGS,
     "inspect_project_track_tree": None,  # None: every write invalidates it
     # d44 (per tool call too): the MixConsole channel census; any write drops it, so a read-back after a write always
     # goes to Cubase
@@ -81,7 +82,11 @@ class Scope:
     build52: bool = False    # host.active_project: the bridge is build 52 (CACHEABLE_52 applies)
     resume_project_id: str | None = None  # survives invalidation after a handoff
 
+    # One cubase_batch only. Paths are hints for native ID-checked detail reads, never event data.
+    audio_paths: dict[str, tuple[int, ...]] = field(default_factory=dict)
+
     def reset(self) -> None:
+        self.audio_paths.clear()
         self.project = self.identity = None
         self.reads.clear()
 
@@ -214,6 +219,7 @@ def note_write(operation: str) -> None:
     if scope is None:
         return
     scope.writes += 1
+    scope.audio_paths.clear()
     if operation.startswith("fold_history"):
         return
     try:
@@ -231,6 +237,8 @@ def forget(op: str) -> None:
     """d58py: drop cached replies of one read op (a state that moves on its own, e.g. the transport after Play)."""
     scope = _SCOPE.get()
     if scope is not None:
+        if op == "inspect_project_track_tree":
+            scope.audio_paths.clear()
         for command in [c for c in scope.reads if c.partition(":")[0] == op]:
             del scope.reads[command]
 

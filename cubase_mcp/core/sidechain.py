@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict
 from . import transaction as _txn
 from .mailbox import BridgeError, MailboxSession
 from .mixer import _volume_db, parse_mixer_state
-from .mixer_write import _f32, _same_raw, _volume_display_matches
+from .mixer_write import _f32, _same_raw, _volume_display_matches, _volume_not_sent
 from .plugins import _handle, _plugin_address
 from .routing import Destination, _observe, _route, set_routing_destination
 from .transport import transport
@@ -185,7 +185,8 @@ def set_send_control(session, project, route, before: SendFrame, field: Literal[
     if reply.get("ok") is not True:
         reason = reply.get("error") or "unconfirmed send control"
         refused = (reply.get("mutation_submitted") is False or str(reason).endswith("_no_setter")
-                   or _txn.rolled_back(reply))
+                   or _txn.rolled_back(reply)
+                   or (field == "level_db" and _volume_not_sent(reply, project)))
         outcome = "not_submitted" if refused or reason == "mixer_field_stopped_transport_required" else "unknown"
         raise BridgeError(str(reason), outcome=outcome, request_id=request_id)
     if read_error is not None:

@@ -1,5 +1,6 @@
 #pragma once
 #include "plugin-normalized-target.hpp"
+#include "plugin-target-guard.hpp"
 // Build 55 (Round 22 item 4b): many plug-in parameters set in ONE request, each by normalized value or by DISPLAY TEXT.
 //
 //   set_plugin_parameters:<epochHex>-<serial>:<slot0-15>:<entry>,<entry>,...
@@ -15,6 +16,15 @@
 // writer's own reply under "set"), count, set, unchanged, failed, ok (no entry failed). Insert slots: the
 // writer's own scope. A write (never a registered read).
 //
+// D151 (plugin_target_identity_v1, plugin-target-guard.hpp), Insert form only, optional:
+//   set_plugin_parameters:<epochHex>-<serial>:<slot0-15>:<entries>:expected_pid=<dec>:expected_root=<hex>:node=<hex>:controller=<hex>
+// The slot instance this request acquires must be that project root / node / controller, checked BEFORE display texts
+// are resolved on it and before any set (else write_attempted:false and nothing is set). Every entry and every restore
+// then runs the guarded single writer, so each one re-checks the instance in the slot at its own acquisition. If the
+// target is lost between entries (a plug-in pumping messages inside an edit call can let the host replace it), the
+// entry that met the difference is refused before its setter and every later entry answers outcome "not_attempted"
+// (never sent, never sent again): entries before it keep their own verified result. target_changed:true, ok:false.
+//
 // The INSTRUMENT of an instrument track (Round 22 decision: the batch covers instrument plug-in parameters too):
 //   set_plugin_parameters:instrument:expected_pid=<pid>:expected_root=<hex>:track_id=<epochHex>-<serial>:node=<hex>:
 //                         controller=<hex>:<entry>,<entry>,...
@@ -29,7 +39,7 @@
 
 namespace plugin_parameters_batch {
 struct Entry { uint32_t id = 0; bool display = false; uint32_t bits = 0; std::u16string text; };
-struct Wire { unsigned long long epoch = 0; unsigned serial = 0, slot = 0; std::vector<Entry> entries; };
+struct Wire { unsigned long long epoch = 0; unsigned serial = 0, slot = 0; std::vector<Entry> entries; plugin_target_guard::Guard guard; };
 
 inline const char* parseEntries(const std::string& list, std::vector<Entry>& entries);
 inline const char* parseHeadAndEntries(const std::vector<std::string>& parts, Wire& w);
@@ -37,9 +47,14 @@ inline const char* parse(const char* body, Wire& w) {
     using plugin_parameter_values::split;
     w = Wire{};
     if (!body || strlen(body) >= bridge_ceiling::kWireBytes) return "wire_exceeds_memory_safety_ceiling_" BRIDGE_CEILING_WIRE_BYTES_TEXT "_bytes";
-    const auto parts = split(body, ':');
+    // D151: the optional expected-target guard is the last four fields; the legacy text in front of it is unchanged.
+    plugin_target_guard::Guard guard; std::string legacy;
+    if (const char* e = plugin_target_guard::splitSuffix(body, legacy, guard)) return e;
+    const auto parts = split(legacy, ':');
     if (parts.size() != 3) return "head_slot_entries_required";
-    return parseHeadAndEntries(parts, w);
+    const char* error = parseHeadAndEntries(parts, w);
+    if (!error) w.guard = guard;
+    return error;
 }
 inline const char* parseHeadAndEntries(const std::vector<std::string>& parts, Wire& w) {
     using plugin_parameter_values::uintField; using plugin_parameter_values::hexField;
@@ -108,7 +123,10 @@ inline std::string instrumentSingleWire(const InstrumentWire& w, uint32_t id, ui
 inline std::string singleWire(const Wire& w, uint32_t id, uint32_t bits) {
     char s[128]{};
     snprintf(s, sizeof(s), "set_plugin_parameter:%llx-%u:%u:%u:%08x", w.epoch, w.serial, w.slot, unsigned(id), unsigned(bits));
-    return s;
+    std::string out = s;
+    // D151: every entry (and every restore) carries the request's guard to the single writer.
+    if (w.guard.present) { out.push_back(':'); out += plugin_target_guard::wire(w.guard); }
+    return out;
 }
 inline uint32_t bitsOf(double normalized) { float f = float(normalized); uint32_t b = 0; memcpy(&b, &f, 4); return b; }
 
@@ -284,7 +302,19 @@ static void setInstrumentParametersBatch(FILE* f, void* channels, unsigned long 
     }
     const bool batchPendingClean = !collectNativeEditPending(NativeEditConflictDomain::MixerParameter).any();
     fputs("\"operation\":\"set_plugin_parameters\",\"section\":\"Instrument\",\"results\":[", f);
-    size_t setCount = 0, unchanged = 0, failed = 0, deferred = 0, mismatched = 0;
+    size_t setCount = 0, unchanged = 0, failed = 0, deferred = 0, mismatched = 0, notAttempted = 0;
+    // D151: once the single writer has refused an entry because the instrument named by the head is no longer the one
+    // on the track (its own same-instance check, before any edit call), the remaining entries are not run: each would
+    // pay a full project-tree acquisition on the GUI thread only to be refused the same way, and none may be written
+    // to the replacement. They answer outcome "not_attempted" (submitted:false). Entries before it keep their result.
+    bool targetLost = false;
+    auto instanceGone = [](const ipe::RunStatus& s) {
+        static const char* const codes[] = {"instrument_parameter_instance_changed_refresh_slots", "formal_Instrument_slot_is_empty",
+                                            "exact_Mixer_Instrument_channel_unavailable"};
+        if (s.ok || s.submitted || !s.error) return false;
+        for (const char* c : codes) if (!strcmp(s.error, c)) return true;
+        return false;
+    };
     for (size_t k = 0; k < w.entries.size(); ++k) {
         const auto& e = w.entries[k];
         if (k) fputc(',', f);
@@ -293,6 +323,13 @@ static void setInstrumentParametersBatch(FILE* f, void* channels, unsigned long 
         fputs(",\"resolved_normalized\":", f); plugin_parameter_values::number(f, resolved[k]);
         fputs(",\"previous_normalized\":", f); if (previous[k] >= 0) plugin_parameter_values::number(f, previous[k]); else fputs("null", f);
         fputs(",\"set\":{", f);
+        if (targetLost) {
+            fputs("\"ok\":false,\"write_attempted\":false,\"submitted\":false,\"submit_count\":0,\"error\":", f);
+            jsonString(f, plugin_target_guard::notAttempted);
+            fputs("},\"display_after\":null,\"normalized_after\":null,\"outcome\":\"not_attempted\"}", f);
+            ++notAttempted;
+            continue;
+        }
         bool fastSame = false;
         double fastNow = -1.0;
         const auto meta = metaMap.find(e.id);
@@ -320,6 +357,12 @@ static void setInstrumentParametersBatch(FILE* f, void* channels, unsigned long 
             const std::string single = pb::instrumentSingleWire(w, e.id, e.bits);
             ipe::run(f, channels, requestId, single.c_str(), guiLease, hint, &target);
             st = ipe::lastRun();
+        }
+        if (!fastSame && instanceGone(st)) {
+            targetLost = true;
+            fputs(",\"display_after\":null,\"normalized_after\":null,\"outcome\":\"refused_target_changed\"}", f);
+            ++failed;
+            continue;
         }
         const bool same = fastSame || (!st.ok && st.error && !strcmp(st.error, "no_change_requested"));
         bool mismatch = false;
@@ -358,6 +401,12 @@ static void setInstrumentParametersBatch(FILE* f, void* channels, unsigned long 
                 ipe::run(f, channels, requestId, back.c_str(), guiLease, hint, &target);
             } else fputs("\"ok\":false,\"error\":\"previous_value_unknown\"}", f);
             fprintf(f, ",\"restored\":%s", previous[k] >= 0 && ipe::lastRun().ok ? "true" : "false");
+            if (previous[k] >= 0 && instanceGone(ipe::lastRun())) {
+                // D151: the instrument changed between this entry's set and its restore; the restore was refused by the
+                // writer's same-instance check (never sent to the replacement). Nothing further is run.
+                targetLost = true;
+                fputs(",\"restore_refused_target_changed\":true,\"value_left_on_previous_instance\":true", f);
+            }
         }
         if (mismatch) ++mismatched; else if (st.ok) ++setCount; else if (same) ++unchanged; else if (st.deferred) ++deferred; else ++failed;
         fprintf(f, ",\"outcome\":\"%s\"}", mismatch ? "refused_display_mismatch" : st.ok ? "set" : same ? "unchanged" : st.deferred ? "deferred_pending" : "failed");
@@ -365,8 +414,8 @@ static void setInstrumentParametersBatch(FILE* f, void* channels, unsigned long 
     const bool bad = failed || deferred || mismatched;
     fprintf(f, "],\"count\":%zu,\"set_count\":%zu,\"unchanged\":%zu,\"deferred_pending\":%zu,\"display_mismatch\":%zu,\"failed\":%zu,"
                "\"display_resolution\":\"IEditController::getParamValueByString on the instrument's controller, before any set; kept only when the display after the write matches\","
-               "\"per_entry_writer\":\"set_instrument_parameter\",\"ok\":%s,\"error\":",
-            w.entries.size(), setCount, unchanged, deferred, mismatched, failed, bad ? "false" : "true");
+               "\"per_entry_writer\":\"set_instrument_parameter\",\"target_changed\":%s,\"not_attempted\":%zu,\"ok\":%s,\"error\":",
+            w.entries.size(), setCount, unchanged, deferred, mismatched, failed, targetLost ? "true" : "false", notAttempted, bad ? "false" : "true");
     {   // null when nothing failed (jsonString(nullptr) would write "")
         const char* error = mismatched ? "display_text_not_reproduced_by_the_plugin_see_accepted_forms" : failed ? "one_or_more_entries_failed_see_results"
                           : deferred ? "one_entry_deferred_settle_with_settle_instrument_parameter" : nullptr;
@@ -393,6 +442,9 @@ static void setPluginParametersBatch(FILE* f, void* channels, unsigned long long
         if (!pluginLocateOccupiedSlot(channels, w.serial, int(w.slot), &ref)) { releaseAll(); controlError(f, "no_plugin_in_that_slot"); return; }
         Result qr = -1, ar = -1; const char* source = nullptr;
         ctrl = acquiredPluginController(ref.plugin, &qr, &ar, &source);
+        // D151: the guard on the instance this request acquired, before any display text is resolved on its
+        // controller and before any set. (The refusal members already say write_attempted:false, nothing submitted.)
+        if (ctrl) if (const char* changed = pluginTargetGuardCheck(f, w.guard, ref.plugin, ctrl)) { releaseAll(); controlError(f, changed); return; }
     }
     if (!ctrl) { releaseAll(); controlError(f, "controller_unavailable"); return; }
     // Display text -> normalized for every display entry BEFORE any set: an entry the plug-in cannot parse refuses the
@@ -415,7 +467,11 @@ static void setPluginParametersBatch(FILE* f, void* channels, unsigned long long
         resolved[k] = value; e.bits = pb::bitsOf(value);
     }
     fputs("\"operation\":\"set_plugin_parameters\",\"results\":[", f);
-    size_t setCount = 0, unchanged = 0, failed = 0, mismatched = 0;
+    size_t setCount = 0, unchanged = 0, failed = 0, mismatched = 0, notAttempted = 0;
+    // D151: set when a guarded entry (or its restore) found another instance in the slot. From then on nothing is
+    // sent: the controller this request holds is no longer known to be the slot's, so it is not written and its
+    // values are not reported as the slot's.
+    bool targetLost = false, anyAttempted = false; const char* targetLostCode = nullptr;
     for (size_t k = 0; k < w.entries.size(); ++k) {
         const auto& e = w.entries[k];
         if (k) fputc(',', f);
@@ -424,9 +480,24 @@ static void setPluginParametersBatch(FILE* f, void* channels, unsigned long long
         fputs(",\"resolved_normalized\":", f); plugin_parameter_values::number(f, resolved[k]);
         fputs(",\"previous_normalized\":", f); if (previous[k] >= 0) plugin_parameter_values::number(f, previous[k]); else fputs("null", f);
         fputs(",\"set\":{", f);
+        if (targetLost) {
+            fputs("\"ok\":false,\"write_attempted\":false,\"setter_called\":false,\"submitted\":false,\"submit_count\":0,\"error\":", f);
+            jsonString(f, plugin_target_guard::notAttempted);
+            fputs("},\"display_after\":null,\"normalized_after\":null,\"outcome\":\"not_attempted\"}", f);
+            ++notAttempted;
+            continue;
+        }
         PluginSetStatus st;
         const std::string single = pb::singleWire(w, e.id, e.bits);
         writeOne(single, &st);
+        anyAttempted = anyAttempted || st.attempted;
+        if (st.targetChanged || (w.guard.present && !st.attempted && plugin_target_guard::isRefusal(st.error))) {
+            // Refused before its setter by the guard. Not a parameter failure: the target is gone.
+            targetLost = true; targetLostCode = st.error ? st.error : plugin_target_guard::instanceChanged;
+            fputs(",\"display_after\":null,\"normalized_after\":null,\"outcome\":\"refused_target_changed\"}", f);
+            ++failed;
+            continue;
+        }
         const bool same = !st.ok && st.error && !strcmp(st.error, "no_change_requested");
         char16_t after[129] = {};
         double now = -1;
@@ -451,6 +522,14 @@ static void setPluginParametersBatch(FILE* f, void* channels, unsigned long long
             if (previous[k] >= 0) writeOne(pb::singleWire(w, e.id, pb::bitsOf(previous[k])), &back);
             else fputs("\"ok\":false,\"error\":\"previous_value_unknown\"}", f);
             fprintf(f, ",\"restored\":%s", back.ok ? "true" : "false");
+            anyAttempted = anyAttempted || back.attempted;
+            if (back.targetChanged || (w.guard.present && !back.attempted && plugin_target_guard::isRefusal(back.error))) {
+                // D151: the instance changed between this entry's set and its restore. The restore was refused before
+                // its setter (it is never sent to the new instance); the value set on the previous instance stays as
+                // reported in "set". Said plainly, and nothing further is sent.
+                targetLost = true; targetLostCode = back.error ? back.error : plugin_target_guard::instanceChanged;
+                fputs(",\"restore_refused_target_changed\":true,\"value_left_on_previous_instance\":true", f);
+            }
         }
         if (mismatch) ++mismatched; else if (st.ok) ++setCount; else if (same) ++unchanged; else ++failed;
         fprintf(f, ",\"outcome\":\"%s\"}", mismatch ? "refused_display_mismatch" : st.ok ? "set" : same ? "unchanged" : "failed");
@@ -458,10 +537,20 @@ static void setPluginParametersBatch(FILE* f, void* channels, unsigned long long
     releaseAll();
     fprintf(f, "],\"count\":%zu,\"set_count\":%zu,\"unchanged\":%zu,\"display_mismatch\":%zu,\"failed\":%zu,"
                "\"display_resolution\":\"IEditController::getParamValueByString on the slot instance, before any set; kept only when the display after the write matches\","
-               "\"per_entry_writer\":\"set_plugin_parameter\",\"ok\":%s,\"error\":",
-            w.entries.size(), setCount, unchanged, mismatched, failed, failed || mismatched ? "false" : "true");
+               "\"per_entry_writer\":\"set_plugin_parameter\",",
+            w.entries.size(), setCount, unchanged, mismatched, failed);
+    if (w.guard.present) {
+        // D151. A guarded request that reaches this point passed the guard at acquisition. write_attempted is about
+        // the request as a whole: some entry (or restore) reached its first edit call.
+        fprintf(f, "\"target_changed\":%s,\"not_attempted\":%zu,\"write_attempted\":%s", targetLost ? "true" : "false", notAttempted,
+                anyAttempted ? "true" : "false");
+        if (!targetLost) plugin_target_guard::emitVerifiedMember(f, w.guard, "at_batch_acquisition_and_at_every_entry");
+        else fprintf(f, ",\"target_guard\":{\"protocol\":\"%s\",\"verified\":false,\"checked\":\"at_every_entry\"}", plugin_target_guard::capabilityFlag);
+        fputc(',', f);
+    }
+    fprintf(f, "\"ok\":%s,\"error\":", failed || mismatched ? "false" : "true");
     {   // null when nothing failed (jsonString(nullptr) would write "")
-        const char* error = mismatched ? "display_text_not_reproduced_by_the_plugin_see_accepted_forms" : failed ? "one_or_more_entries_failed_see_results" : nullptr;
+        const char* error = targetLost ? targetLostCode : mismatched ? "display_text_not_reproduced_by_the_plugin_see_accepted_forms" : failed ? "one_or_more_entries_failed_see_results" : nullptr;
         if (error) jsonString(f, error); else fputs("null", f);
     }
     fputc('}', f);

@@ -240,19 +240,52 @@ static int scopeTreeSkip(const char* op,char (*names)[SCOPE_TREE_NAME_CAP+1],int
     return count;
 }
 
+#include <climits>
+#include <unordered_set>
+// D102. A single channel-only observation for a set of existing serials.
+// Never interpret an invalid or empty group as an unfiltered request. The
+// original single-channel, all-channel and child-walk paths remain untouched.
+static bool scopeSerialGroup(const char* p,std::unordered_set<int>& serials) {
+    for (;;) {
+        if(*p<'1'||*p>'9')return false;
+        int value=0;
+        do {
+            const int digit=*p-'0';
+            if(value>(INT_MAX-digit)/10)return false;
+            value=value*10+digit;
+            ++p;
+        } while(*p>='0'&&*p<='9');
+        if(!serials.insert(value).second)return false;
+        if(*p!=',')return !strncmp(p,":channel=1:names=",17)&&p[17]&&!strchr(p+17,':');
+        ++p;
+    }
+}
 static void inspectMixerScopes(FILE* f,void* channels,const char* op){
+    constexpr const char* prefix="inspect_mixer_scopes:serials=";
+    const bool grouped=!strncmp(op,prefix,(sizeof("inspect_mixer_scopes:serials=")-1));
+    std::unordered_set<int> serials;
+    if(grouped){
+        try {
+            if(!scopeSerialGroup(op+(sizeof("inspect_mixer_scopes:serials=")-1),serials)){
+                controlError(f,"invalid_channel_serial_group");return;
+            }
+        } catch(const std::bad_alloc&) {
+            controlError(f,"channel_group_allocation_failed");return;
+        }
+    }
     using Count=int32_t(*)(void*);using Child=void*(*)(void*,int32_t);
     int n=slot<Count>(channels,10)(channels);
     if(n<0||n>bridge_ceiling::kMixerChannels){controlError(f,"channel_count_exceeds_memory_safety_ceiling_" BRIDGE_CEILING_CHANNELS_TEXT);return;}
     static char candidates[SCOPE_TREE_CANDIDATE_CAP][SCOPE_TREE_NAME_CAP+1];
     int candidateCount=scopeTreeCandidates(op,candidates,SCOPE_TREE_CANDIDATE_CAP);
     int depth=scopeTreeDepth(op);
-    int onlySerial=scopeTreeSerial(op);
+    int onlySerial=grouped?0:scopeTreeSerial(op);
     static char skips[SCOPE_TREE_CANDIDATE_CAP][SCOPE_TREE_NAME_CAP+1];
     int skipCount=scopeTreeSkip(op,skips,SCOPE_TREE_CANDIDATE_CAP);
     bool channelOnly=scopeTreeChannelOnly(op);
     int budget=SCOPE_TREE_TOTAL_BUDGET;
     fputs("\"ok\":true,\"read_only\":true,\"scope\":\"channel_child_scopes\"",f);
+    if(grouped)fputs(",\"group_selected\":true",f);
     fprintf(f,",\"depth\":%d,\"candidate_count\":%d,\"candidates_are_partial\":true",depth,candidateCount);
     fputs(",\"candidates\":[",f);
     for(int i=0;i<candidateCount;++i){if(i)fputc(',',f);emitScopeName(f,candidates[i]);}
@@ -266,6 +299,7 @@ static void inspectMixerScopes(FILE* f,void* channels,const char* op){
         int handle=handleFor(channel);
         int serial=handle>=0?(int)channelHandles[handle].serial:0;
         if(onlySerial&&serial!=onlySerial)continue;
+        if(grouped&&!serials.count(serial))continue;
         if(budget<=0){++truncated;continue;}
         char label[1024]={};bool named=channelName(channel,label,1024);
         if(emitted++)fputc(',',f);
@@ -274,6 +308,9 @@ static void inspectMixerScopes(FILE* f,void* channels,const char* op){
         fputc(',',f);
         int channelBudget=SCOPE_TREE_CHANNEL_BUDGET;
         if(channelBudget>budget)channelBudget=budget;
+        // Charge only the available slice on grouped requests. At the fifth
+        // channel the remaining budget is below the normal per-channel cap.
+        const int granted=grouped?channelBudget:SCOPE_TREE_CHANNEL_BUDGET;
         if(channelOnly){
             // Only the channel node is asked, so no scope can spend the budget first. A hit here
             // means the key resolves DIRECTLY, which is the same lookup shape `insert_plugin`
@@ -285,7 +322,7 @@ static void inspectMixerScopes(FILE* f,void* channels,const char* op){
             emitChannelScopes(f,channel,candidates,candidateCount,depth,&channelBudget,skips,skipCount);
             fputc('}',f);
         }
-        budget-=SCOPE_TREE_CHANNEL_BUDGET-channelBudget;
+        budget-=granted-channelBudget;
     }
     fprintf(f,"],\"truncated\":%s}",(truncated||budget<=0)?"true":"false");
 }

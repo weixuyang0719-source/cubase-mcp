@@ -80,8 +80,11 @@ template<class Read> static void capturePower(uintptr_t image, Snapshot& out, Re
 // The same pinned edit bracket (slot 15) and normalized setter (slot 29) Insert power uses.
 static void switchSlotOn(uintptr_t parameter) {
     auto* p = reinterpret_cast<void*>(parameter);
+    native_phases::next("power_begin");
     slot<void(*)(void*, bool)>(p, 15)(p, true);
+    native_phases::next("power_on");
     slot<void(*)(void*, float, bool)>(p, 29)(p, 1.0f, true);
+    native_phases::next("power_end");
     slot<void(*)(void*, bool)>(p, 15)(p, false);
 }
 
@@ -145,7 +148,7 @@ static bool synthSlot(const Request& request, const Snapshot& observation, uintp
     return owner != 0;
 }
 
-static bool capture(void* channels, const Request& request, Snapshot& out, const char*& error, project_track_tree::TrackRoute& route) {
+static bool captureSlotState(void* channels, const Request& request, Snapshot& out, const char*& error, project_track_tree::TrackRoute& route) {
     error = "same_active_PID_root_and_scope_required";
     if (!sameActiveProject(request)) return false;
     const auto image = uintptr_t(GetModuleHandleW(nullptr));
@@ -203,6 +206,14 @@ static bool capture(void* channels, const Request& request, Snapshot& out, const
     return true;
 }
 
+// D104. Each read of existing slot state has an independent guarded
+// metadata window. It ends before journal, SetFx, power, or the next read.
+static bool capture(void* channels, const Request& request, Snapshot& out, const char*& error, project_track_tree::TrackRoute& route) {
+    bool ok=false;
+    auto read=[&]{NativeRegionCacheScope regions;ok=captureSlotState(channels,request,out,error,route);};
+    if(!nativeGuardedWindow(read,"slot_snapshot")){error="slot_snapshot_host_fault";return false;}
+    return ok;
+}
 static bool categoryAccepts(const Snapshot& target, const NativePluginUID& requested) {
     const auto image = uintptr_t(GetModuleHandleW(nullptr));
     using Check = bool(*)(const NativePluginUID*, int32_t);
@@ -257,12 +268,17 @@ static void stateJson(FILE* file, const Snapshot* state) {
     fputc('}', file);
 }
 
+#include "plugin-journal-row.inc"
+
 static bool journal(const Request& request, unsigned long long operation, unsigned long long receipt,
-                    const char* phase, const NativePluginUID& cid, const Snapshot* state) {
+                    const char* phase, const NativePluginUID& cid, const Snapshot* state,bool canDefer=false) {
+    const bool prior=!strncmp(phase,"before_",7);
+    native_phases::next(prior?"journal_before_open":"journal_after_open");
     wchar_t path[1024]{};
     swprintf_s(path, L"%lsscoped-plugin-load-journal.jsonl", bridgeDir);
     FILE* file = nullptr;
     if (_wfopen_s(&file, path, L"ab") || !file) return false;
+    native_phases::next(prior?"journal_before_format":"journal_after_format");
     char cidText[34]{};
     instrumentLoadUidText(cid, cidText, sizeof(cidText));
     const auto& s = request.scope;
@@ -271,6 +287,8 @@ static bool journal(const Request& request, unsigned long long operation, unsign
             operation, receipt, phase, s.pid, s.root, s.epoch, s.serial, section(request.kind), s.index, request.trackRef, cidText);
     stateJson(file, state);
     fputs("}\n", file);
+    if(canDefer&&operation==receipt&&!strcmp(phase,"after_load")&&pendingReply.takeAfterJournal(file,operation,true))return true;
+    native_phases::next(prior?"journal_before_commit":"journal_after_commit");
     const bool durable = pluginJournalCommit(file, ferror(file) ? -1 : 0);
     return fclose(file) == 0 && durable;
 }
@@ -331,7 +349,8 @@ static void emit(FILE* file, const Request& request, const Snapshot* state, cons
             fputs(",\"parameters_request\":", file);
             jsonString(file, ("inspect_plugin_parameter_values:" + wire).c_str());
             fputs(",\"parameters\":{", file);
-            pluginParameterValuesOperation(file, withParameters().channels, wire.c_str(), false, true);
+            native_phases::next("parameters");
+    pluginParameterValuesOperation(file, withParameters().channels, wire.c_str(), false, true);
         } else {
             fputs(",\"parameters\":null,\"parameters_note\":\"not_read_because_the_load_was_not_verified\"", file);
         }
@@ -376,6 +395,7 @@ static void emitClear(FILE* file, const Request& request, const Snapshot* before
 }
 
 static void runClear(FILE* file, void* channels, unsigned long long id, const Request& request) {
+    native_phases::next("clear_check");
     const auto image = uintptr_t(GetModuleHandleW(nullptr));
     auto read = [](uintptr_t address, void* output, size_t size) { return nativeWindowContextRead(address, output, size); };
     const char* error = nullptr;
@@ -403,6 +423,7 @@ static void runClear(FILE* file, void* channels, unsigned long long id, const Re
     }
     project_track_tree::TrackRoute route;
     Snapshot before;
+    native_phases::next("capture_before");
     if (!capture(channels, request, before, error, route)) {
         emitClear(file, request, nullptr, nullptr, error, false, false, false, false, false);
         return;
@@ -417,6 +438,16 @@ static void runClear(FILE* file, void* channels, unsigned long long id, const Re
                   false, false, false, false, false);
         return;
     }
+    // D151: the caller named ONE instance. Same class, other device (replaced since the caller looked, or the same
+    // name on another track) is not what it asked to remove. Refused here: before the journal, before SetFx.
+    if (request.expectedInstance && uintptr_t(before.instance.get()) != uintptr_t(request.expectedInstance)) {
+        fprintf(file, "\"write_attempted\":false,\"target_guard\":{\"protocol\":\"%s\",\"verified\":false,"
+                      "\"expected\":{\"node_identity_token\":\"%llx\"},\"observed\":{\"node_identity_token\":\"%llx\"},"
+                      "\"token_kind\":\"live_object_identity_not_a_lifecycle_token\"},",
+                plugin_target_guard::capabilityFlag, request.expectedInstance, (unsigned long long)uintptr_t(before.instance.get()));
+        emitClear(file, request, &before, nullptr, plugin_target_guard::instanceChanged, false, false, false, false, false);
+        return;
+    }
     if (!before.editorKnown || before.editorOpen) {
         // Same precondition as the proven background undo: the host would otherwise close a visible window.
         emitClear(file, request, &before, nullptr, "verified_closed_plugin_editor_required_for_background_clear",
@@ -425,15 +456,19 @@ static void runClear(FILE* file, void* channels, unsigned long long id, const Re
     }
     const auto foreground = GetForegroundWindow();
     unsigned char preferencesBefore[2]{};
+    native_phases::next("journal_prepare");
+    const bool prepared=volume_wal::writer.pluginActive(id);
     if (!read(image + 0x75ee7f0, preferencesBefore, sizeof(preferencesBefore)) ||
-        !journal(request, id, 0, "before_clear", before.cid, &before)) {
-        emitClear(file, request, &before, nullptr, "durable_SetFx_clear_write_ahead_required",
+        !(prepared ? takePrepared(id,request,0,"before_clear",before.cid,before,foreground,preferencesBefore)
+                   : journal(request,id,0,"before_clear",before.cid,&before))) {
+        emitClear(file, request, &before, nullptr, prepared?"SetFx_clear_context_changed_during_journal":"durable_SetFx_clear_write_ahead_required",
                   false, false, false, false, false);
         return;
     }
+    native_phases::next("capture_confirm");
     Snapshot confirmed;
     if (!capture(channels, request, confirmed, error, route) || !before.sameState(confirmed) || owned() ||
-        !pendingOnly(0) || !p0_insert_slots::notRecording() || foreground != GetForegroundWindow()) {
+        !pendingOnly(0) || !p0_insert_slots::notRecording() || bridgeStopping || foreground != GetForegroundWindow()) {
         emitClear(file, request, &before, nullptr, "SetFx_slot_transport_or_foreground_changed_before_clear",
                   false, false, false, false, false);
         return;
@@ -441,10 +476,12 @@ static void runClear(FILE* file, void* channels, unsigned long long id, const Re
     NativePluginUID empty{};
     empty.vtable = reinterpret_cast<void*>(image + plugin_selector1530::uidVT);
     // Do not keep the plug-in pinned across its destruction: drop the instance reference first.
+    native_phases::next("clear_release");
     const auto removedCid = confirmed.cid;
     confirmed.instance.reset();
     before.instance.reset();
     uintptr_t returned = 0;
+    native_phases::next("setfx");
     if (!submitGuarded(confirmed.slotOwner, &empty, &returned)) {
         // An access violation inside the host's own teardown: never retried, state unknown. The caller must
         // re-read the slot; the project should be saved as a copy and checked before further structural edits.
@@ -454,8 +491,10 @@ static void runClear(FILE* file, void* channels, unsigned long long id, const Re
         return;
     }
 
+    native_phases::next("capture_after");
     Snapshot after;
     const bool stable = capture(channels, request, after, error, route) && before.sameSlot(after);
+    native_phases::next("focus_check");
     const bool verified = stable && !returned && after.empty && !after.device && !after.instance;
     const auto afterFocus = GetForegroundWindow();
     const bool focusSame = foreground == afterFocus;
@@ -463,6 +502,7 @@ static void runClear(FILE* file, void* channels, unsigned long long id, const Re
     const bool prefsKnown = read(image + 0x75ee7f0, preferencesAfter, sizeof(preferencesAfter));
     const bool prefsSame = prefsKnown && ! compat_pins::compare(preferencesAfter, preferencesBefore, sizeof(preferencesAfter));
     const bool recorded = journal(request, id, 0, "after_clear", removedCid, stable ? &after : nullptr);
+    native_phases::next("emit");
     const bool okay = verified && recorded && focusSame && prefsSame;
     const bool unknown = !stable || (!verified && !after.empty);
     const char* failure = !stable ? "SetFx_clear_slot_unreadable_after_submit" :
@@ -489,6 +529,8 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
         emit(file, request, nullptr, "invalid_or_stale_scoped_SetFx_request");
         return;
     }
+    native_phases::next("plugin_check");
+    const auto queryStart=std::chrono::steady_clock::now();
     const bool isActiveProject = sameActiveProject(request);
     if (!isActiveProject && request.action != Action::Retain) {
         emit(file, request, nullptr, "invalid_or_stale_scoped_SetFx_request");
@@ -583,9 +625,15 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
 
     project_track_tree::TrackRoute route;
     Snapshot before;
+    native_phases::next("capture_before");
     if (!capture(channels, request, before, error, route)) { emit(file, request, nullptr, error); return; }
     NativePluginUID wanted{};
+    native_phases::next("class_check");
+    const auto checked=std::chrono::steady_clock::now();
     if (loading) {
+        if(request.requireEmpty && !before.empty){
+            emit(file,request,&before,"SetFx_empty_insert_required");return;
+        }
         if (!parsePluginCID(request.scope.cid, &wanted) || !categoryAccepts(before, wanted)) {
             emit(file, request, &before, "slot_compatible_registered_CID_required");
             return;
@@ -626,15 +674,21 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
 
     const auto foreground = GetForegroundWindow();
     unsigned char preferencesBefore[2]{};
+    native_phases::next("journal_prepare");
+    const bool prepared=volume_wal::writer.pluginActive(id);
     if (!read(image + 0x75ee7f0, preferencesBefore, sizeof(preferencesBefore)) ||
-        !journal(request, id, receipt, loading ? "before_load" : "before_undo", wanted, &before)) {
-        emit(file, request, &before, "durable_scoped_SetFx_write_ahead_required");
+        !(prepared ? takePrepared(id,request,receipt,"before_load",wanted,before,foreground,preferencesBefore)
+                   : journal(request,id,receipt,loading?"before_load":"before_undo",wanted,&before))) {
+        emit(file,request,&before,prepared?"SetFx_context_changed_during_journal":"durable_scoped_SetFx_write_ahead_required");
         return;
     }
+    native_phases::next("capture_confirm");
+    const auto journaled=std::chrono::steady_clock::now();
     Snapshot confirmed;
     if (!capture(channels, request, confirmed, error, route) || !before.sameState(confirmed) ||
-        !pendingOnly(loading ? 0 : receipt) || !p0_insert_slots::notRecording() || foreground != GetForegroundWindow()) {
-        emit(file, request, nullptr, "SetFx_slot_transport_or_foreground_changed_before_submit");
+        (request.requireEmpty && !confirmed.empty) || !pendingOnly(loading ? 0 : receipt) || !p0_insert_slots::notRecording() || bridgeStopping || foreground != GetForegroundWindow()) {
+        emit(file,request,nullptr,prepared || request.requireEmpty ?
+             "SetFx_prepared_target_changed_before_submit":"SetFx_slot_transport_or_foreground_changed_before_submit");
         return;
     }
     if (loading) {
@@ -650,8 +704,12 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
     empty.vtable = reinterpret_cast<void*>(image + plugin_selector1530::uidVT);
     // A replace skips the host's "replace the plug-in?" question (the same flag the clear uses); the
     // MixConsole history entry, not the question, is what makes it reversible.
+    native_phases::next("setfx");
+    const auto nativeStart=std::chrono::steady_clock::now();
     const auto returned = submit(confirmed.slotOwner, loading ? wanted : empty, !loading || record->replaced);
+    const auto nativeEnd=std::chrono::steady_clock::now();
 
+    native_phases::next("capture_after");
     Snapshot after;
     bool stable = capture(channels, request, after, error, route) && record->original.sameSlot(after);
     const bool ownInstance = stable && loading && returned && returned == after.device && after.instance &&
@@ -662,14 +720,21 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
     }
     const bool verified = loading ? ownInstance && record->loadedInstance != nullptr : stable && !returned && after.empty;
     // Switch the freshly loaded slot on exactly as the host's own load handler does (see top of file).
+    native_phases::next("power_check");
+    const auto afterRead=std::chrono::steady_clock::now();
+    long long powerUs=0;
     bool powerSubmitted = false;
     if (p0_background_plugin_load_power::needsSwitchOn(loading, verified, after.power()) && pendingSerial() == receipt) {
+        const auto powerStart=std::chrono::steady_clock::now();
         switchSlotOn(slotPowerParameter(after.slotOwner));
+        powerUs=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-powerStart).count();
         powerSubmitted = true;
-        Snapshot powered;
+        native_phases::next("capture_power");
+    Snapshot powered;
         stable = capture(channels, request, powered, error, route) && record->original.sameSlot(powered) && matchesLoaded(*record, powered);
         if (stable) after = std::move(powered);
     }
+    native_phases::next("focus_check");
     const bool powerSettled = p0_background_plugin_load_power::settled(loading, verified, after.power());
     const bool stillOwned = pendingSerial() == receipt;
     const auto afterFocus = GetForegroundWindow();
@@ -677,7 +742,12 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
     unsigned char preferencesAfter[2]{};
     const bool prefsKnown = read(image + 0x75ee7f0, preferencesAfter, sizeof(preferencesAfter));
     const bool prefsSame = prefsKnown && ! compat_pins::compare(preferencesAfter, preferencesBefore, sizeof(preferencesAfter));
-    const bool recorded = journal(request, id, receipt, loading ? "after_load" : "after_undo", wanted, stable ? &after : nullptr);
+    const auto finalizing=std::chrono::steady_clock::now();
+    const bool canDefer=loading&&stillOwned&&stable&&verified&&!after.empty&&focusSame&&prefsSame&&
+                         after.editorKnown&&!after.editorOpen&&powerSettled;
+    native_phases::next("journal_complete");
+    const bool recorded = journal(request, id, receipt, loading ? "after_load" : "after_undo", wanted, stable ? &after : nullptr,canDefer);
+    native_phases::next("settle");
     const bool release = stillOwned && recorded && stable && after.empty;
     if (release) clear();
     const bool open = stable && after.editorKnown && after.editorOpen;
@@ -693,9 +763,20 @@ static void run(FILE* file, void* channels, unsigned long long id, const char* o
                           open ? "plugin_editor_observed_open_after_scoped_SetFx" :
                           !editorSettled ? "plugin_editor_state_unverified_after_scoped_SetFx" :
                           !powerSettled ? p0_background_plugin_load_power::failure(loading, after.power()) : nullptr;
+    native_phases::next("emit");
+    const auto elapsed=[](auto a,auto b)->long long{return std::chrono::duration_cast<std::chrono::microseconds>(b-a).count();};
+    fprintf(file,"\"slot_timing_us\":{\"first\":%lld,\"prepare\":%lld,\"readback\":%lld,\"power\":%lld,\"settle\":%lld},",
+        elapsed(queryStart,checked),elapsed(checked,nativeStart),elapsed(nativeEnd,afterRead),powerUs,
+        elapsed(afterRead,std::chrono::steady_clock::now())-powerUs);
+    fprintf(file,"\"slot_prepare_us\":{\"until_journal\":%lld,\"confirmed\":%lld,\"after_journal_and_final\":%lld},",
+        elapsed(checked,journaled),elapsed(journaled,nativeStart),elapsed(finalizing,std::chrono::steady_clock::now()));
+    fprintf(file,"\"post_journal_at_publication\":%s,",jsonBool(canDefer&&pendingReply.hasAfterJournal()));
+    const auto setFxUs=std::chrono::duration_cast<std::chrono::microseconds>(nativeEnd-nativeStart).count();
+    fprintf(file,"\"setfx_call_us\":%lld,",static_cast<long long>(setFxUs));
     emit(file, request, stable ? &after : nullptr, failure, okay, true, verified, release, resultUnknown,
          foreground || afterFocus ? jsonBool(focusSame) : "null", prefsKnown ? jsonBool(prefsSame) : "null", open,
          powerSubmitted);
+    native_phases::next("release");
 }
 
 } // namespace p0_background_plugin_load

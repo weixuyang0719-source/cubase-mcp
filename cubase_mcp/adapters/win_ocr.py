@@ -7,9 +7,18 @@ Used only to CONFIRM a dialog's identity before a narrow, whitelisted answer; an
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import re
 import subprocess
 import tempfile
+
+def windows_powershell() -> str:
+    """Use only the system executable. Respect local script execution policy."""
+    system = Path(os.environ.get("SystemRoot", ""))
+    if not system.is_absolute():
+        raise OSError("Windows system folder unavailable")
+    return str(system / "System32/WindowsPowerShell/v1.0/powershell.exe")
+
 
 _SCRIPT = r"""
 param([string]$Path, [string]$Lang, [string]$Region = "")
@@ -60,7 +69,7 @@ def ocr_image(path: Path, lang: str = "zh-Hans-CN", timeout: float = 30.0,
         script = Path(tmp) / "ocr.ps1"
         script.write_text(_SCRIPT, encoding="utf-8-sig")
         try:
-            run = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            run = subprocess.run([windows_powershell(), "-NoProfile", "-NonInteractive",
                                   "-File", str(script), "-Path", str(Path(path).resolve()), "-Lang", lang]
                                  + (["-Region", ",".join(f"{v:.4f}" for v in region)] if region is not None else []),
                                  capture_output=True, timeout=timeout)

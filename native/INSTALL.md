@@ -15,8 +15,10 @@ New-Item -ItemType Directory -Path $box -Force | Out-Null
 `Check` 只核对本机 Cubase 程序、构建清单、DLL 校验和与目标位置。若改过输出路径，给 Check、Install 同时传 `-BuildDir`。若 Cubase 不在默认位置，给两条命令传 `-CubaseExe` 对应的完整程序路径。校验和用于发现错版或传输变化，不构成发行者签名。
 
 - `TargetFree = True` 表示没有同名 DLL 和安装凭据。记录本次输出的 Build 与 DllSha256。
-- `AlreadyPresent = True` 或 `ReceiptPresent = True` 表示已有文件。脚本不会接管或覆盖。若是本脚本上次安装且 `OwnedAndUnchanged = True`，可沿用，或先按下文移除再安装。
+- `AlreadyPresent = True` 或 `ReceiptPresent = True` 表示已有文件。脚本不会接管或覆盖。`OwnedAndUnchanged = True` 表示现有文件符合本脚本的上次安装凭据。此时 `InstalledBuild` 给出上次安装的版本，`InstalledBuildMatches` 比较两个构建标识，`InstalledBytesMatch` 另外比较两个 DLL 的实际摘要。重复编译可能产生相同构建标识和不同的 DLL 摘要。
 - 若无匹配的共享目录、版本不符、构建缺失或身份不明，保留现场。不要用替换现有组件的办法测试。
+
+从 1.2.0 升级前请分别保留旧版的本地构建目录与原有客户端配置。1.2.0 协作版原生标识为 `689a4d1f3a9c95d3`，1.3.0 协作版为 `186d9d44222d88f8`。确认旧版归本脚本管理后，按第 3 节移除再按第 2 节安装新版。回退时同样先移除本次安装，再使用旧版构建目录和配套客户端。安装脚本不切换 MCP 客户端。
 
 ## 2. 显式安装
 

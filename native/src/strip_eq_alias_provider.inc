@@ -10,7 +10,7 @@ static bool stripEqAliasKey(uint32_t id,char*key,size_t n){
 static bool stripEqAliasProfile(const StripStandardSnapshot&s){
  // Match the observed built-in four-band EQ semantic descriptors, not arbitrary Strip slot numbers.
  const char16_t*names[]={u"On",u"Type",u"Gain",u"Freq",u"Q"};
- for(int g=0;g<5;++g)for(int b=0;b<4;++b){auto*r=stripStandardRow(s,23+g*4+b);if(!r||stripStandardPolicy(r->info)!=0)return false;char16_t expected[64]={u'E',u'Q',u' ',(char16_t)(u'1'+b),u' '};for(int k=0;names[g][k];++k)expected[5+k]=names[g][k];if( compat_pins::compare(r->info.title,expected,sizeof(expected)))return false;}
+ for(int g=0;g<5;++g)for(int b=0;b<4;++b){auto*r=stripStandardRow(s,23+g*4+b);if(!r||stripStandardPolicy(r->info)!=0)return false;char16_t expected[64]={u'E',u'Q',u' ',(char16_t)(u'1'+b),u' '};for(int k=0;names[g][k];++k)expected[5+k]=names[g][k];if(!controllerLabelEqual(r->info.title,expected))return false;}
  auto*b=stripStandardRow(s,3);return b&&(b->info.flags&(1<<16))&&stripStandardPolicy(b->info)==0;
 }
 static constexpr double kStripEqAliasSdkTol = 1e-6;

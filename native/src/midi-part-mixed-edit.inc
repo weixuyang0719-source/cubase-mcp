@@ -180,6 +180,12 @@ static void edit(FILE* f, unsigned long long requestId, const char* arg) {
   calls().reset(); auto h = (const unsigned char*)GetModuleHandleW(nullptr); Request req; EditProfile prof;
   if (!parseRequest(arg ? arg : "", req)) { fputs("\"ok\":false,\"error\":", f); jsonString(f, req.error ? req.error : "invalid_request"); fputs(",\"submitted\":false", f); emitTail(f, false, false); fputs(",\"project_touched\":false}", f); return; }
   const bool timed = needsTimeMapping(req.edits);
+  // D145. positionToTick consumes no global timeline for native tick input.
+  // Seconds lengths use the already witnessed Part map, as before.
+  const bool insertsOnly = std::all_of(req.edits.begin(),req.edits.end(),[](const auto&e){return isInsert(e.op);});
+  const bool useTimeline = std::any_of(req.edits.begin(),req.edits.end(),[](const auto&e){
+    return (isInsert(e.op)||e.op==Op::Move)&&e.pos.unit!=position_wire::Unit::Tick;
+  });
   BridgeUnknown *project = nullptr, *editAgg = nullptr, *prior = nullptr; MidiCensusFind find; bool submitted = false;
   auto cleanup = [&] { if (editAgg) editAgg->release(); if (prior) prior->release(); releaseMidiCensusFind(find); if (project) project->release(); };
   auto fail = [&](const char* why) { fputs("\"ok\":false,\"error\":", f); jsonString(f, why); fprintf(f, ",\"submitted\":%s,\"project_touched\":%s,", submitted ? "true" : "false", submitted ? "true" : "false"); midi_part_tick::emitCalls(f, calls()); fputc(',', f); prof.lap("until_refusal"); prof.emit(f); emitTail(f, submitted, false); fputc('}', f); cleanup(); };
@@ -201,13 +207,12 @@ static void edit(FILE* f, unsigned long long requestId, const char* arg) {
   if (!midi_part_tick::resolvePart(project, req.partId, req.partPath, find)) { windowWhy = find.targetError ? find.targetError : "part_resolution_failed"; return; }
   prof.lap("resolve_part");
   // ---- walk 1 ----
-  static midi_part_tick::Read before; beforePtr = &before; if (!midi_part_tick::readPart(find, h, before)) { windowWhy = before.error; return; }
+  static midi_part_tick::Read before; beforePtr = &before; if (!midi_part_tick::readPart(find, h, before, &rowOf)) { windowWhy = before.error; return; }
   witnessed = before.witnessed;
   if (!before.witnessed && timed) { windowWhy = "tick_mapping_witness_failed_refusing_tick_edits"; return; }
   prof.lap("walk_before");
-  auto timeline = positionTimelineRead();
+  auto timeline = useTimeline ? positionTimelineRead() : PositionTimeline{};
   // ---- resolve every row to native ticks ----
-  rowOf.reserve(before.frame.rows.size()); for (size_t i = 0; i < before.frame.rows.size(); ++i) rowOf.emplace(before.frame.rows[i].id, i);
   resolved.reserve(req.edits.size());
   // build 52 (d50 item 3): a seconds position resolves to the tick it reads as (within kTickNoise, as Filter::accept);
   // a seconds length of a moved event is measured from its NEW start; a seconds length that reads as the event's own
@@ -235,7 +240,8 @@ static void edit(FILE* f, unsigned long long requestId, const char* arg) {
     }
     resolved.push_back(r);
   }
-  if (!expect(before.frame, resolved, expected)) { windowWhy = expected.error; return; }
+  const Frame noExisting; // project only new rows on insert-only requests
+  if (!expect(insertsOnly ? noExisting : before.frame, resolved, expected)) { windowWhy = expected.error; return; }
   prof.lap("resolve_rows");
   // build 52: Program / Pressure / Pitch Bend / Poly Pressure / SysEx moves are staged through midi_family_fields::stage
   // (stageExisting); expect() refuses a move only for an unpinned (Other) class.
@@ -247,7 +253,7 @@ static void edit(FILE* f, unsigned long long requestId, const char* arg) {
   for (const auto& r : resolved) if (isInsert(r.op)) { Row got;
     const char* e = r.op == Op::InsertFamily ? stageInsertFamily(r, find.partContext, editAgg, h, before.time, got) : stageInsert(r, find.partContext, editAgg, h, before.time, got);
     if (e) { windowWhy = e; return; } if (insertAt >= expected.inserted.size()) { windowWhy = "insert_expectation_count_mismatch"; return; } expected.inserted[insertAt++] = got; }
-  perEvent.reserve(resolved.size());
+  if (!insertsOnly) perEvent.reserve(resolved.size());
   for (const auto& r : resolved) if (!isInsert(r.op)) perEvent[r.id].push_back(&r);
   for (auto& kv : perEvent) { const Row& b = before.frame.rows[rowOf[kv.first]]; if (const char* e = stageExisting(kv.second, b, find.partContext, editAgg, h, before.time)) { windowWhy = e; return; } }
   prof.lap("stage");
@@ -277,7 +283,7 @@ static void edit(FILE* f, unsigned long long requestId, const char* arg) {
   // ---- walk 2 (its own read stretch inside readPart) ----
   releaseMidiCensusFind(find); static midi_part_tick::Read after; Verdict v;
   const bool afterRead = midi_part_tick::resolvePart(project, req.partId, req.partPath, find) && midi_part_tick::readPart(find, h, after);
-  if (afterRead) v = verify(after.frame, expected); else v.error = after.error ? after.error : "after_read_failed";
+  if (afterRead) v = verify(after.frame, expected, insertsOnly ? &before.frame : nullptr, insertsOnly ? &rowOf : nullptr); else v.error = after.error ? after.error : "after_read_failed";
   prof.lap("walk_after_verify");
   bool rolledBack = false, restored = false;
   if (!v.ok && ownership) {   // no partial write: undo our own entry at once
@@ -287,14 +293,16 @@ static void edit(FILE* f, unsigned long long requestId, const char* arg) {
   // R85 (build 52): a second edit replaces the first receipt -- reported, never silent (owner: do not block, only report;
   // Cubase's Undo still holds the earlier entry).
   const bool replacedReceipt = v.ok && ownership && receipt.valid; const unsigned long long replacedEntry = replacedReceipt ? (unsigned long long)receipt.entry : 0;
-  if (v.ok && ownership) { clear(); receipt.valid = true; receipt.project = (uintptr_t)project; receipt.history = (uintptr_t)history; receipt.entry = (uintptr_t)top; receipt.previous = (uintptr_t)beforeTop; receipt.part = req.partId; wcscpy_s(receipt.label, label); receipt.before = before.frame; receipt.after = after.frame; ++receiptSerial; }
+  // Preserve the old counts before transferring both full frames to the receipt.
+  const size_t beforeCount=before.frame.rows.size(), afterCount=afterRead ? after.frame.rows.size() : 0;
+  if (v.ok && ownership) { clear(); receipt.valid = true; receipt.project = (uintptr_t)project; receipt.history = (uintptr_t)history; receipt.entry = (uintptr_t)top; receipt.previous = (uintptr_t)beforeTop; receipt.part = req.partId; wcscpy_s(receipt.label, label); receipt.before = std::move(before.frame); receipt.after = std::move(after.frame); ++receiptSerial; }
   fprintf(f, "\"ok\":%s,\"submitted\":true,\"history_entries\":%d,\"history_ownership\":%s,\"effect_verified\":%s,\"verification_domain\":\"stored_native_ticks\",\"stored_ticks_exact\":%s,",
           v.ok && (ownership || joined || (takeRec && !ownership)) ? "true" : "false", ownership ? 1 : (takeRec || joined) ? 0 : -1, ownership ? "true" : "false", v.ok ? "true" : "false", v.ok && v.ticksExact ? "true" : "false");
   if (joined) fputs("\"joined_transaction\":true,\"undo_owner\":\"transaction\",", f);
   if (replacedReceipt) fprintf(f, "\"previous_receipt_replaced\":true,\"previous_receipt_entry\":\"%llx\",", replacedEntry);
   if (takeRec && !ownership) { fputs("\"recording_take\":true", f); bridge_edit::takeReplyFields(f, v.ok, afterRead && !v.ok && framesEqual(before.frame, after.frame), false, false); fputc(',', f); }
   if (!v.ok) { fputs("\"verification_error\":", f); jsonString(f, v.error ? v.error : "unknown"); fprintf(f, ",\"rolled_back\":%s,\"restored_before_state\":%s,", rolledBack ? "true" : "false", restored ? "true" : "false"); }
-  fprintf(f, "\"rows\":%zu,\"inserted\":%d,\"deleted\":%d,\"events_before\":%zu,\"events_after\":%zu,\"new_event_ids\":[", resolved.size(), v.inserted, v.deleted, before.frame.rows.size(), afterRead ? after.frame.rows.size() : (size_t)0);
+  fprintf(f, "\"rows\":%zu,\"inserted\":%d,\"deleted\":%d,\"events_before\":%zu,\"events_after\":%zu,\"new_event_ids\":[", resolved.size(), v.inserted, v.deleted, beforeCount, afterCount);
   for (size_t i = 0; i < v.newIds.size(); ++i) fprintf(f, "%s\"%llx\"", i ? "," : "", (unsigned long long)v.newIds[i]);
   fprintf(f, "],\"undo_available\":%s,\"precommit_scope\":\"targeted_event_blocks_history_top_mode0\",\"tick_mapping_witnessed\":%s,", receipt.valid && v.ok && ownership ? "true" : "false", witnessed ? "true" : "false");
   midi_part_tick::emitCalls(f, calls()); fputc(',', f); prof.emit(f); emitTail(f, true, v.ok && (ownership || joined || (takeRec && !ownership))); fputs(",\"project_touched\":true}", f); cleanup();

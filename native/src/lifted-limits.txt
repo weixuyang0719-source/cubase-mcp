@@ -79,7 +79,7 @@ project-part-repeat.inc|bytes,iid,path,selector|default note
 project-part-selection-write.inc|bytes,iid|D75 identity and profile pins fixed. Payload, per-item paths and selection sets are dynamic.
 project-selection-set-reader.inc|iid|default note
 project-selection-set.hpp|bytes|D75 constant 16-byte count role pin. Rows stored in a vector bounded by kRequestItems.
-project-track-tree.inc|bytes,name|default note
+project-track-tree.inc|block,bytes,name,wire|D101 stream flush before each byte or bounded literal, wire via sizeof, event name unchanged
 selected_list_read.inc|-|default note
 stretch-frame.inc|-|default note
 tempo-owner-context-binding-candidate.hpp|-|default note

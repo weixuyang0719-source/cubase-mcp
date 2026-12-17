@@ -45,9 +45,9 @@ from .adapters.midi_transform import TransformKind
 from .adapters.mix_coach import LoudnessProfileAlias, LoudnessTargetProfile
 from .adapters.part_ops import CrossingNotePolicy, PartEditAction
 from .adapters.tempo_ops import TempoAction, TempoCurveKind, TimeSigAction
-from .adapters.transport_ops import DirectTransportAction, ExtendedTransportAction, MarkerType
+from .adapters.transport_ops import DirectTransportAction, ExtendedTransportAction, MarkerType, StopObservationChanged
 from .adapters.wav_verify_ops import TerminalSignal
-from .core.aci_errors import enrich_error_message
+from .core.aci_errors import enrich_error_message, kontakt_result, receipt as _receipt
 from .core.mailbox import BridgeError, ModalDialogUp, NativeMailbox
 from .core.media import LocalMedia, MediaKind
 from .core.prewrite_refusals import PreWriteRefusal, tool_call_scope
@@ -375,7 +375,7 @@ class CubaseAgentServer(MCPServer):
             # The SDK wraps ToolError once. Preserve isError and a typed reason across
             # the SDK boundary, including nested calls. Never parse a window title.
             busy = exc if isinstance(exc, _ModalBusy) else exc.__cause__
-            if not isinstance(busy, _ModalBusy):
+            if not isinstance(busy, (_ModalBusy, _UnsettledWrite)):
                 raise
             return CallToolResult(is_error=True, structured_content=busy.detail,
                                   content=[TextContent(type="text", text=str(busy))])
@@ -391,7 +391,7 @@ class CubaseAgentServer(MCPServer):
         read_only = bool(getattr(annotations, "read_only_hint", None) or getattr(annotations, "readOnlyHint", None))
         if tool is None or read_only or getattr(result, "is_error", False) or self._is_hidden("cubase_batch"):
             return result  # reads and failed calls in between do not break a run of the same write
-        if name in _batch.NOT_BATCHABLE:
+        if name in _batch.NOT_BATCHABLE or _batch.failure_of(getattr(result, "structured_content", None)):
             self._repeat_run = []
             return result
         shape = (name, tuple(sorted(arguments)), arguments.get("action") if isinstance(arguments.get("action"), str) else None)
@@ -456,6 +456,7 @@ _NON_RETRIABLE_NEEDLES = (
 _TOOL_LOCK = threading.RLock()
 
 
+from . import __version__
 from . import facade as _facade  # noqa: E402
 
 
@@ -464,6 +465,44 @@ _STUDIOS: list = []  # fallback for ID resolution and history when a tool is not
 
 def _fallback_studio():
     return _STUDIOS[-1] if _STUDIOS else None
+
+
+class _UnsettledWrite(ToolError):
+    """Preserve the bridge's own outcome instead of presenting an unsafe generic retry hint."""
+
+    def __init__(self, error, earlier=()):
+        detail = {"status": "incomplete", "outcome": getattr(error, "outcome", None) or "unknown",
+                  "automatic_retry_allowed": False, "retryable": False}
+        if getattr(error, "request_id", None) is not None:
+            detail["request_id"] = str(error.request_id)
+        if getattr(error, "pending_batch", None):
+            detail["pending_batch"] = error.pending_batch
+        side_effect = getattr(error, "detail", None) if type(error).__name__ == "ProbeSideEffect" else None
+        if isinstance(side_effect, dict) and side_effect:
+            # param_display.ProbeSideEffect: the raw native evidence (restore_failures with original/current values,
+            # setter_called, instance difference) stays machine-readable next to the message.
+            detail["display_probe"] = side_effect
+            if side_effect.get("restore_failures"):
+                detail.update(written=True, restored=False)
+        # A direct plugin request is logged on publication, before the adapter can
+        # report a pre-setter refusal. Keep the actual write log intact for retry guards.
+        rid = detail.get("request_id")
+        if (earlier and not side_effect and isinstance(error, BridgeError) and error.outcome == "not_submitted"
+                and not error.pending_batch and rid and rid.isascii() and rid.isdecimal() and int(rid) > 0
+                and earlier[-1] in (f"set_plugin_parameters (request {rid})", f"set_plugin_parameter (request {rid})")
+                and earlier[-1] not in earlier[:-1]):
+            earlier = earlier[:-1]
+            detail["request_outcome"] = "not_submitted"
+            if not earlier:
+                detail.update(written=False, result_unknown=False)
+        if earlier:
+            detail["earlier_writes"] = list(earlier)
+            if detail["outcome"] == "not_submitted":
+                detail.update(outcome="unknown", request_outcome="not_submitted")
+        risk = _receipt(detail)
+        detail.update(risk.flags(), error=f"{error} {risk.advice()}")
+        self.detail = detail
+        super().__init__(detail["error"])
 
 
 class _ModalBusy(ToolError):
@@ -607,16 +646,23 @@ def _dispatch_properties(tool):
         **tool.parameters, "additionalProperties": False})).get("properties", {})
 
 
-def _call_with_fresh_project_retry(fn, writes: list, *args, **kwargs):
+def _call_with_fresh_project_retry(fn, writes: list, *args, _check_reply=None, **kwargs):
     """Deploy 33: tools reuse the remembered active project (no status + activation census per call). When Cubase
     refuses an op because that project is no longer the active one, and this call has written nothing yet, re-run the
     call once after a fresh census."""
     from .core import host as _host
+
+    def invoke():
+        answer = fn(*args, **kwargs)
+        return _check_reply(answer) if _check_reply else answer
+
     token = _host.CACHED_PROJECT_USED.set(False)
     try:
         try:
-            out = fn(*args, **kwargs)
+            out = invoke()
         except (BridgeError, ValueError) as exc:
+            if isinstance(exc, BridgeError) and (exc.outcome != "not_submitted" or exc.pending_batch):
+                raise
             if (turn := _coop.current()) and turn.write and (
                     turn.refresh or turn.refreshes or turn.unknown or getattr(exc, "outcome", None) == "unknown"
                     or (turn.project_id and _host.stale_project_error(str(exc)))):
@@ -626,14 +672,18 @@ def _call_with_fresh_project_retry(fn, writes: list, *args, **kwargs):
             if _host.CACHED_PROJECT_USED.get() and not writes and _host.stale_project_error(str(exc)):
                 _host.forget_active_project()
                 _batch_scope.note_failure()  # this call's cached reads came from the project that is no longer active
-                return fn(*args, **kwargs)
+                return invoke()
             code = _stale_snapshot_code(exc)
-            if code is None or writes:
+            if code is None or writes or getattr(exc, "no_rerun", False):
+                # no_rerun: the caller named an explicit object that is gone or replaced (a stale plugin_id / channel
+                # ID); the same arguments would only be refused again, and a write tool is not sent twice for it.
                 raise
             # DeepSeek d4: Cubase refused only because what this call read went stale (nothing written). The call
             # reads everything again on a re-run: once, with the batch cache dropped; never surfaced as a model error.
             _batch_scope.note_failure()
-            return _note_stale_retry(fn(*args, **kwargs), code)
+            return _note_stale_retry(invoke(), code)
+        if isinstance(out, dict) and _receipt(out).no_retry:
+            return out
         if (turn := _coop.current()) and turn.write and (
                 turn.refresh or turn.refreshes or turn.unknown or (isinstance(out, dict) and (
                     out.get("result_unknown") or out.get("outcome") == "unknown" or
@@ -643,13 +693,13 @@ def _call_with_fresh_project_retry(fn, writes: list, *args, **kwargs):
                 and _host.CACHED_PROJECT_USED.get() and _host.stale_project_error(str(out.get("error") or ""))):
             _host.forget_active_project()
             _batch_scope.note_failure()
-            return fn(*args, **kwargs)
+            return invoke()
         if isinstance(out, dict) and out.get("status") in ("incomplete", "refused") and not writes \
                 and not out.get("result_unknown") and not out.get("retried_after"):
             code = _stale_snapshot_code(out.get("error"))
             if code is not None:
                 _batch_scope.note_failure()
-                return _note_stale_retry(fn(*args, **kwargs), code)
+                return _note_stale_retry(invoke(), code)
         return out
     finally:
         _host.CACHED_PROJECT_USED.reset(token)
@@ -664,7 +714,7 @@ STALE_SNAPSHOT_REFUSALS = frozenset({
     "stale_session_track_id", "stale_ordinary_insert_None_session",
     "invalid_or_stale_scoped_SetFx_request", "invalid_or_stale_scoped_insert_request",
     "invalid_or_stale_scoped_Insert_power_request", "invalid_or_stale_scoped_Strip_power_request",
-    "instrument_parameter_instance_changed_refresh_slots", "insert_plugin_or_expected_bypass_changed_no_setter",
+    "insert_plugin_or_expected_bypass_changed_no_setter",
     "mixer_volume_expected_raw_or_display_changed", "mixer_field_session_changed", "mixer_volume_session_changed",
     "track_color_event_identity_changed", "time_signature_or_history_changed_during_read",
     "tempo_owner_payload_or_history_changed_before_staging", "transport_local_owner_or_state_changed",
@@ -698,15 +748,16 @@ def _translate_ids(fn, value, notes: list):
     if isinstance(value, str):
         studio = getattr(fn, "__self__", None) or _fallback_studio()
         if _facade._PLUGIN_ID_RE.fullmatch(value) and (value in _facade._PLUGIN_ID_ALIAS or (
-                _facade._PLUGIN_ID_RE.fullmatch(value)["ch"] in _facade._CHANNEL_ID_REMAP)) and studio is not None:
+                _facade._proven_remap(_facade._PLUGIN_ID_RE.fullmatch(value)["ch"]))) and studio is not None:
             new, _ = studio._refresh_plugin_id_outside(value)
             if new and new != value:
                 notes.append({"from": value, "to": new, "kind": "plugin_id"})
                 return new
             return value
         head, sep, tail = value.partition("/")
-        if head in _facade._CHANNEL_ID_REMAP:
-            new = _facade._CHANNEL_ID_REMAP[head] + sep + tail
+        proven = _facade._proven_remap(head)  # only a natively proven re-issue; a name-only entry is dropped
+        if proven:
+            new = proven + sep + tail
             notes.append({"from": value, "to": new, "kind": "channel_id"})
             return new
         return value
@@ -788,9 +839,10 @@ def _run(fn, *args, **kwargs):
             if getattr(fn, "__name__", "") in _POSITION_READS:
                 _refresh_display_resolution(fn)
             out = _call_with_fresh_project_retry(fn, writes, *args, **kwargs)
-            if isinstance(out, dict) and out.get("busy") and out.get("reason") == "modal_dialog_open":
+            unsettled = isinstance(out, dict) and _receipt(out).hold
+            if unsettled or (isinstance(out, dict) and out.get("busy") and out.get("reason") == "modal_dialog_open"):
                 _txn.handoff()
-            if owns_scope and len(tscope.entries) >= 2:
+            if owns_scope and not unsettled and len(tscope.entries) >= 2:
                 fold_owner = getattr(fn, "__self__", None) or _fallback_studio()
                 fold = fold_owner.fold_scope_history(tscope)
                 if fold is not None and isinstance(out, dict):
@@ -816,19 +868,32 @@ def _run(fn, *args, **kwargs):
                 # Blind r36c: a track's former name was resolved to the same (renamed) track.
                 out = {**out, "name_resolved": list(_facade._NAME_RESOLUTIONS)}
     except PreWriteRefusal as exc:
-        raise ToolError(str(exc)) from exc  # already says what was refused and what to do instead
+        if locals().get("writes"):
+            raise _UnsettledWrite(exc, writes) from exc
+        raise ToolError(str(exc)) from exc
     except ModalDialogUp as exc:
         # A modal classification never identifies the operator who opened it.
         # Do not send input, dismiss, inspect again, or resubmit the refused command.
         raise _ModalBusy(exc, writes) from exc
     except (BridgeError, ValueError, RuntimeError, FileNotFoundError) as exc:
+        earlier = locals().get("writes") or []
+        if earlier or (isinstance(exc, BridgeError) and (exc.outcome != "not_submitted" or exc.pending_batch)):
+            raise _UnsettledWrite(exc, earlier) from exc
+        if isinstance(exc, StopObservationChanged) and (turn := _coop.current()) and turn.takeover and not turn.unknown:
+            # Only the read-only check ran. Do not mark an unsent edit unknown
+            # or clear an already submitted write when reporting the handover.
+            handover = turn.hand_back(getattr(fn, "__name__", "edit"), turn.takeover)
+            if exc.request_id is not None:
+                handover["guard_request_id"] = str(exc.request_id)
+            return handover
         raise ToolError(enrich_error_message(str(exc))) from exc
     except ToolError:
         raise
     except Exception as exc:  # noqa: BLE001 - blind g4-b31: never let the client see a bare "Error executing tool X"
         written = len(writes) if isinstance(locals().get("writes"), list) else 0
-        tail = (NOTHING_WRITTEN_MARK if not written else
-                f"{written} Cubase write(s) of this call completed before the failure; read the state before retrying.")
+        if written:
+            raise _UnsettledWrite(exc, writes) from exc
+        tail = NOTHING_WRITTEN_MARK
         raise ToolError(f"{getattr(fn, '__name__', 'tool')} failed inside the MCP server ({type(exc).__name__}: "
                         f"{exc or 'no message'}). {tail}") from exc
     if id_notes and isinstance(out, dict):
@@ -837,15 +902,17 @@ def _run(fn, *args, **kwargs):
         out = {**out, "timing": {**timing.summary(), "wall_ms": round((time.monotonic_ns() - clock) / 1e6, 1)}}
     if holder is None and writes and isinstance(out, dict) and _recording_now(started_ns):
         out = {**out, "recording_in_progress": True}  # owner: never blocked, only noted
-    if isinstance(out, dict) and out.get("status") == "incomplete" and isinstance(out.get("error"), str):
-        raw_err = out["error"]
-        enriched = enrich_error_message(raw_err)
-        low = raw_err.casefold()
-        patch: dict[str, Any] = {}
-        if enriched != raw_err:
-            patch["error"] = enriched
-        if any(needle in low for needle in _NON_RETRIABLE_NEEDLES):
-            patch["retryable"] = False
+    if isinstance(out, dict):
+        risk = _receipt(out)
+        patch = risk.flags()
+        if out.get("status") == "incomplete" and isinstance(out.get("error"), str):
+            raw_err = out["error"]
+            if any(needle in raw_err.casefold() for needle in _NON_RETRIABLE_NEEDLES):
+                patch["retryable"] = False
+            if not risk.no_retry:
+                enriched = enrich_error_message(raw_err)
+                if enriched != raw_err:
+                    patch["error"] = enriched
         if patch:
             out = {**out, **patch}
     return out
@@ -860,6 +927,7 @@ def create_server(
     _STUDIOS.append(studio)
     server = CubaseAgentServer(
         "Cubase MCP",
+        version=__version__,
         background_only=background_only,
         profile=profile,
         instructions=_SERVER_INSTRUCTIONS,
@@ -1772,7 +1840,7 @@ def create_server(
         slot_index: Annotated[int, Field(ge=0, le=15)] | None = None,
         suppress_editor_window: bool = True,
     ) -> dict[str, Any]:
-        """Load a VST3 effect (insert slot 0..15; omit for the first empty one) or instrument by class_id or unique name, from plugins_search. Occupied slot: replaced (Cubase Undo restores it). Strip EQ/Comp/Gate: channel_strip_edit."""
+        """Load a VST3 effect (insert slot 0..15; omit for the first empty one) or instrument by class_id or unique name, from plugins_search. An occupied slot is replaced. Check MixConsole history before undo. Strip EQ/Comp/Gate: channel_strip_edit."""
         return _run(
             studio.plugin_load,
             kind,
@@ -1789,8 +1857,9 @@ def create_server(
         slot_index: Annotated[int, Field(ge=0, le=15)] | None = None,
         kind: Literal["effect", "instrument"] = "effect",
         allow_foreground_ui: bool = False,
+        expected_plugin_id: str | None = None,
     ) -> dict[str, Any]:
-        """Remove a VST3 insert effect from slot 0..15, or an Instrument Track's instrument (kind='instrument')."""
+        """Clear an insert slot or instrument. Pass expected_plugin_id from plugins_read_slots to remove only that instance in this slot."""
         return _run(
             studio.plugin_remove,
             channel,
@@ -1798,6 +1867,7 @@ def create_server(
             kind=kind,
             allow_foreground_ui=allow_foreground_ui,
             checkpoint=check_cancelled,
+            **({"expected_plugin_id": expected_plugin_id} if expected_plugin_id is not None else {}),
         )
 
     @server.tool(annotations=wr, structured_output=True)
@@ -1949,6 +2019,11 @@ def create_server(
                     output_channel=output_channel, checkpoint=check_cancelled)
 
     @server.tool(annotations=wr, structured_output=True)
+    def synth_patch(jobs: dict[str, Any] | list[dict[str, Any]]) -> dict[str, Any]:
+        """Inspect and design synth patches. Start with jobs={"action":"guide","plugin":"Nexus"} or Serum 2, Vital, Phase Plant, Spire. One job or list. Use track (name/ID/list/@selected), source (preset) or rack_from (Nexus). inspect, capabilities, params, plan, edit (new file), apply (to track), restore, snapshot, compare, export, search, preview, map, bank, arp. edits=[{"op":"set","target":"ENV 1","params":{"Release":"85ms"}}]. Use detail=brief, fields, trace or display_query. Nexus edits address osc, layer, route, arp, fx, macro and bind on a private copy. inspect fields=['routes','matrix','fx']. Use variant only to switch sounds. editor opens a native copy, editor_result captures it. audition takes MIDI, variants or against, optional sound_report. Use a fresh output path. reload_check optional."""
+        return _run(studio.synth_patch, jobs, checkpoint=check_cancelled)
+
+    @server.tool(annotations=wr, structured_output=True)
     def instrument_preset_load(
         track: str | None = None,
         preset_path: str | None = None,
@@ -1959,10 +2034,81 @@ def create_server(
         foreground: Literal["auto", "allow", "refuse"] = "auto",
         keep_browser_open: bool = False,
     ) -> dict[str, Any]:
-        """Load a sound_id from media_search or track+preset_path (.vstpreset, .vital, or library .SerumPreset/.fxp/.nki) onto track (or a new track if omitted). track+name: search the instrument's own preset browser. In cubase_batch, keep_browser_open=true reuses the parked browser for the next preset switch on the same track/plug-in. The browser closes on the final load with keep_browser_open=false or automatically when the batch ends. save_snapshot: save track's instrument sound, returns sound_id. After needs_user, let the user handle dialogs. Use finish_load on the same track, even after reconnect."""
+        """Load a sound_id from media_search or track+preset_path (.vstpreset, .vital, .SerumPreset/.fxp, or Kontakt .nki/.nksn/.nkm) onto track (or a new track if omitted). track+name resolves exact Kontakt sounds (returning ambiguous candidates on duplicates) or searches the plug-in's preset browser. In cubase_batch, keep_browser_open=true reuses the parked browser for the next preset switch on the same track/plug-in. save_snapshot saves the track's full instrument state (.vstpreset). After needs_user, let the user handle dialogs and call finish_load on the same track, even after reconnect."""
         return _run(studio.instrument_preset_load, track, preset_path, sound_id=sound_id, action=action, name=name,
                     position=position, foreground=foreground, keep_browser_open=keep_browser_open,
                     checkpoint=check_cancelled)
+
+    @server.tool(annotations=wr, structured_output=True)
+    def kontakt_rack(
+        action: Literal[
+            "inspect", "controls", "load_slot", "load_snapshot", "load_multi",
+            "map_control", "unmap_control", "set_routing",
+        ] = "inspect",
+        track: str | list[str] | None = None,
+        tracks: list[str] | None = None,
+        slot: Annotated[int, Field(ge=1)] | str = 1,
+        mode: Literal["replace_slot", "append_slot", "replace_multi", "append_multi", "single_slot"] | None = None,
+        sound_id: str | None = None,
+        preset_path: str | None = None,
+        name: str | None = None,
+        library: str | None = None,
+        midi_channel: Annotated[int, Field(ge=1, le=16)] | Literal["omni", "Omni"] | None = None,
+        output: str | None = None,
+        key_range: dict[str, int] | None = None,
+        routes: list[dict] | None = None,
+        control_name: str | None = None,
+        host_automation_id: Annotated[int, Field(ge=0)] | None = None,
+        midi_cc: Annotated[int, Field(ge=0, le=127)] | None = None,
+        query: str | None = None,
+        control_kind: Literal["all", "host", "midi_cc", "keyswitch"] = "all",
+        param_limit: Annotated[int, Field(ge=1)] = 64,
+        param_offset: Annotated[int, Field(ge=0)] = 0,
+        include_unbound: bool = False,
+        read_state: bool = False,
+        read_panel: bool = False,
+        replace_existing: bool = False,
+        record_observed: bool = False,
+        auto_load_parent: bool = False,
+        configure_track_channel: bool = False,
+    ) -> dict[str, Any]:
+        """Kontakt 8, one/many tracks or @selected. inspect/controls: read_state for live slots, read_panel for visible labels. load_slot or load_snapshot: slot=1-based ID or exact header name. append_slot adds. set_routing: slot + midi_channel/output or routes=[{slot,midi_channel,output}] in one rack edit. Multi and mapping use the same tracks."""
+        return _run(
+            studio.kontakt_rack,
+            action,
+            _check_reply=lambda value: kontakt_result(
+                value, write=action not in ("inspect", "controls"),
+                need_routing=action == "load_slot" and (
+                    midi_channel is not None or output is not None or configure_track_channel),
+                verify_routes=routes is not None or midi_channel is not None or output is not None),
+            track=track,
+            tracks=tracks,
+            slot=slot,
+            mode=mode,
+            sound_id=sound_id,
+            preset_path=preset_path,
+            name=name,
+            library=library,
+            midi_channel=midi_channel,
+            output=output,
+            key_range=key_range,
+            routes=routes,
+            control_name=control_name,
+            host_automation_id=host_automation_id,
+            midi_cc=midi_cc,
+            query=query,
+            control_kind=control_kind,
+            param_limit=param_limit,
+            param_offset=param_offset,
+            include_unbound=include_unbound,
+            read_state=read_state,
+            read_panel=read_panel,
+            replace_existing=replace_existing,
+            record_observed=record_observed,
+            auto_load_parent=auto_load_parent,
+            configure_track_channel=configure_track_channel,
+            checkpoint=check_cancelled,
+        )
 
     @server.tool(annotations=ro, structured_output=True)
     def automation_read(
@@ -2040,6 +2186,26 @@ def create_server(
             checkpoint=check_cancelled,
         )
 
+    def _write_call(name: str, args: dict[str, Any]) -> bool:
+        # Resolve actual actions after validation and references, including mixed read/write tools.
+        tool = server._tool_manager.get_tool(name)
+        if tool and getattr(tool.annotations, "read_only_hint", None):
+            return False
+        if name == "kontakt_rack":
+            # The panel explicitly opens and closes a native editor. State/controls alone are reads.
+            return (args.get("action", "inspect") not in ("inspect", "controls")
+                    or str(args.get("read_panel", False)).casefold() in ("true", "1", "y", "yes", "on", "t"))
+        if name == "track_preset":
+            return args.get("action", "search") == "load"
+        if name == "expression_map":
+            return args.get("action", "read") not in ("read", "preview", "setup_state")
+        if name == "routing_read":
+            return args.get("prepare_choices", True) is not False
+        reads = {"audio_export_render": ("mixdown_status", "mixdown_poll"), "markers_edit": ("read",),
+                 "smf_file_exchange": ("inspect",), "track_organize": ("read_palette", "read_channel_configuration"),
+                 "plugin_slot_control": ("inspect_controls", "inspect_power", "inspect_preset")}
+        return args.get("action") not in reads.get(name, ())
+
     def _nested_dispatch(ctx: Context):
         """(call, progress) for cubase_batch steps and scripts: each nested call goes through server.call_tool - same
         aliases, profile gates, argument checks and validation as a direct call - without re-taking the call gate the
@@ -2049,14 +2215,7 @@ def create_server(
         async def call(name: str, args: dict[str, Any]) -> Any:
             turn = _coop.current()
             if turn is not None:
-                tool = server._tool_manager.get_tool(name)
-                write = not (tool and getattr(tool.annotations, "read_only_hint", None))
-                if name == "audio_export_render" and args.get("action") == "mixdown_status":
-                    write = False
-                if name == "track_preset" and args.get("action", "search") != "load":
-                    write = False
-                if name == "expression_map" and args.get("action", "read") in ("read", "preview", "setup_state"):
-                    write = False
+                write = _write_call(name, args)
                 if hold := await turn.before(name, args, write):
                     return hold
             reply = await invoke(name, args)
@@ -2080,7 +2239,10 @@ def create_server(
                 _NESTED_WRITES.reset(wtoken)
             if getattr(res, "is_error", False):
                 _batch_scope.note_failure()  # resolve the project and context reads again before the next call
-                if isinstance(getattr(res, "structured_content", None), dict) and res.structured_content.get("reason") == "modal_dialog_open":
+                if isinstance(getattr(res, "structured_content", None), dict) and (
+                        res.structured_content.get("reason") == "modal_dialog_open" or _receipt(res.structured_content).hold
+                        or (res.structured_content.get("outcome") == "not_submitted"
+                            and res.structured_content.get("automatic_retry_allowed") is False)):
                     return res.structured_content
                 text = " ".join(getattr(b, "text", "") for b in (res.content or [])) or "tool error"
                 if holder and not any(holder):
@@ -2173,6 +2335,12 @@ def create_server(
                            "reason": "modal_dialog_open", "error": "Not submitted. Cubase is busy with a dialog."}
                 return [(detail, str(exc), not _coop.paused(detail))] + [
                     (dict(skipped), skipped["error"], False) for _ in calls[1:]]
+            except _UnsettledWrite as exc:
+                _batch_scope.note_failure()
+                group = {**exc.detail, "plan_result_unknown": True, "result_unknown": True, "group_size": len(calls)}
+                if turn is not None:
+                    turn.finish(*calls[0], group)
+                return [(dict(group), str(exc), True) for _ in calls]
             except ToolError as exc:
                 _batch_scope.note_failure()
                 cause = exc.__cause__
@@ -2201,16 +2369,43 @@ def create_server(
             finally:
                 _IN_BATCH.reset(token)
                 _NESTED_WRITES.reset(wtoken)
-            if got.get("fallback") is not None:
+            if not isinstance(got, dict):
+                got = {}
+            if (got.get("fallback") is not None and not got.get("results")
+                    and not _receipt(got).no_retry and not any(holder)):
                 return await one_by_one(calls)
             plan_info = got.get("plan") or {}
+            rows = got.get("results") or []
+            if not isinstance(rows, list):
+                rows = []
+            plan_error = _batch.failure_of(got)
+            # Preserve individual receipts if a grouped writer also reports an unresolved envelope.
+            # If all available rows succeeded, put the unassigned group failure on the last response.
+            target = next((i for i, row in enumerate(rows[:len(calls)]) if _batch.failure_of(row)),
+                          len(calls) - 1) if plan_error else None
             out = []
-            for (name, args), res in zip(calls, got["results"]):
+            for index, (name, args) in enumerate(calls):
+                res = rows[index] if index < len(rows) else None
+                if not isinstance(res, dict) or not isinstance(res.get("status"), str):
+                    res = {**({"raw_receipt": res} if isinstance(res, dict) else {}),
+                           **_receipt(res).flags(), **_receipt(got).flags(), "status": "incomplete", "result_unknown": True,
+                           "plan_result_unknown": True, "error": "Missing plan receipt. Do not replay this group."}
+                if index == target:
+                    envelope = {k: v for k, v in got.items() if k not in ("plan", "results")}
+                    res = {**res, **_receipt(got).flags(), "plan_failure": envelope}
+                    if not _batch.failure_of(rows[index] if index < len(rows) else None):
+                        res.update(item_status=res.get("status"),
+                                   status="partial" if got.get("status") == "partial" else "incomplete",
+                                   error=plan_error)
+                    if res.get("status") in ("not_run", "not_submitted") and _receipt(got).hold:
+                        res.update(item_status=res["status"], status="incomplete", error=plan_error)
                 status = res.get("status")
                 ran = status not in ("not_run", "not_submitted")
                 if turn is not None and ran:
                     turn.finish(name, args, res)
-                failed = None if status in ("applied", "no_change") else (res.get("error") or f"status {status}")
+                failed = _batch.failure_of(res)
+                if failed is None and status not in ("applied", "no_change"):
+                    failed = res.get("error") or f"status {status}"
                 if ran and failed is None and server.batch_step_after is not None:
                     server.batch_step_after(name, args, res)
                 out.append(({**res, "planned_set": {k: plan_info.get(k) for k in ("exchanges", "undo_entries")}}, failed, ran))
@@ -2254,7 +2449,7 @@ def create_server(
                 if getattr(studio, "_browser_contexts", None) and not turn.busy:
                     with anyio.CancelScope(shield=True):
                         await anyio.to_thread.run_sync(studio._close_cached_browsers)
-            if len(tscope.entries) >= 2:   # build 42: the whole batch as ONE Undo (its own transaction entries)
+            if not turn.busy and len(tscope.entries) >= 2:
                 fold = await anyio.to_thread.run_sync(lambda: _run(studio.fold_scope_history, tscope))
                 if fold is not None and isinstance(out, dict):
                     out = {**out, "history_fold": fold}
@@ -2272,10 +2467,24 @@ def create_server(
                 if turn.unknown:
                     out.update(result_unknown=True, note="Some writes may have taken effect. Leave the dialog to "
                                "the user. Read back the affected targets before resuming. Do not replay the batch.")
+            if turn.unknown or turn.receipt_pending or turn.review_write:
+                out.update(automatic_retry_allowed=False, retryable=False)
+                if turn.unknown:
+                    out["result_unknown"] = True
+                if turn.receipt_pending:
+                    out["receipt_pending"] = True
+                if out.get("status") in ("completed", "completed_with_handled_failures"):
+                    out["status"] = "incomplete"
+                if not turn.modal_open and "Do not replay" not in str(out.get("note") or ""):
+                    out["note"] = _receipt(out).advice()
             if summary := turn.summary():
                 if turn.busy and getattr(studio, "_browser_contexts", None):
                     summary["browser_cleanup_deferred"] = True
                 out["collaboration"] = summary
+                if turn.takeover and turn.deferred:
+                    out.update(automatic_retry_allowed=False,retryable=False)
+                if turn.unknown and turn.unknown_request:
+                    out["unresolved_request_id"]=turn.unknown_request
             return _pressure.annotate(out, before)
 
     async def _script_mode(code: str, call, progress, validate_only: bool) -> dict[str, Any]:
@@ -2294,7 +2503,7 @@ def create_server(
         planned = _planned_dispatch(call)
         host = _script.Host(
             names=(visible | aliases) - _script.NOT_SCRIPTABLE, validate=server.batch_validate, call=call,
-            is_write=is_write, guard=server.batch_step_guard, progress=script_progress,
+            is_write=is_write, is_write_call=_write_call, guard=server.batch_step_guard, progress=script_progress,
             plannable=planned[0], plan=planned[1],
         )
         try:
@@ -2335,7 +2544,7 @@ Only return/print/statuses shown. Script stops on error (try/except ToolFailed).
                 return await _batch.run(
                     steps, validate=server.batch_validate, call=call, guard=server.batch_step_guard,
                     progress=progress, validate_only=validate_only, plannable=planned[0], plan_set=planned[1],
-                    stop_on_error=stop_on_error,
+                    stop_on_error=stop_on_error, is_write_call=_write_call,
                 )
             except _batch.BatchInvalid as exc:
                 return {"status": "refused", "nothing_ran": True, "problems": list(exc.problems), "error": str(exc)}
@@ -2804,7 +3013,7 @@ Only return/print/statuses shown. Script stops on error (try/except ToolFailed).
     return server
 
 
-def main() -> None:
+def configure_instance():
     parser = argparse.ArgumentParser(description="Agent-first MCP server for autonomous Cubase 15.0.30 control.")
     parser.add_argument(
         "--mailbox",
@@ -2880,10 +3089,19 @@ def main() -> None:
         sound_roots=args.sound_root,
     )
     try:
-        create_server(
+        return create_server(
             studio,
             background_only=args.background_only,
             profile=args.profile,
-        ).run(transport="stdio")
-    finally:
+        ), studio
+    except BaseException:
         media.close()
+        raise
+
+
+def main() -> None:
+    instance, studio = configure_instance()
+    try:
+        instance.run(transport="stdio")
+    finally:
+        studio.media.close()

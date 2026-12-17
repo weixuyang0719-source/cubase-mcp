@@ -27,7 +27,7 @@ def _matches(frame, other):
     return all(frame.get(k) == other.get(k) for k in ("component_sha256", "controller_sha256"))
 
 
-def execute(session, scope, cap, before, result, command, checkpoint, inspect):
+def execute(session, scope, cap, before, result, command, checkpoint, inspect, *, preserve_dispatch=False):
     rid = cap["receipt_id"]
     original = cap.get("after") or before
     suffix = f"{scope}:receipt={rid}"
@@ -40,12 +40,20 @@ def execute(session, scope, cap, before, result, command, checkpoint, inspect):
     applied = {}
     verified = False
 
+    def blocked(exc):
+        if preserve_dispatch and isinstance(exc, ModalDialogUp):
+            result.update(busy=True, reason="modal_dialog_open", modal_request_id=str(exc.request_id),
+                          automatic_retry_allowed=False, retryable=False)
+
     def settle(op, reason):
+        if preserve_dispatch and result.get("busy"):
+            return False
         step = dict(step=reason)
         result["settlement"].append(step)
         try:
             response = session.call(op, writes=True)
         except (BridgeError, ModalDialogUp, PreWriteRefusal) as exc:
+            blocked(exc)
             step.update(error=str(exc))
             return False
         step.update(request_id=str(response.get("id")), error=response.get("error"),
@@ -59,6 +67,8 @@ def execute(session, scope, cap, before, result, command, checkpoint, inspect):
         return False
 
     def observe():
+        if preserve_dispatch and result.get("busy"):
+            return None
         try:
             with fresh_reads():
                 obs = inspect()
@@ -66,6 +76,7 @@ def execute(session, scope, cap, before, result, command, checkpoint, inspect):
                 return obs
             result["inspection_error"] = "Effect identity changed. No state comparison."
         except (BridgeError, ModalDialogUp, PreWriteRefusal) as exc:
+            blocked(exc)
             result["inspection_error"] = str(exc)
         return None
 
@@ -85,6 +96,12 @@ def execute(session, scope, cap, before, result, command, checkpoint, inspect):
                     and applied.get("result_unknown") is not True and applied.get("receipt_id") == rid)
         if not verified:
             result["error"] = applied.get("error") or "Cubase did not verify the effect preset."
+    except (PreWriteRefusal, ModalDialogUp) as exc:
+        if not preserve_dispatch:
+            raise
+        blocked(exc)
+        result.update(request_id=str(exc.request_id) if exc.request_id else None,
+                      error=str(exc), preset_submission="not_submitted")
     except BridgeError as exc:
         result.update(request_id=str(exc.request_id) if exc.request_id else None, error=str(exc),
                       result_unknown=exc.outcome == "unknown")
@@ -118,6 +135,8 @@ def execute(session, scope, cap, before, result, command, checkpoint, inspect):
             final_component_matches_file=(final["component_sha256"] == target if final and target and
                                           final.get("component_sha256") else None))
         if not result["receipt_released"]:
+            if preserve_dispatch:
+                result.update(receipt_pending=True, retryable=False)
             result.update(outcome="receipt_pending",
                           settlement_error="Unable to confirm release of this exact receipt. Inspect before retrying.")
             result.setdefault("error", result["settlement_error"])

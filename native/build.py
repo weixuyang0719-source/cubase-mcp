@@ -19,6 +19,26 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def verify_detail(rows):
+    """Check output of the native detail reader with changing synthetic data."""
+    assert [r["id"] for r in rows] == list(range(11))
+    assert [r["id"] for r in rows if r["ok"]] == [0, 1, 8, 9]
+    for r in rows:
+        assert r["read_only"] and not r["setter_called"]
+        assert ("detail" in r) == (r["id"] in (1, 8, 9))
+        if "detail" in r:
+            detail = r["detail"]
+            assert detail["event_id"] == r["event_id"] and detail["state_token"] == "sampletoken"
+            assert ("properties" in detail) == (r["id"] != 8)
+            assert ("fades" in detail) == (r["id"] != 9)
+    assert rows[2]["error"] == rows[3]["error"] == "audio_detail_frame_unavailable"
+    assert rows[4]["error"] == "target_Audio_context_or_payload_changed"
+    assert rows[5]["error"] == "active_project_or_history_changed"
+    assert rows[6]["error"] == "source_file_frame_changed"
+    assert rows[7]["error"] == "Audio_target_membership_or_identity_changed"
+    print("PASS 11 synthetic audio detail observations")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=ROOT / "build", help="Output directory")
@@ -52,7 +72,10 @@ def main():
                     raise SystemExit("Generation mismatch: " + rel)
         run([sys.executable, "-B", "check_raw_memory_gate.py"])
         common = ["cl.exe", "/nologo", "/MT", "/EHsc", "/bigobj", "/W4", "/utf-8", "/std:c++17"]
-        run(common + ["/LD", "multi_bridge.cpp", "user32.lib", "winmm.lib", "/link", "/OUT:" + DLL])
+        # Match the reviewed bridge compiler settings. Keep precise floating point,
+        # stack cookies and distinct functions even with optimization enabled.
+        run(common + ["/O2", "/Ob1", "/fp:precise", "/GS", "/LD", "multi_bridge.cpp",
+                      "user32.lib", "winmm.lib", "/link", "/OPT:NOICF", "/OUT:" + DLL])
         # Use the actual archive owner implementation in the offline fixture.
         runtime = (tree / "bridge-runtime-d30.inc").read_text(encoding="utf-8")
         anchor = "namespace d98_archive {\nstatic BridgeArchiveSlot slot;"
@@ -61,9 +84,23 @@ def main():
         start = runtime.index(anchor)
         end = runtime.index("\n}\n}\n", runtime.index("static void stop() {", start)) + 5
         (tree / "harvest.inc").write_text(runtime[start:end], encoding="utf-8")
-        for test in ("checks", "audio_copy", "phrase_tap", "archive", "bounds_page_test"):
+        # Extract the same implementations used by this bridge.
+        start = runtime.index("struct GestureBudget {")
+        end = runtime.index("static GestureBudget gestureBudget;", start)
+        (tree / "gesture.inc").write_text(runtime[start:end], encoding="utf-8")
+        reader = (tree / "audio-source-file-reader.hpp").read_text(encoding="utf-8")
+        start = reader.index("static void operation(FILE*f,const char*arg){")
+        end = reader.index("#endif", start)
+        (tree / "detail-subject.inc").write_text(reader[start:end], encoding="utf-8")
+        for test in ("checks", "audio_copy", "phrase_tap", "archive", "bounds_page_test",
+                     "volume_journal", "plugin_journal", "guard", "audio_detail"):
             run(common + [str(ROOT / "tests" / f"{test}.cpp"), "/I.", f"/Fe:{test}.exe"])
-            run([str(tree / f"{test}.exe")])
+            cmd = [str(tree / f"{test}.exe")]
+            if test == "audio_detail":
+                rows = subprocess.check_output(cmd, cwd=tree, env=env).splitlines()
+                verify_detail([json.loads(row) for row in rows])
+            else:
+                run(cmd)
         blob = (tree / DLL).read_bytes()
         if (metadata["build_id"].encode("ascii") not in blob or bytes.fromhex(HOST_SHA) not in blob
                 or blob[int.from_bytes(blob[60:64], "little") + 4:][:2] != b"\x64\x86"):

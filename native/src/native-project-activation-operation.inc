@@ -8,7 +8,14 @@ struct NativeProjectActivationRuntime{
  ~NativeProjectActivationRuntime(){while(refsCount)refs[--refsCount]->release();}
  uint32_t pid(){return GetCurrentProcessId();}bool profile(){return nativeProjectActivationWriterBinary(image);}
  NativeActivationPending pending(){return collectNativeActivationPending();}
- project_activation_candidate::Snapshot snapshot(){auto s=project_activation_candidate::acquire(image,nativeWindowContextRead);observedService=s.available?s.service:0;return s;}
+ project_activation_candidate::Snapshot snapshot(){
+  // One fresh registry read per invocation. Do not hold any page metadata
+  // between the two project checks or across a client operation.
+  project_activation_candidate::Snapshot s{};
+  auto read=[&]{NativeRegionCacheScope regions;s=project_activation_candidate::acquire(image,nativeWindowContextRead);};
+  if(!nativeGuardedWindow(read,"activation_registry_snapshot")){observedService=0;return {};}
+  observedService=s.available?s.service:0;return s;
+ }
  bool brokerAvailable(){return brokerServiceAvailable;}
  uintptr_t brokerRoot(){brokerServiceAvailable=false;using Lookup=Result(*)(void*,const unsigned char*,void**);using Current=BridgeUnknown*(*)(void*);BridgeUnknown*service=nullptr;if(!liveBroker)return 0;auto q=slot<Lookup>(liveBroker,3)(liveBroker,projectContextID,(void**)&service);if(q!=OK||!service){if(service)service->release();return 0;}void*vt=nullptr,*get=nullptr;bool typed=(uintptr_t)service==observedService&&nativePointerAt(service,0,&vt)&&(uintptr_t)vt==image+0x61e6b28&&nativePointerAt(vt,5*8,&get)&&(uintptr_t)get==image+0x3228ff0;uintptr_t identity=0;if(typed){auto root=slot<Current>(service,5)(service);void*rootVt=nullptr;if(!root||(nativePointerAt(root,0,&rootVt)&&(uintptr_t)rootVt==image+0x61d9160)){brokerServiceAvailable=true;identity=(uintptr_t)root;}}service->release();return identity;}
  bool brokerMatches(uintptr_t expectedRoot){const auto root=brokerRoot();return brokerAvailable()&&root==expectedRoot;}

@@ -12,14 +12,28 @@ static unsigned long long nativeVirtualQueryCount=0,nativeVirtualQueryTicks=0,na
 // Build 53 (session-age slowdown): 256 entries (was 64). A 2,000-row MIDI edit touches event objects spread over more
 // heap regions than 64; round-robin eviction made every row re-query (VirtualQuery ~30 us early, ~170 us late).
 constexpr unsigned kNativeRegionCacheEntries=256;
+// D103. Direct hint into the existing bounded ring, never a new source of region
+// information. Windows x64 query boundaries are page-aligned. Only reuse on the
+// exact same page inside the exact same query set, while still inside the old
+// interval and lifetime. Every insertion, reset and suspension invalidates hits.
 struct NativeRegionCache{
     unsigned depth=0;bool suspended=false;DWORD thread=0;unsigned n=0,next=0;
+    struct Hint{unsigned long long epoch=0;uintptr_t page=0;unsigned row=0;};
+    static constexpr unsigned hints=1024;
+    unsigned long long epoch=1;
+    Hint recent[hints]{};
+    Hint& cachedPage(uintptr_t page) {
+        const auto index=(page^(page>>10))&(hints-1);
+        if(index>=hints)return recent[0];
+        return recent[index];
+    }
+    void invalidateHints() noexcept { if(!++epoch){for(auto&x:recent)x=Hint{};epoch=1;} }
     struct Entry{uintptr_t base=0,end=0;ULONGLONG tick=0;MEMORY_BASIC_INFORMATION info{};}e[kNativeRegionCacheEntries];
 };
 static NativeRegionCache nativeRegionCache;
 // Build 48: one serial per OUTERMOST read stretch. NativePinMemo below is valid only inside the stretch it was filled in.
 static unsigned long long nativeReadStretchSerial=0;
-static void clearNativeRegionCache(){nativeRegionCache.n=0;nativeRegionCache.next=0;}
+static void clearNativeRegionCache(){nativeRegionCache.n=0;nativeRegionCache.next=0;nativeRegionCache.invalidateHints();}
 static void suspendNativeRegionCache(){clearNativeRegionCache();nativeRegionCache.suspended=true;}
 struct NativeRegionCacheScope{
     bool active=false;
@@ -98,12 +112,18 @@ static SIZE_T countedVirtualQuery(const void* pointer,MEMORY_BASIC_INFORMATION* 
     auto&c=nativeRegionCache;const bool usable=c.depth&&!c.suspended&&c.thread==GetCurrentThreadId();
     ULONGLONG now=0;
     if(usable){now=GetTickCount64();const uintptr_t a=reinterpret_cast<uintptr_t>(pointer);
-        // newest first: consecutive reads usually hit the region remembered last
-        for(unsigned k=0;k<c.n&&k<kNativeRegionCacheEntries;++k){const unsigned i=(c.next+kNativeRegionCacheEntries-1-k)%kNativeRegionCacheEntries;auto&x=c.e[i];if(a>=x.base&&a<x.end&&now-x.tick<100){*region=x.info;++nativeVirtualQueryHits;return sizeof(*region);}}}
+        const auto page=a>>12;
+        auto&hint=c.cachedPage(page);
+        if(hint.epoch==c.epoch&&hint.page==page&&hint.row<c.n&&hint.row<kNativeRegionCacheEntries){
+            const auto&x=c.e[hint.row];
+            if(a>=x.base&&a<x.end&&now-x.tick<100){*region=x.info;++nativeVirtualQueryHits;return sizeof(*region);}
+        }
+        // Misses retain the original newest-first precedence.
+        for(unsigned k=0;k<c.n&&k<kNativeRegionCacheEntries;++k){const unsigned i=(c.next+kNativeRegionCacheEntries-1-k)%kNativeRegionCacheEntries;auto&x=c.e[i];if(a>=x.base&&a<x.end&&now-x.tick<100){hint={c.epoch,page,i};*region=x.info;++nativeVirtualQueryHits;return sizeof(*region);}}}
     LARGE_INTEGER qa,qb;QueryPerformanceCounter(&qa);const SIZE_T r=VirtualQuery(pointer,region,sizeof(*region));QueryPerformanceCounter(&qb);
     ++nativeVirtualQueryCount;nativeVirtualQueryTicks+=(unsigned long long)(qb.QuadPart-qa.QuadPart);
     if(usable&&r==sizeof(*region)&&region->State==MEM_COMMIT&&!(region->Protect&(PAGE_GUARD|PAGE_NOACCESS))&&region->RegionSize){
-        auto&x=c.e[c.next];x.base=reinterpret_cast<uintptr_t>(region->BaseAddress);x.end=x.base+region->RegionSize;x.tick=now;x.info=*region;
+        c.invalidateHints();auto&x=c.e[c.next];x.base=reinterpret_cast<uintptr_t>(region->BaseAddress);x.end=x.base+region->RegionSize;x.tick=now;x.info=*region;
         if(x.end<=x.base)x.base=x.end=0;c.next=(c.next+1)%kNativeRegionCacheEntries;if(c.n<kNativeRegionCacheEntries)++c.n;}
     return r;
 }

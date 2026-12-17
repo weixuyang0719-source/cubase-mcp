@@ -3216,7 +3216,7 @@
   },
   {
     "name": "plugin_load",
-    "description": "Load a VST3 effect (insert slot 0..15; omit for the first empty one) or instrument by class_id or unique name, from plugins_search. Occupied slot: replaced (Cubase Undo restores it). Strip EQ/Comp/Gate: channel_strip_edit.",
+    "description": "Load a VST3 effect (insert slot 0..15; omit for the first empty one) or instrument by class_id or unique name, from plugins_search. An occupied slot is replaced. Check MixConsole history before undo. Strip EQ/Comp/Gate: channel_strip_edit.",
     "inputSchema": {
       "properties": {
         "kind": {
@@ -3258,7 +3258,7 @@
   },
   {
     "name": "plugin_remove",
-    "description": "Remove a VST3 insert effect from slot 0..15, or an Instrument Track's instrument (kind='instrument').",
+    "description": "Clear an insert slot or instrument. Pass expected_plugin_id from plugins_read_slots to remove only that instance in this slot.",
     "inputSchema": {
       "properties": {
         "channel": {
@@ -3280,6 +3280,9 @@
         "allow_foreground_ui": {
           "default": false,
           "type": "boolean"
+        },
+        "expected_plugin_id": {
+          "type": "string"
         }
       },
       "required": [
@@ -3780,8 +3783,41 @@
     }
   },
   {
+    "name": "synth_patch",
+    "description": "Inspect and design synth patches. Start with jobs={\"action\":\"guide\",\"plugin\":\"Nexus\"} or Serum 2, Vital, Phase Plant, Spire. One job or list. Use track (name/ID/list/@selected), source (preset) or rack_from (Nexus). inspect, capabilities, params, plan, edit (new file), apply (to track), restore, snapshot, compare, export, search, preview, map, bank, arp. edits=[{\"op\":\"set\",\"target\":\"ENV 1\",\"params\":{\"Release\":\"85ms\"}}]. Use detail=brief, fields, trace or display_query. Nexus edits address osc, layer, route, arp, fx, macro and bind on a private copy. inspect fields=['routes','matrix','fx']. Use variant only to switch sounds. editor opens a native copy, editor_result captures it. audition takes MIDI, variants or against, optional sound_report. Use a fresh output path. reload_check optional.",
+    "inputSchema": {
+      "properties": {
+        "jobs": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            }
+          ]
+        }
+      },
+      "required": [
+        "jobs"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "instrument_preset_load",
-    "description": "Load a sound_id from media_search or track+preset_path (.vstpreset, .vital, or library .SerumPreset/.fxp/.nki) onto track (or a new track if omitted). track+name: search the instrument's own preset browser. In cubase_batch, keep_browser_open=true reuses the parked browser for the next preset switch on the same track/plug-in. The browser closes on the final load with keep_browser_open=false or automatically when the batch ends. save_snapshot: save track's instrument sound, returns sound_id. After needs_user, let the user handle dialogs. Use finish_load on the same track, even after reconnect.",
+    "description": "Load a sound_id from media_search or track+preset_path (.vstpreset, .vital, .SerumPreset/.fxp, or Kontakt .nki/.nksn/.nkm) onto track (or a new track if omitted). track+name resolves exact Kontakt sounds (returning ambiguous candidates on duplicates) or searches the plug-in's preset browser. In cubase_batch, keep_browser_open=true reuses the parked browser for the next preset switch on the same track/plug-in. save_snapshot saves the track's full instrument state (.vstpreset). After needs_user, let the user handle dialogs and call finish_load on the same track, even after reconnect.",
     "inputSchema": {
       "properties": {
         "track": {
@@ -3820,6 +3856,183 @@
           "type": "string"
         },
         "keep_browser_open": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "kontakt_rack",
+    "description": "Kontakt 8, one/many tracks or @selected. inspect/controls: read_state for live slots, read_panel for visible labels. load_slot or load_snapshot: slot=1-based ID or exact header name. append_slot adds. set_routing: slot + midi_channel/output or routes=[{slot,midi_channel,output}] in one rack edit. Multi and mapping use the same tracks.",
+    "inputSchema": {
+      "properties": {
+        "action": {
+          "default": "inspect",
+          "enum": [
+            "inspect",
+            "controls",
+            "load_slot",
+            "load_snapshot",
+            "load_multi",
+            "map_control",
+            "unmap_control",
+            "set_routing"
+          ],
+          "type": "string"
+        },
+        "track": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ]
+        },
+        "tracks": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "slot": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": 1
+        },
+        "mode": {
+          "enum": [
+            "replace_slot",
+            "append_slot",
+            "replace_multi",
+            "append_multi",
+            "single_slot"
+          ],
+          "type": "string"
+        },
+        "sound_id": {
+          "type": "string"
+        },
+        "preset_path": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "library": {
+          "type": "string"
+        },
+        "midi_channel": {
+          "anyOf": [
+            {
+              "maximum": 16,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "enum": [
+                "omni",
+                "Omni"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "output": {
+          "type": "string"
+        },
+        "key_range": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "routes": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "control_name": {
+          "type": "string"
+        },
+        "host_automation_id": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "midi_cc": {
+          "maximum": 127,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "query": {
+          "type": "string"
+        },
+        "control_kind": {
+          "default": "all",
+          "enum": [
+            "all",
+            "host",
+            "midi_cc",
+            "keyswitch"
+          ],
+          "type": "string"
+        },
+        "param_limit": {
+          "default": 64,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "param_offset": {
+          "default": 0,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "include_unbound": {
+          "default": false,
+          "type": "boolean"
+        },
+        "read_state": {
+          "default": false,
+          "type": "boolean"
+        },
+        "read_panel": {
+          "default": false,
+          "type": "boolean"
+        },
+        "replace_existing": {
+          "default": false,
+          "type": "boolean"
+        },
+        "record_observed": {
+          "default": false,
+          "type": "boolean"
+        },
+        "auto_load_parent": {
+          "default": false,
+          "type": "boolean"
+        },
+        "configure_track_channel": {
           "default": false,
           "type": "boolean"
         }

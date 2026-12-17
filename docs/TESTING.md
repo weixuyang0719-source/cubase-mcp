@@ -10,7 +10,7 @@
 python -B -m unittest discover -s tests -v
 ```
 
-当前共 136 项。工具清单测试在进程内注册 `core`、`full`，用模拟对象检查枚举时没有调用宿主。其余测试使用构造的音符、拍号、路由菜单和 MediaBay 返回值。无需启动 Cubase、连接桥接邮箱或准备插件。通过这些用例只能说明 Python 层行为符合预期。
+主套件共 234 项。工具清单测试在进程内注册 `core`、`full`，用模拟对象检查枚举时没有调用宿主。其余测试使用构造的音符、拍号、路由菜单和 MediaBay 返回值。无需启动 Cubase、连接桥接邮箱或准备插件。通过这些用例只能说明 Python 层行为符合预期。
 
 | 文件 | 重点 |
 | --- | --- |
@@ -21,8 +21,14 @@ python -B -m unittest discover -s tests -v
 | `test_d92_audio_batch.py` | 大编排读回、文件导入、批量复制、跨工程及提交结果不明 |
 | `test_d93_channels.py` | 按通道导出、通道去重、真实选区语义、任务中断和用户改动 |
 | `test_d94_interaction.py` | 轨道身份歧义、参数改名、跨页一致性与自动化读回 |
+| `test_arrangement_detail.py`、`test_instrument_slots.py` | 1,200 个音频事件与 129 个 MIDI 块，槽位开关、批量及分页 |
+| `test_manual_capture.py`、`test_transport_handover.py` | 用户菜单、手动定位和部分完成 |
+| `test_preview_contracts.py`、`test_synth_preview.py` | 预期实例、最小环境、预设局部编辑和辅助程序 |
+| `test_kontakt_d129.py`、`test_joint130.py` | 合成的机架与乐器文件、槽位、控制及路由 |
 
-优先按[响应速度与多通道导出](INTERACTION.md)做大小工程对照。
+另有 37 项可选监听测试。运行 `python -B -m unittest discover -s extensions/codex-listen/tests -v`。合成信号和模拟邮箱足以运行这些测试，无需装载监听插件。
+
+本轮请先按[1.3.0 试测清单](UPGRADE-1.3.md)检查换实例、乐器列表与两个新工具，再按[响应速度与多通道导出](INTERACTION.md)做大小工程对照。
 
 ## 实机测试前
 

@@ -372,7 +372,11 @@ class GuardTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 h,m,clips=self.invoke(mode)
                 self.assertEqual(m["status"],"incomplete")
-                self.assertFalse(clips)
+                # A cursor takeover *after* a verified pass must not lose the pass.
+                expected = [0] if mode == "take_at_restore" else []
+                self.assertEqual(m["delivered_indexes"],expected)
+                self.assertEqual([x["index"] for x,_ in clips],expected)
+                self.assertFalse(m["restored"])
                 self.assertEqual(h.state["position_seconds"],where)
                 self.assertNotIn("restore",h.writes)
                 if mode=="take_at_locate":self.assertFalse(h.writes)

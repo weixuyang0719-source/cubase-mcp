@@ -541,9 +541,10 @@ def snapshot(s,seconds,bars,loop,max_age,after,whole_after=False,*,start_ppq=Non
             if state not in ("playing","stopped"):return error("capture_unavailable")
             age=max(age,(latest.offset+latest.n-stop)/sr,(now()-rec[-1].stamp)/freq.value+(final.offset+final.n-stop)/sr)
             if max_age is not None and age>max_age:return error("stale_selection",age_s=round(age,3))
+        prior=None
         for b in (() if ranged else rec):
-            if not chunks or relation(prior,b,sr)=="wrap":
-                if chunks:chunks[-1]["to"]=position(prior,prior.n,sr)
+            if prior is None or relation(prior,b,sr)=="wrap":
+                if prior is not None:chunks[-1]["to"]=position(prior,prior.n,sr)
                 chunks.append({"from":position(b,max(0,target-b.offset),sr)})
             prior=b
             if b is rec[-1]:chunks[-1]["to"]=position(b,min(stop-b.offset,b.n),sr)

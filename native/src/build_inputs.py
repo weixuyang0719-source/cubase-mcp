@@ -8,7 +8,7 @@ LOCAL_INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"\n]+)"', re.M)
 def input_paths(root, components):
     root = Path(root).resolve()
     pending = [root / name for name in ['prepare_multi_bridge.py', 'build_inputs.py',
-               'crud_bridge.cpp', 'crud_bridge.inc', 'pending_reply.h', 'build_crud_bridge.cmd', 'bridge-host-ref-gate.hpp', *components]]
+               'crud_bridge.cpp', 'crud_bridge.inc', 'pending_reply.h', 'build_crud_bridge.cmd', 'plugin-load-preparation.inc', 'bridge-host-ref-gate.hpp', *components]]
     seen = set()
     while pending:
         path = pending.pop().resolve()

@@ -33,3 +33,9 @@ cmake --build build --config Release --target validator CubaseListen ListenHost
 ~~~
 
 也可使用一组 ranges，或成对的 start_ppq 和 end_ppq。音频按工程位置取回，预滚不会放进目标乐句。请检查 status、restored 和诊断信息。遇到中断、切换工程或用户接管时，先检查实际播放状态。结束后关闭监听并移除测试插入。只需要读已录到的历史时用 get。
+
+## 1.3.0 试听对照
+
+同一范围先用 `pin="A", delivery="pin"`，第二次用 `pin="B", delivery="pair", match_loudness=true`。等响处理只衰减试听副本，原始音频和推子保留。静音、过短或无法匹配时查看 `loudness_matched` 和相应诊断。
+
+多区间请求若在后续区间失败，已核实的录音仍可能随 `incomplete` 交付。按 `delivered_indexes` 确认实际交付的片段，另看 `restored` 和 `playback_may_be_active`。收到音频不能证明走带已恢复，请先查现场再决定下一步。

@@ -752,7 +752,9 @@ class _PluginScope:
         return f"{self.binding_wire}:load_receipt=0:{self.project.wire}"
 
     def verify_instance(self, session: MailboxSession) -> None:
-        _, context = _parameter_page(session, self.project, self.channel, self.slot, 0, 1, section=self.section)
+        from .batch_scope import fresh_reads
+        with fresh_reads():
+            _, context = _parameter_page(session, self.project, self.channel, self.slot, 0, 1, section=self.section)
         if context["node_identity_token"] != self.node or context["controller_identity_token"] != self.controller:
             raise BridgeError("The plugin instance changed. Refresh plugins_read_slots.")
 
@@ -861,10 +863,10 @@ def _lane_codec(reply: dict, project: object) -> tuple[bool, PluginCodec]:
 
 
 def _read_plugin_lane(session: MailboxSession, scope: _PluginScope) -> _PluginLane:
-    from .batch_scope import prefetch
-    prefetch(session, f"{_PLUGIN_READ}:{scope.wire}")  # build 52: the lane read rides with the instance check
-    scope.verify_instance(session)
-    reply = session.call(f"{_PLUGIN_READ}:{scope.wire}")
+    from .batch_scope import fresh_reads
+    with fresh_reads():
+        scope.verify_instance(session)
+        reply = session.call(f"{_PLUGIN_READ}:{scope.wire}")
     ref, descriptor, frame = (reply.get(key) for key in ("lane_generic", "descriptor_canonical", "expected_frame"))
     domain_ok, codec = _lane_codec(reply, scope.project)
     points = _plugin_rows(reply.get("points"), codec)
@@ -880,14 +882,19 @@ def _read_plugin_lane(session: MailboxSession, scope: _PluginScope) -> _PluginLa
         raise BridgeError(f"Cubase could not verify an existing continuous plugin automation lane{detail}.",
                           request_id=reply.get("id"))
     owner, collection = None, None
+    inline_verified = (reply.get("node_identity") == scope.node
+                       and reply.get("controller_identity") == scope.controller)
+    if (reply.get("node_identity") is not None or reply.get("controller_identity") is not None) and not inline_verified:
+        raise BridgeError("The plugin instance changed. Refresh plugins_read_slots.", request_id=reply.get("id"))
     if scope.project.supports(_PLUGIN_CURVE):
         owner, collection = (reply.get(key) for key in ("owner_identity", "collection_identity"))
         if (not all(_token(value) for value in (owner, collection))
-                or reply.get("node_identity") != scope.node or reply.get("controller_identity") != scope.controller
+                or not inline_verified
                 or type(reply.get("parameter_id")) is not int or reply["parameter_id"] != scope.parameter_id):
             raise BridgeError("Cubase could not join the plugin automation lane to its exact plugin and collection.",
                               request_id=reply.get("id"))
-    scope.verify_instance(session)
+    if not inline_verified:
+        scope.verify_instance(session)
     return _PluginLane(scope, ref, descriptor, frame, points, owner, collection, codec)
 
 
@@ -996,7 +1003,7 @@ def read_plugin_automation_rows(session: MailboxSession, project: Project, plugi
     return automated
 
 
-def read_plugin_automation_lanes(session: MailboxSession, project: Project, plugin_id: str) -> PluginAutomationInventory:
+def read_plugin_automation_lanes(session: MailboxSession, project: Project, plugin_id: str, *, checkpoint=None) -> PluginAutomationInventory:
     """Every published parameter of one Insert/Instrument plugin that already has an automation lane (read only).
 
     Bridge op `inspect_plugin_automation_lanes` (deploy 18) pages the SDK parameters and looks each one's lane up in
@@ -1007,6 +1014,8 @@ def read_plugin_automation_lanes(session: MailboxSession, project: Project, plug
     request_ids: list[str] = []
     unknown, offset, count = 0, 0, None
     while True:
+        if checkpoint:
+            checkpoint()
         reply = session.call(f"{_PLUGIN_INVENTORY}:{project.wire}:track_id={native}:section={section}:slot={slot}:"
                              f"offset={offset}:limit={_INVENTORY_PAGE}")
         request_ids.append(str(reply.get("id")))
@@ -1087,16 +1096,35 @@ def ensure_plugin_automation_lane(session: MailboxSession, project: Project, plu
                                   checkpoint: Callable[[], None] | None = None) -> EnsurePluginAutomationLaneResult:
     """Ensure the native data lane of a continuous parameter on the exact loaded Insert or Instrument plugin."""
     scope = _plugin_scope(project, plugin_id, parameter_id)
-    scope.verify_instance(session)
+    # D151 (core/target_guard.py): a bridge that advertises plugin_target_identity_v1 compares the node/controller of
+    # this plugin_id with the instance it acquires in the same dispatch that creates the lane, so the separate
+    # identity read before the write (and the window after it) is not needed. Older bridge: that read stays.
+    from . import target_guard
+    guard = target_guard.node_controller_prefix(project, scope.node, scope.controller)
+    if guard is None:
+        scope.verify_instance(session)
     result: EnsurePluginAutomationLaneResult = {
         "plugin_id": plugin_id, "parameter_id": parameter_id, "status": "incomplete", "outcome": "unknown",
         "lane_id": None, "revision": None, "editable": None, "point_count": None, "request_id": None,
         "creation_observation_id": None, "error": None,
     }
-    command = f"{_ENSURE_PLUGIN_LANE}:{project.wire}:create_if_missing=1:{scope.binding_wire}"
+    binding = scope.binding_wire if guard is None else f"{guard}:{scope.binding_wire}"
+    command = f"{_ENSURE_PLUGIN_LANE}:{project.wire}:create_if_missing=1:{binding}"
     try:
-        reply = session.call(command, writes=True, checkpoint=checkpoint)
+        try:
+            reply = session.call(command, writes=True, checkpoint=checkpoint)
+        except ValueError as refused:  # the mailbox words a first-write refusal as PreWriteRefusal
+            code = target_guard.refusal_code(refused) if guard is not None else None
+            if code is None:
+                raise
+            raise target_guard.refusal_error(code, getattr(refused, "reply", None),
+                                             request_id=getattr(refused, "request_id", None)) from refused
+        if guard is not None and reply.get("create_called") is not True:
+            # Refused before any create: the same error the identity read raised (nothing was created anywhere).
+            target_guard.raise_if_refused(reply)
     except (BridgeError, OSError) as error:
+        if getattr(error, "target_changed", False):
+            raise
         if isinstance(error, BridgeError):
             result["request_id"] = str(error.request_id) if error.request_id is not None else None
             if error.outcome == "not_submitted":
@@ -1934,4 +1962,3 @@ def add_plugin_automation_points(session: MailboxSession, project: Project, plug
                 return result
             lane = current
     return result
-

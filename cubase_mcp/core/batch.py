@@ -29,6 +29,7 @@ from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict
+from .aci_errors import Receipt, receipt
 from .cooperation import paused, unresolved
 
 MAX_STEPS = 512  # pass 2 (owner): not a safety limit; was 64
@@ -43,6 +44,7 @@ NOT_BATCHABLE = frozenset({"cubase_batch", "cubase_launch", "cubase_ui", "cubase
 FAIL_STATUSES = frozenset({
     "incomplete", "refused", "unconfirmed", "unknown", "failed", "blocked_by_dialog", "timeout", "not_loadable", "not_loaded",
     "unavailable_on_bridge", "not_submitted", "not_found", "exited_early", "not_applied", "not_run",
+    "partial", "needs_user", "applied_pending", "restored_pending", "receipt_pending",
 })
 
 ALWAYS_KEEP = ("status", "fact", "outcome", "error", "warning", "warnings", "retryable", "clamped", "user_message",
@@ -142,8 +144,14 @@ def failure_of(result: Any) -> str | None:
     detail = ""
     if "export_diagnosis" in result and result.get("hint"):
         detail = f" {result['hint']}"
-    if isinstance(status, str) and status in FAIL_STATUSES:
-        err = result.get("error") or (result.get("failure") if detail else None)
+    if isinstance(issue := result.get("kontakt_failure"), dict):
+        address = ", ".join(f"{k}={issue[k]}" for k in ("track", "slot") if k in issue)
+        why = issue.get("reason") or result.get("error")
+        location = f" ({address})" if address else ""
+        return f"Kontakt {issue.get('path')}{location}: {issue.get('status')}" + (f". {why}" if why else "")
+    risk = receipt(result)
+    if (isinstance(status, str) and status in FAIL_STATUSES) or risk.hold or risk.partial:
+        err = result.get("error") or result.get("needs_user") or (result.get("failure") if detail else None)
         return f"status={status}" + (f": {err}" if isinstance(err, str) and err else "") + detail
     if result.get("ok") is False:
         return str(result.get("error") or "ok=false") + detail
@@ -285,8 +293,7 @@ def _plannable_run(steps: list[BatchStep], start: int, validate: Validate, guard
 
 def plan_unknown(result):
     # The native audio planner can still return individual receipts around a failed transaction.
-    return isinstance(result, dict) and (result.get("plan_result_unknown") is True
-                                         or result.get("outcome") == "unknown")
+    return receipt(result).unknown
 
 
 def plan_not_submitted(result):
@@ -305,6 +312,47 @@ async def dispatch_plan(plan_set, calls):
                  message, True) for _ in calls]
 
 
+def continuation(report, project_id=None):
+    """A map of original indices only. Never carry a callable or stale resolved values."""
+    done, check, unsent = [], [], []
+    for entry in report:
+        index = entry["step"]
+        if entry["status"]=="ok":
+            done.append(index)
+            continue
+        if entry["status"]=="skipped":
+            unsent.append({"step":index,"reason":"skipped"})
+            continue
+        items=entry.get("items") or [entry]
+        each="items" in entry
+        completed=0
+        for j,item in enumerate(items):
+            if item.get("status")=="ok":
+                completed+=1
+                continue
+            body=item.get("result")
+            if not isinstance(body,dict):
+                body={}
+            risk=receipt(body)
+            row={"step":index}
+            if each:row["item"]=j
+            for k in ("request_id","receipt_id","retain_request_id","job_id"):
+                if body.get(k) is not None:row[k]=str(body[k])
+            if not risk.hold and (paused(body) or plan_not_submitted(body) or body.get('outcome')=='not_submitted'):
+                unsent.append(dict(row,reason="not_submitted"))
+            else:
+                check.append(dict(row,reason="unknown" if risk.unknown else "pending" if risk.pending else "failed"))
+        if completed:
+            done.append({"step":index,"items":[j for j,x in enumerate(items) if x.get("status")=="ok"]})
+        if each:
+            tail=entry.get("not_run",0)-int(items[-1].get("status")=="deferred" or plan_not_submitted(items[-1].get("result")))
+            if tail>0:
+                unsent.append(dict(step=index,first_item=len(items),count=tail,reason="unexpanded_tail"))
+    out=dict(completed=done,inspect=check,not_sent=unsent,automatic_replay=False)
+    if project_id:out["project_id"]=project_id
+    return out
+
+
 async def run(
     steps: list[BatchStep],
     *,
@@ -316,6 +364,7 @@ async def run(
     plannable: Callable[[str, dict[str, Any]], bool] | None = None,
     plan_set: Callable[[list[tuple[str, dict[str, Any]]]], Awaitable[list[tuple[Any, str | None, bool]]]] | None = None,
     stop_on_error: bool = False,
+    is_write_call: Callable[[str, dict[str, Any]], bool] | None = None,
 ) -> dict[str, Any]:
     """Blind d6 (B6): after a failed step, the steps that do not use its result (no ${ref} to it or to a step skipped
     because of it) still run - the batch's independent calls are what the model asked for, and re-sending them cost a
@@ -334,7 +383,7 @@ async def run(
     calls_run = calls_ok = 0
     pre: dict[tuple[int, int], int] = {}  # positions in the last set sent ahead
     outcomes = []
-    unknown = False
+    risk = Receipt()
     for i, (step, info) in enumerate(zip(steps, planned)):
         entry: dict[str, Any] = {"step": i, "id": info["id"], "tool": info["tool"]}
         report.append(entry)
@@ -394,15 +443,18 @@ async def run(
                 # does not use that result (else it was skipped above), so it is sent on its own now
                 prior = outcomes[pre[i, j]] if (i, j) in pre else None
                 if (prior is not None and not prior[2] and failed is not None and not stop_on_error
-                        and not paused(prior[0]) and not plan_not_submitted(prior[0])):
+                        and not paused(prior[0]) and not plan_not_submitted(prior[0])
+                        and not receipt(prior[0]).no_retry and not risk.hold):
                     prior = None
                 if prior is not None:
                     result, why_pre, ran = prior
-                    unknown |= plan_unknown(result)
                     if not ran:
                         calls_run -= 1
                     if why_pre is not None and failure_of(result) is None:
-                        raise StepFailed(why_pre or "Planned call failed")
+                        if isinstance(result, dict):
+                            result = {**result, "status": "incomplete", "error": why_pre or "Planned call failed"}
+                        else:
+                            raise StepFailed(why_pre or "Planned call failed")
                 else:
                     name, checked = validate(step.tool, args, False)
                     if guard is not None:
@@ -416,6 +468,8 @@ async def run(
             else:
                 why = failure_of(result)
                 if why:
+                    if is_write_call is None or is_write_call(info["tool"], args):
+                        risk.include(receipt(result))
                     item.update(status="deferred" if paused(result) else "failed", error=why, result=result)
                     step_failed = why
                 else:
@@ -464,11 +518,9 @@ async def run(
             error=f"step {failed['step']} ({failed['tool']}) failed: {failed['error']}",
             failed_step=failed["step"],
             skipped_steps=skipped,
-            note=("Stopped at the first failure (stop_on_error). Steps before it stay applied (no rollback); their results "
-                  "above carry the request/retain IDs. Fix the failed step and send only it and the skipped steps."
+            note=("Completed steps remain applied. Check the failure and any skipped steps before continuing."
                   if stop_on_error else
-                  "Steps that did not use a failed step's result still ran; steps that did were skipped. Nothing is "
-                  "rolled back. Fix the failed step(s) and send only them and the skipped steps."),
+                  "Independent steps could run. Keep completed changes and check every failed or skipped step."),
         )
         out["failed_steps"] = [f["step"] for f in failures]
         deferred = [e["step"] for e in report if e.get("status") == "deferred"]
@@ -476,9 +528,11 @@ async def run(
             out["deferred_steps"] = deferred
             out["note"] = ("Deferred calls were not sent. Prior writes stay. For each list resume at resume_at "
                            "(zero based), after checking the affected targets. Do not repeat completed items.")
-        if unknown:
-            out.update(result_unknown=True, note="Some planned writes may have completed. Read back every uncertain "
-                       "target. Do not replay this group.")
+        from .cooperation import current
+        turn = current()
+        out["continuation"] = continuation(report, turn.project_id if turn else None)
+        if risk.no_retry:
+            out.update(risk.flags(), note=risk.advice())
         if len(failures) > 1:
             out["errors"] = [f"step {f['step']} ({f['tool']}): {f['error']}"[:400] for f in failures]
     return out

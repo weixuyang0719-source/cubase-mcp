@@ -46,6 +46,7 @@ class BrowserContext:
     opened_at: float
     window_handle: str | None = None
     existing_menus: frozenset[str] | None = None
+    plugin_id: str | None = None
 
 
 def close_browser_context(session: MailboxSession, project: Project, ctx: BrowserContext) -> bool:
@@ -244,6 +245,16 @@ def _confirm_browser_closed(closed: dict, pid: int, editor: str | None,
     return False, False
 
 
+def _ui_evidence(out, stage, reply):
+    row = {key: reply[key] for key in ("foreground_changed","foreground_restored","cursor_restored",
+           "active_window_restored") if type(reply.get(key)) is bool}
+    if reply.get("id") is not None:
+        row["request_id"]=str(reply["id"])
+    out.setdefault("ui_evidence", {})[stage]=row
+    if row.get("foreground_changed"):
+        out["took_foreground"]=True
+
+
 def load_by_browser(
     session: MailboxSession,
     project: Project,
@@ -261,6 +272,7 @@ def load_by_browser(
     capture_window: Callable[[str], bytes] | None = None,
     reuse_context: BrowserContext | None = None,
     keep_open: bool = False,
+    plugin_id: str | None = None,
 ) -> dict:
     """Type `query` into the plug-in's browser and load the first result. Never sends Enter."""
     t_total0 = time.monotonic()
@@ -285,6 +297,11 @@ def load_by_browser(
         and reuse_context.project_id == project.id
         and reuse_context.track_ref == track_ref
         and reuse_context.cid.upper() == cid.upper()
+        # Review 2026-12-17: a parked browser is reused only for a KNOWN instance - a non-empty plugin_id read for
+        # this load that equals the one the browser was opened on. When the identity could not be read (parameter
+        # page unavailable) two different instances would both key as "unknown": that load runs one-shot instead
+        # (opens its own editor, closes it), at no extra request for the normal path.
+        and bool(plugin_id) and reuse_context.plugin_id == plugin_id
         and bool(profile.get("reuse_steps"))
     )
     editor = reuse_context.editor_receipt if can_reuse else None
@@ -318,6 +335,7 @@ def load_by_browser(
         if cubase_pid and profile.get("dismiss_category_menu"):
             existing_menus = _menu_handles(external_census(cubase_pid))
         opened = session.call(_open_wire(project, native_track, track_ref, cid), writes=True, checkpoint=checkpoint)
+        _ui_evidence(out, "open", opened)
         out["open_request_id"] = str(opened.get("id"))
         out["editor_parked_offscreen"] = opened.get("parked_offscreen")
         editor = opened.get("editor_receipt")
@@ -342,6 +360,7 @@ def load_by_browser(
             if editor:
                 try:
                     closed_err = session.call(_close_wire(project, native_track, track_ref, cid, int(editor)), writes=True)
+                    _ui_evidence(out,"close_after_error",closed_err)
                     out["editor_closed"] = closed_err.get("ok") is True and (closed_err.get("after") or {}).get("editor_open") is not True
                 except BridgeError:
                     out["editor_closed"] = False
@@ -386,7 +405,8 @@ def load_by_browser(
         res = _wait_sequence(session, int(seq), timeout_s, checkpoint, poll_s=0.15)
         out["input"] = {k: res.get(k) for k in ("state", "abort_reason", "foreground_changed", "foreground_restored",
                                                 "cursor_restored", "active_window_restored", "elapsed_ms") if k in res}
-        out["took_foreground"] = bool(res.get("foreground_changed")) or method == "input"
+        _ui_evidence(out,"input",res)
+        out["took_foreground"] = bool(out.get("took_foreground")) or method == "input"
         if receipt:
             before_sha = cap.get("original_component_sha256")
             ins = session.call(_state_wire("inspect", project, track_ref, receipt=receipt))
@@ -418,11 +438,12 @@ def load_by_browser(
         if out.get("file_activity_started"):
             seen = session.call("observe_plugin_file_activity:action=read")
             out["files_opened"] = opened_files(seen, profile.get("file_exts") or [])
-        if keep_open and out.get("state_changed") is True and bool(profile.get("reuse_steps")) and not res_aborted(out) and not out.get("error"):
+        if (keep_open and bool(plugin_id) and out.get("state_changed") is True and bool(profile.get("reuse_steps"))
+                and not res_aborted(out) and not out.get("error")):
             keep_ctx = BrowserContext(
                 project_id=project.id, native_track=native_track, track_ref=track_ref, cid=cid.upper(),
                 editor_receipt=int(editor), client_size=(int(size[0]), int(size[1])), opened_at=time.monotonic(),
-                window_handle=window_handle, existing_menus=existing_menus,
+                window_handle=window_handle, existing_menus=existing_menus, plugin_id=plugin_id,
             )
     finally:
         if keep_ctx is not None:
@@ -434,6 +455,7 @@ def load_by_browser(
             if closed.get("ok") is not True and "sequence" in str(closed.get("error") or ""):
                 time.sleep(2.0)  # an input sequence still running blocks the close; it ends within its own wait steps
                 closed = session.call(_close_wire(project, native_track, track_ref, cid, int(editor)), writes=True)
+            _ui_evidence(out,"close",closed)
             out["editor_closed"], dismissed = _confirm_browser_closed(closed, cubase_pid or 0, window_handle, existing_menus)
             if dismissed:
                 out["category_menu_dismissed"] = True
@@ -475,6 +497,10 @@ def load_by_browser(
         # Deploy 31: Nexus keeps its browser search in its state, so a state change alone is no proof; the preset
         # name field of a freshly opened editor is (a parked editor's later frames can be stale).
         shown = _name_on_screen(session, project, native_track, track_ref, cid, region, capture_window, run)
+        for phase, values in shown.pop("ui_evidence",{}).items():
+            _ui_evidence(out,phase,values)
+            if "request_id" in values:
+                out["ui_evidence"][phase]["request_id"]=values["request_id"]
         out["name_on_screen"] = shown
         if shown.get("text") is not None:
             named = shown["matches"] = _compact(text) in _compact(shown["text"])
@@ -529,6 +555,7 @@ def _name_on_screen(session: MailboxSession, project: Project, native_track: str
     from .win_ocr import ocr_image
     shown: dict = {"text": None}
     opened = session.call(_open_wire(project, native_track, track_ref, cid), writes=True)
+    _ui_evidence(shown,"ocr_open",opened)
     editor, handle = opened.get("editor_receipt"), (opened.get("window") or {}).get("handle")
     if opened.get("ok") is not True or not editor:
         shown["error"] = f"editor did not reopen ({opened.get('error')})"
@@ -545,6 +572,7 @@ def _name_on_screen(session: MailboxSession, project: Project, native_track: str
         shown["error"] = str(exc)
     finally:
         closed = session.call(_close_wire(project, native_track, track_ref, cid, int(editor)), writes=True)
+        _ui_evidence(shown,"ocr_close",closed)
         shown["editor_closed"] = closed.get("ok") is True
     return shown
 

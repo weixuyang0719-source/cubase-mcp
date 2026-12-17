@@ -81,7 +81,7 @@ template<class Consume>static bool readCreationMidiParts(BridgeUnknown*p,const u
   });
  return complete&&next==parts.size();
 }
- static bool captureState(BridgeUnknown*p,uintptr_t b,Snapshot&o,const std::vector<uintptr_t>*directRowTargets,bool selectionOnly=false,bool partCreation=false,bool removalRead=false)try{const bool windowed=partCreation||removalRead;o=Snapshot{};const char*err=nullptr;o.history=checkedProjectHistory(p,&err);using E=void*(*)(void*);using Flag=bool(*)(void*);if(!o.history||!partLengthHistoryTransitionBinary(o.history)||bridge_edit::historyBusy(slot<Flag>(o.history,14)(o.history))){o.error="clean_supported_history_required";return false;}o.undo=bridge_edit::top<E>(o.history);o.redo=bridge_edit::redo<E>(o.history);auto readTree=[&]{o.tree=project_track_tree::capture(p,true);return true;};
+ static bool captureState(BridgeUnknown*p,uintptr_t b,Snapshot&o,const std::vector<uintptr_t>*directRowTargets,bool selectionOnly=false,bool partCreation=false,bool removalRead=false,bool midiBoundary=false)try{const bool windowed=partCreation||removalRead;o=Snapshot{};const char*err=nullptr;o.history=checkedProjectHistory(p,&err);using E=void*(*)(void*);using Flag=bool(*)(void*);if(!o.history||!partLengthHistoryTransitionBinary(o.history)||bridge_edit::historyBusy(slot<Flag>(o.history,14)(o.history))){o.error="clean_supported_history_required";return false;}o.undo=bridge_edit::top<E>(o.history);o.redo=bridge_edit::redo<E>(o.history);auto readTree=[&]{o.tree=project_track_tree::capture(p,true);return true;};
  if(!partReadWindow(windowed,o,readTree,removalRead?"track_removal_formal_tree_read_fault":"part_create_formal_tree_read_fault"))return false;
  if(!o.tree.complete){o.error=o.tree.error?o.tree.error:"complete_formal_tree_unavailable";return false;}for(auto&n:o.tree.nodes){auto why=trackScopeError(n);if(why){o.error=why;return false;}}
  if(!track_folder_associated::capture(o.tree,b,o.associated,o.error,selectionOnly))return false;
@@ -92,7 +92,7 @@ template<class Consume>static bool readCreationMidiParts(BridgeUnknown*p,const u
  auto readData=[&]{for(auto&part:o.tree.nodes){if(!midiPartConcreteRole((BridgeUnknown*)part.id,(const unsigned char*)b))continue;if(!part.type.verified||strcmp(part.type.type->kind,"midi_part")){o.error="formal_MIDI_Part_type_unqualified";return false;}uintptr_t data=0;if(!dynamicProtectionDataIdentity(part.id,(const unsigned char*)b,data)){o.error="complete_native_MIDI_CCshape_frame_unavailable";return false;}partData.push_back({part.id,data});}return true;};
  if(!partReadWindow(windowed,o,readData,removalRead?"track_removal_formal_data_read_fault":"part_create_formal_data_read_fault"))return false;
  bool needsAudioGraph=false;for(auto&n:o.tree.nodes)if(n.track&&n.type.verified&&(!strcmp(n.type.type->kind,"native_instrument_track_event")||!strcmp(n.type.type->kind,"native_audio_track_event_UI_subtype_unassessed")))needsAudioGraph=true;
- if(needsAudioGraph){o.audioGraph=std::make_unique<audio_event_geometry::Graph>();if(!audio_event_geometry::captureGraph(p,(const unsigned char*)b,*o.audioGraph)){o.error=o.audioGraph->error?o.audioGraph->error:"complete_existing_MIDI_Audio_graph_required";return false;}if(o.audioGraph->midi.size()!=partData.size()){o.error="formal_tree_and_AudioGraph_Part_inventory_changed";return false;}}
+ if(needsAudioGraph){o.audioGraph=std::make_unique<audio_event_geometry::Graph>();if(!audio_event_geometry::captureGraph(p,(const unsigned char*)b,*o.audioGraph,{},midiBoundary)){o.error=o.audioGraph->error?o.audioGraph->error:"complete_existing_MIDI_Audio_graph_required";return false;}if(o.audioGraph->midi.size()!=partData.size()){o.error="formal_tree_and_AudioGraph_Part_inventory_changed";return false;}}
  // D81. Keep only page metadata for this read stretch. The AudioGraph
  // and the formal Data pass on either side have their own fresh windows.
  auto readMusic=[&]{
@@ -118,7 +118,24 @@ template<class Consume>static bool readCreationMidiParts(BridgeUnknown*p,const u
 static bool capture(BridgeUnknown*p,uintptr_t b,Snapshot&o){return captureState(p,b,o,nullptr);}
 static bool captureSelection(BridgeUnknown*p,uintptr_t b,Snapshot&o){return captureState(p,b,o,nullptr,true);}
 static bool beginCurrentRowSelection(BridgeUnknown*p,uintptr_t b,Snapshot&o,const std::vector<uintptr_t>&targets){return captureState(p,b,o,&targets,true);}
-static bool musicSame(const Snapshot&a,const Snapshot&b){if(bool(a.audioGraph)!=bool(b.audioGraph))return false;if(a.audioGraph){if(!a.audioGraph->complete||!b.audioGraph->complete||a.audioGraph->audio.size()!=b.audioGraph->audio.size()||a.audioGraph->midi.size()!=b.audioGraph->midi.size())return false;for(auto&x:a.audioGraph->audio){auto y=audio_event_geometry::find(*b.audioGraph,x.id);if(!y||!audio_event_geometry::audioSame(x,*y))return false;}}if(!a.complete||!b.complete||a.music.size()!=b.music.size()||a.mutes.size()!=b.mutes.size())return false;if(!midi_note_mute::sameByKey(a.mutes,b.mutes))return false;for(auto&m:a.music){const Music*other=nullptr;for(auto&x:b.music)if(x.part==m.part)other=&x;if(!other||!normalLeftFramesEqual(*m.frame,*other->frame))return false;}return true;}
+// D145. No host reads and no state retained across snapshots. Preserve
+// last-match semantics and the allocation-free path for small sets or low memory.
+static bool preservedMusicFrames(const Snapshot&a,const Snapshot&b){
+ if(b.music.size()>32){
+  std::unordered_map<uintptr_t,const Music*> byPart;
+  try{
+   byPart.reserve(b.music.size());
+   for(const auto&x:b.music)byPart[x.part]=&x;
+   for(const auto&m:a.music){
+    auto it=byPart.find(m.part);
+    if(it==byPart.end()||!normalLeftFramesEqual(*m.frame,*it->second->frame))return false;
+   }
+   return true;
+  }catch(const std::bad_alloc&){}catch(const std::length_error&){}
+ }
+ for(auto&m:a.music){const Music*other=nullptr;for(auto&x:b.music)if(x.part==m.part)other=&x;if(!other||!normalLeftFramesEqual(*m.frame,*other->frame))return false;}return true;
+}
+static bool musicSame(const Snapshot&a,const Snapshot&b){if(bool(a.audioGraph)!=bool(b.audioGraph))return false;if(a.audioGraph){if(!a.audioGraph->complete||!b.audioGraph->complete||a.audioGraph->audio.size()!=b.audioGraph->audio.size()||a.audioGraph->midi.size()!=b.audioGraph->midi.size())return false;if(!audio_event_geometry::sameAudioInventory(*a.audioGraph,*b.audioGraph))return false;}if(!a.complete||!b.complete||a.music.size()!=b.music.size()||a.mutes.size()!=b.mutes.size())return false;if(!midi_note_mute::sameByKey(a.mutes,b.mutes))return false;return preservedMusicFrames(a,b);}
 static bool restoredKnown(const Snapshot&a,const Snapshot&b){auto x=a.tree,y=b.tree;for(auto&n:x.nodes)n.selection.selected=false;for(auto&n:y.nodes)n.selection.selected=false;return musicSame(a,b)&&project_track_tree::same(x,y);}
 static bool sameSelectionBoundary(const Snapshot&a,const Snapshot&b,bool history=true){return project_track_tree::same(a.tree,b.tree)&&track_folder_associated::same(a.associated,b.associated)&&(!history||(a.history==b.history&&a.undo==b.undo&&a.redo==b.redo));}
 static bool same(const Snapshot&a,const Snapshot&b,bool history=true){return musicSame(a,b)&&sameSelectionBoundary(a,b,history);}

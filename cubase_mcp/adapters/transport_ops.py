@@ -38,6 +38,7 @@ MarkerType = Literal["position", "cycle"]
 _HANDLE = re.compile(r"[1-9a-f][0-9a-f]{0,15}")
 _INSPECT_TRANSPORT_POSITIONS = "inspect_native_transport_positions"
 _MARKER_SETTLE_TOLERANCE = 1e-6
+_GUARD_UNKNOWN = "invalid_scoped_playback_request"  # a bridge that lacks a guarded selector: nothing written
 _MARKER_CRUD_OPS = ("inspect_marker_tracks", "create_marker", "edit_marker", "delete_marker", "retain_marker_edit", "undo_marker_edit")
 
 # Verified non-modal Transport commands allowed by command_dispatch.inc.
@@ -320,20 +321,69 @@ def set_transport_seconds(
         ):
             raise ValueError("set_locators requires finite seconds with left_seconds <= right_seconds.")
         operation, fields = "set_transport_locators", f"left_seconds={left_seconds:.17g}:right_seconds={right_seconds:.17g}"
+    # Round 5. Inside a batch whose last trusted native reading was "stopped at
+    # X", let the bridge compare X itself right before its write. The explicit
+    # stopped_at of the Stop -> Move -> Resume fallback is unchanged.
+    from ..core import cooperation
+    turn = cooperation.current()
+    if turn is not None and turn.takeover:
+        return {**turn.hand_back("transport_control", turn.takeover), "action": action, "project_id": project.id}
+    if stopped_at is None:
+        supports = getattr(project, "supports", None)
+        if turn is not None:
+            stopped_at = turn.stopped_guard()
+            if stopped_at is not None and not (callable(supports) and supports("set_transport_playback")):
+                return {**turn.hand_back("transport_control", "native_guard_unsupported"),
+                        "action": action, "project_id": project.id}
+        if stopped_at is None:
+            turn = None
     if stopped_at is not None:
         guard = "position_if_stopped" if action == "set_position" else "locators_if_stopped"
         operation = f"set_transport_playback:{guard}={stopped_at:.17g}"
     command = f"{operation}:{project.wire}:{fields}"
+
+    def taken(before, text):
+        """Reason if the native refusal shows the user's transport, else None."""
+        if isinstance(before, dict):
+            if before.get("recording") is True:
+                return "recording_started_during_batch"
+            if before.get("playing") is True:
+                return "playback_changed_during_batch"
+            if type(before.get("position_seconds")) in (int, float) and before["position_seconds"] != stopped_at:
+                return "playhead_moved_while_stopped"
+        for code in ("transport_changed_after_stop", "transport_active_project_unavailable_or_changed",
+                     "transport_local_owner_or_state_changed", "transport_precondition_changed"):
+            if code in text:
+                return code
+        return None
+
     try:
         reply = session.call(command, writes=True, checkpoint=checkpoint)
     except BridgeError as error:
+        if turn is not None and error.outcome == "not_submitted":
+            if _GUARD_UNKNOWN in str(error):
+                return {**turn.hand_back("transport_control","native_guard_unsupported"), "action":action,
+                        "project_id":project.id, "guard_request_id":str(error.request_id)}
+            if reason := taken(None, str(error)):
+                return {**turn.hand_back("transport_control", reason), "action": action, "project_id": project.id,
+                        "guard_request_id": str(error.request_id) if error.request_id is not None else None}
         return {
             "action": action,
             "project_id": project.id,
             "status": "unconfirmed" if error.outcome == "unknown" else "refused",
+            **({"result_unknown":True,"automatic_retry_allowed":False} if error.outcome=="unknown" else {}),
             "request_id": str(error.request_id) if error.request_id is not None else None,
             "error": str(error),
         }
+    if turn is not None and reply.get("ok") is not True and reply.get("submitted") is False:
+        if reply.get("error") == _GUARD_UNKNOWN:
+            return {**turn.hand_back("transport_control","native_guard_unsupported"), "action":action,
+                    "project_id":project.id, "guard_request_id":str(reply.get("id"))}
+        # Refused before the write. If the refusal shows the user's transport,
+        # this is a handover, not a reason to stop, move and resume.
+        if reason := taken(reply.get("before"), str(reply.get("error") or "")):
+            return {**turn.hand_back("transport_control", reason), "action": action, "project_id": project.id,
+                    "guard_request_id": str(reply.get("id")), "before": reply.get("before")}
     verified = reply.get("ok") is True and reply.get("effect_verified") is True
     submitted = reply.get("submitted") is True
     status = ("applied" if submitted else "unchanged") if verified else ("unconfirmed" if submitted else "refused")
@@ -343,10 +393,68 @@ def set_transport_seconds(
         "request_id": str(reply["id"]),
         "status": status,
         "effect_verified": verified,
+        **({"result_unknown":True,"automatic_retry_allowed":False} if submitted and not verified else {}),
         "before": reply.get("before"),
         "after": reply.get("after"),
         "error": reply.get("error"),
     }
+
+
+def _inspect_expected_stop(session, project, expected, target, checkpoint=None):
+    """A read-only snapshot, scoped like the conditional playback writer."""
+    from ..core import batch_scope
+    with batch_scope.fresh_reads():
+        frame = session.call(f"inspect_transport_playback:{target}:{project.wire}",
+                             checkpoint=checkpoint, defer=False)
+    state, rid = _qualify_transport_snapshot(frame, project)
+    if (frame.get("active_root") != project.root or frame.get("target") != target
+            or frame.get("recovered_from_archive") or state.get("position_unit") != "seconds"):
+        raise BridgeError("No current playback observation for this project.", request_id=int(rid))
+    if state["recording"]:
+        reason = "recording_started_during_batch"
+    elif state["playing"]:
+        reason = "playback_changed_during_batch"
+    elif expected is not None and state["position_seconds"] != expected:
+        reason = "transport_changed_after_stop"
+    else:
+        reason = None
+    return frame, state, reason
+
+
+class StopObservationChanged(BridgeError):
+    """The read-only post-Stop check did not authorize the next edit."""
+
+
+def observe_after_stop(session, project, turn):
+    """Only the first neutral write after *our* scoped Stop without a newer read.
+    The play predicate here selects a cheap status read while stopped, never Play.
+    """
+    sample = turn.stopped_sample
+    if turn.takeover or (sample is not None and sample[0] != project.id):
+        turn.takeover = turn.takeover or "active_project_changed"
+        turn.refresh = True
+        raise StopObservationChanged("Control changed after Stop. This edit was not submitted.")
+    if sample is None:
+        turn.probe_stop = False
+        return
+    before_id = max(turn.state_id, sample[2])
+    try:
+        frame, _, reason = _inspect_expected_stop(session, project, sample[1], "play")
+        if frame["id"] <= before_id:
+            raise BridgeError("The playback observation predates Stop.", request_id=frame["id"])
+    except BridgeError as exc:
+        turn.takeover = turn.takeover or "stop_observation_unavailable"
+        turn.probe_stop = turn.refresh = True
+        if exc.outcome != "not_submitted" or exc.pending_batch:
+            raise
+        raise StopObservationChanged(str(exc),request_id=exc.request_id) from exc
+    turn.stopped_sample = None
+    if reason or turn.takeover:
+        turn.takeover = turn.takeover or reason
+        # A convenience resolver may catch the error. Keep blocking this tool.
+        turn.probe_stop = turn.refresh = True
+        raise StopObservationChanged("Control changed after Stop. This edit was not submitted.",request_id=frame["id"])
+    turn.probe_stop = False
 
 
 def scoped_playback(
@@ -359,17 +467,72 @@ def scoped_playback(
     from ..core.mailbox import _note_transport
 
     args = f"{action}:{project.wire}"
-    if pause_for_move:
+    from ..core import cooperation
+    turn = cooperation.current()
+    # The native predicate is checked again at dispatch after command lookup.
+    # A batch which saw non-recording playback must not end a new recording.
+    protected_stop = (action == "stop" and turn is not None and turn.recording is False
+                      and turn.playing is True)
+    if (action == "stop" and not pause_for_move and turn is not None and turn.watch
+            and turn.recording is False and turn.playing is False):
+        # A repeated Stop after a stopped snapshot must not end new playback
+        # (or disarm a recording that started while we were waiting).
+        before_id = turn.state_id
+        try:
+            frame, state, reason = _inspect_expected_stop(session, project, turn.stopped_guard(), "stop", checkpoint)
+            if frame["id"] <= before_id:
+                raise BridgeError("The playback observation predates the stopped sample.", request_id=frame["id"])
+        except BridgeError:
+            turn.takeover = turn.takeover or "stop_observation_unavailable"
+            turn.refresh = True
+            raise
+        if reason or turn.takeover:
+            return {**turn.hand_back("transport_control",turn.takeover or reason), "action":"stop",
+                    "project_id":project.id, "guard_request_id":str(frame["id"])}, None
+        turn.stopped_sample = (project.id, state["position_seconds"], frame["id"])
+        return dict(action="stop",status="unchanged",recording=False,playing=False,
+                    position_seconds=state["position_seconds"]), frame.get("time_grid")
+    if pause_for_move or protected_stop:
         selector = "stop_for_move"
     elif resume_at is not None:
         selector = f"play_after_move={resume_at:.17g}"
     else:
         selector = action
+        # Round 5. A batch that last trusted "stopped at X" starts playback only
+        # if the bridge still finds exactly that, checked at its dispatch.
+        # A direct Play, or one without such a reading, stays a plain Play.
+        guard = turn.stopped_guard() if action == "play" and turn is not None else None
+        if guard is not None:
+            selector = f"play_after_move={guard:.17g}"
     started = monotonic()
-    first = session.call(f"set_transport_playback:{selector}:{project.wire}", writes=True, defer=False, checkpoint=checkpoint)
+
+    def send(name: str) -> dict:
+        return session.call(f"set_transport_playback:{name}:{project.wire}", writes=True, defer=False,
+                            checkpoint=checkpoint)
+
+    # Never downgrade an unsupported guarded command to an unguarded write.
+    conditional = selector == "stop_for_move" or selector.startswith("play_after_move=")
+    try:
+        first = send(selector)
+    except BridgeError as error:
+        if turn is not None and conditional and error.outcome == "not_submitted":
+            for reason in (_GUARD_UNKNOWN, "transport_precondition_changed", "transport_active_project_unavailable_or_changed"):
+                if reason in str(error):
+                    turn.takeover = turn.takeover or ("native_guard_unsupported" if reason == _GUARD_UNKNOWN else reason)
+                    turn.refresh = True
+                    break
+        raise
+    if (turn is not None and conditional
+            and first.get("submitted") is False and first.get("error")==_GUARD_UNKNOWN):
+        turn.takeover = turn.takeover or "native_guard_unsupported"
+        turn.refresh = True
     request_id = first.get("id")
     sent = first.get("submitted")
     if first.get("ok") is not True:
+        if turn is not None and first.get("submitted") is False and first.get("error") in (
+                "transport_precondition_changed","transport_active_project_unavailable_or_changed"):
+            turn.takeover = turn.takeover or first["error"]
+            turn.refresh = True
         refused = (sent is not True and first.get("accepted") is not True and
                    (sent is False or (first.get("write_attempted") is False
                     and (first.get("executed") is False or (first.get("mutation_submitted") is False
@@ -445,7 +608,11 @@ def scoped_playback(
     if sent:
         out["request_id"] = str(request_id)
     if not completed:
+        out.update(result_unknown=True,automatic_retry_allowed=False)
         out["note"] = "Cubase accepted the command. The original transport transition could not be verified."
+    if (completed and action == "stop" and not pause_for_move and turn is not None
+            and turn.watch and not turn.takeover):
+        turn.stopped_sample = (project.id, state["position_seconds"], frame["id"])
     grid = frame.get("time_grid")
     return out, grid if isinstance(grid, dict) and grid.get("ok") is True else None
 
@@ -455,6 +622,16 @@ def playback_move_fallback(
     targets: dict, checkpoint: Callable[[], None] | None,
 ) -> dict:
     """A refused in-play move may be retried once, only while we still own the stop."""
+    from ..core import cooperation
+    turn = cooperation.current()
+
+    def handed_back() -> str | None:
+        return turn.takeover if turn is not None else None
+
+    # Round 5. Stop -> Move -> Resume is three host commands. None of them is
+    # sent once this batch has returned control. Sent ones are reported as sent.
+    if original.get("deferred_by_user_activity") is True or handed_back():
+        return original
     before = original.get("before")
     if isinstance(before, dict) and (before.get("playing") is not True or before.get("recording") is not False):
         return original
@@ -468,25 +645,53 @@ def playback_move_fallback(
     try:
         pause, _ = scoped_playback(session, project, "stop", checkpoint, pause_for_move=True)
     except BridgeError as exc:
-        return {**original, "playback_pause": failure(exc),
-                "status": "unconfirmed" if exc.outcome == "unknown" else original["status"]}
+        uncertain = exc.outcome == "unknown"
+        return {**original, "playback_pause": failure(exc), "not_sent":["move","resume"],
+                **({"result_unknown":True,"unknown_request_id":failure(exc)["request_id"],
+                    "automatic_retry_allowed":False} if uncertain else {}),
+                "status": "unconfirmed" if uncertain else original["status"]}
     if pause["status"] != "applied" or pause["playing"] or pause["recording"]:
-        return {**original, "status": "unconfirmed", "playback_pause": pause}
+        return {**original, "status": "unconfirmed", "playback_pause": pause,
+                "not_sent":["move","resume"], "automatic_retry_allowed":False,
+                **({"result_unknown":True,"unknown_request_id":pause.get("request_id")} if pause.get("result_unknown") else {})}
+    if reason := handed_back():
+        # Our Stop took effect and stays. The move and the resume were never sent.
+        return {**original, "playback_pause": pause, "stopped_to_move_and_resumed_playback": False,
+                "status":"partial","automatic_retry_allowed":False,
+                "handed_back": reason, "not_sent": ["move", "resume"]}
     moved = set_transport_seconds(session, project, action, checkpoint=checkpoint,
                                   stopped_at=pause["position_seconds"], **targets)
+    if moved.get("deferred_by_user_activity") is True:
+        # Stop already took effect. Only the guarded position write was refused.
+        return dict(status="partial",action=action,project_id=project.id,playback_pause=pause,move=moved,
+                    stopped_to_move_and_resumed_playback=False,handed_back=handed_back(),
+                    automatic_retry_allowed=False,not_sent=["move","resume"])
     moved.update(playback_pause=pause, stopped_to_move_and_resumed_playback=False)
     # No speculative restart after a failed/unknown move or a manual transport takeover.
     after = moved.get("after")
     if (moved.get("status") not in ("applied", "unchanged") or not isinstance(after, dict)
             or after.get("playing") is not False or after.get("recording") is not False
             or type(after.get("position_seconds")) not in (int, float) or not isfinite(after["position_seconds"])):
+        moved.update(not_sent=["resume"], automatic_retry_allowed=False)
+        return moved
+    if reason := handed_back():
+        moved.update(handed_back=reason, not_sent=["resume"], automatic_retry_allowed=False)
         return moved
     try:
         resumed, _ = scoped_playback(session, project, "play", checkpoint, resume_at=after["position_seconds"])
     except BridgeError as exc:
         moved["playback_resume"] = failure(exc)
+        moved["automatic_retry_allowed"] = False
+        if exc.outcome == "unknown":
+            moved.update(result_unknown=True, unknown_request_id=moved["playback_resume"]["request_id"])
+        elif exc.outcome == "not_submitted":
+            moved.update(not_sent=["resume"])
+        if handed_back():
+            moved["handed_back"] = handed_back()
     else:
         moved["playback_resume"] = resumed
+        if resumed.get("result_unknown"):
+            moved.update(result_unknown=True,unknown_request_id=resumed.get("request_id"),automatic_retry_allowed=False)
         moved["stopped_to_move_and_resumed_playback"] = (
             resumed["status"] == "applied" and resumed["playing"] and not resumed["recording"])
     return moved

@@ -17,6 +17,10 @@ static void pathJson(FILE*f,const std::string&s){fputc('"',f);for(unsigned char 
 static void emit(FILE*f,const Frame&a){fprintf(f,"{\"complete\":%s,\"source_clip\":\"%llx\",\"original_file_collection\":\"%llx\",\"files\":[",a.complete?"true":"false",(unsigned long long)a.source,(unsigned long long)a.collection);for(size_t i=0;i<a.rows.size();++i){auto&r=a.rows[i];if(i)fputc(',',f);int n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,r.full.data(),(int)r.full.size(),nullptr,0,nullptr,nullptr);std::string path(n>0?n:0,'\0');if(n>0)WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,r.full.data(),(int)r.full.size(),&path[0],n,nullptr,nullptr);fprintf(f,"{\"index\":%zu,\"AudioFile\":\"%llx\",\"FPath\":\"%llx\",\"absolute_path\":",i,(unsigned long long)r.file,(unsigned long long)r.path);if(n>0)pathJson(f,path);else fputs("null",f);fputs(",\"path_source\":\"original_FPath_45bdce0\",\"disk_contents_hash_verified\":false}",f);}fputs("],\"error\":",f);jsonString(f,a.error);fputc('}',f);}
 static void operation(FILE*f,const char*arg){
  using namespace audio_event_geometry;
+ // D150 read-only detail projection. Reuse the exact, pinned before/after
+ // source frames. Do not return an all-event graph or authorize a write.
+ const bool detail=arg && !strncmp(arg,"detail:",7);
+ if(detail){arg+=7;native_phases::next("detail_setup");}
  Request r;
  if(!parse(arg,r,false)||r.scope.pid!=GetCurrentProcessId()){
   controlError(f,"explicit_current_PID_root_path_Audio_event_identity_required");return;
@@ -29,42 +33,95 @@ static void operation(FILE*f,const char*arg){
  }
  auto top=bridge_edit::top<Entry>(history),redo=bridge_edit::redo<Entry>(history);
  auto image=(const unsigned char*)GetModuleHandleW(nullptr);
+ p0_audio_event_properties::ProjectFrame propertyFrame;
+ const bool qualified=detail && liveBroker && bridgeThread && GetCurrentThreadId()==bridgeThread &&
+  !p0_audio_event::deletionInFlight && propertyFrame.open({r.scope.pid,(uintptr_t)r.scope.root,(uintptr_t)r.event});
  audio_context_probe::Target target,closing;
  Audio before,after;Native native;Frame a,b;
  bool read=false,targetStable=false;const char*error=nullptr;
- if(!audioSourceFileBinary((uintptr_t)image)||!audioGeometryBinary(image))
+ // Only the detail reader gets per-snapshot region caching. A guarded
+ // window ends before each independent observation. No messages or
+ // unrelated project data enter it. Ordinary reads retain the old path.
+ auto measured=[&](const char* phase,auto&& fn){
+    if(!detail){fn();return true;}
+    native_phases::next(phase);
+    auto body=[&]{NativeRegionCacheScope regions;fn();};
+    return nativeGuardedWindow(body,phase);
+ };
+ auto resolveTarget=[&](const char* phase,audio_context_probe::Target& out){
+    bool found=false;
+    return measured(phase,[&]{
+      found=audio_context_probe::resolve(p,r.scope,out)&&(uintptr_t)out.event==r.event&&
+            audio_context_probe::eventRole(out.event,image);
+    }) && found;
+ };
+ bool binary=false;
+ if(!measured("detail_binary",[&]{binary=audioSourceFileBinary((uintptr_t)image)&&audioGeometryBinary(image);}) || !binary)
   error="source_pinned_audio_source_file_methods_required";
- else if(!audio_context_probe::resolve(p,r.scope,target)||(uintptr_t)target.event!=r.event||
-         !audio_context_probe::eventRole(target.event,image))
+ else if(!resolveTarget("detail_resolve",target))
   error=target.event&&(uintptr_t)target.event==r.event?"Audio_target_is_not_an_Audio_event":target.event?"Audio_event_path_points_to_another_event":"fresh_explicit_typed_Audio_target_required";
+ else if(!measured("detail_audio",[&]{before=audio(target.event,target.parent,target.own,r.scope.path,image);}) || !before.complete)
+  error=before.error?before.error:"complete_target_Audio_frame_required";
  else{
-  before=audio(target.event,target.parent,target.own,r.scope.path,image);
-  if(!before.complete)error=before.error?before.error:"complete_target_Audio_frame_required";
+  // The source's own file/path callbacks intentionally remain outside a
+  // cached region. Their two independent captures have separate timings.
+  if(detail)native_phases::next("detail_source");
+  a=native.capture(before.payload.sourceClip);
+  if(detail)native_phases::next("detail_source_confirm");
+  if(a.complete)b=native.capture(before.payload.sourceClip);
+  read=audio_source_file::same(a,b);
+  if(!read)error=a.error?a.error:b.error?b.error:"source_file_frame_changed";
+  else if(!resolveTarget("detail_resolve_confirm",closing))error="Audio_target_membership_or_identity_changed";
   else{
-   a=native.capture(before.payload.sourceClip);
-   if(a.complete)b=native.capture(before.payload.sourceClip);
-   read=audio_source_file::same(a,b);
-   if(!read)error=a.error?a.error:b.error?b.error:"source_file_frame_changed";
-   else if(!audio_context_probe::resolve(p,r.scope,closing)||(uintptr_t)closing.event!=r.event||
-           !audio_context_probe::eventRole(closing.event,image))
-    error="Audio_target_membership_or_identity_changed";
-   else{
-    after=audio(closing.event,closing.parent,closing.own,r.scope.path,image);
-    targetStable=audioSame(before,after);
+    bool readOk=measured("detail_audio_confirm",[&]{after=audio(closing.event,closing.parent,closing.own,r.scope.path,image);});
+    targetStable=readOk && audioSame(before,after);
     if(!targetStable)error=after.error?after.error:"target_Audio_context_or_payload_changed";
-   }
   }
  }
+ if(detail)native_phases::next("detail_history");
  // The final history observation follows every target/source read. Unrelated
  // MIDI/Audio payload is outside this read's scope and is never called unchanged.
  auto active=currentProjectOwned();
  bool historyStable=active==p&&checkedProjectHistory(p,&why)==history&&
   !bridge_edit::historyBusy(slot<Flag>(history,14)(history))&&bridge_edit::top<Entry>(history)==top&&bridge_edit::redo<Entry>(history)==redo;
  if(active)active->release();
- bool ok=read&&targetStable&&historyStable;
+ const bool detailAvailable=detail && read && targetStable && historyStable && qualified && after.complete && propertyFrame.unchangedHistory();
+ if(detail && read && targetStable && historyStable && !detailAvailable)error="audio_detail_frame_unavailable";
+ bool ok=read&&targetStable&&historyStable&&(!detail || detailAvailable);
  fprintf(f,"\"ok\":%s,\"read_only\":true,\"live_event_source_file_path_join\":%s,\"two_source_file_frames_identical\":%s,\"target_audio_frame_unchanged\":%s,\"project_history_unchanged\":%s,\"project_graph_history_unchanged\":null,\"unrelated_project_content_observed\":false,\"observation_scope\":\"target_audio_source_and_project_history\",\"event_id\":\"%llx\",\"source_files\":",
   ok?"true":"false",ok?"true":"false",read?"true":"false",targetStable?"true":"false",historyStable?"true":"false",(unsigned long long)r.event);
+ if(detail)native_phases::next("detail_emit");
  emit(f,a);
+ if(detailAvailable){
+  char name[1024]{};
+  WideCharToMultiByte(CP_UTF8,0,after.name,-1,name,sizeof(name),nullptr,nullptr);
+  fprintf(f,",\"active_root\":\"%llx\",\"detail\":{\"event_id\":\"%llx\",\"name\":",
+          (unsigned long long)r.scope.root,(unsigned long long)after.id);
+  jsonString(f,name);
+  fputs(",\"event_path\":[",f);
+  for(size_t i=0;i<after.path.size();++i)fprintf(f,"%s%d",i?",":"",after.path[i]);
+  fprintf(f,"],\"state_token\":\"%s\",\"source_sample_rate\":%.9g,"
+            "\"project_start_seconds\":%.17g,\"project_end_seconds\":%.17g,"
+            "\"Move_source_units_eligible\":true,\"Trim_source_units_eligible\":%s",
+            token(after).c_str(),after.sampleRate,after.context.parentStart,after.formalEnd,
+            sourceDomain(after)!=audio_source_unit_domain::Kind::Unknown?"true":"false");
+  const auto base=(uintptr_t)image;
+  native_phases::next("detail_properties");
+  // D153: reuse only span queries across this pure profile check.
+  // Every byte match still runs. End before property emission or callbacks.
+  const bool propertiesProfile=[&]{ NativeRegionCacheScope regions; return p0_audio_event_properties::profile(base); }();
+  if(propertiesProfile && p0_audio_event_properties::linearGain(after.payload.gainBits)>=0){
+    fputs(",\"properties\":",f);p0_audio_event_properties::emitProperties(f,after);
+  }
+  native_phases::next("detail_fades");
+  // D153: reuse only span queries across this pure profile check.
+  // Every byte match still runs. End before property emission or callbacks.
+  const bool fadesProfile=[&]{ NativeRegionCacheScope regions; return p0_audio_event_fades::profile(base); }();
+  if(fadesProfile){
+    fputs(",\"fades\":",f);p0_audio_event_fades::emitFades(f,after,base);
+  }
+  fputc('}',f);
+ }
  fputs(",\"file_hash_or_loaded_PCM_verified\":false,\"Pool_browser_membership_verified\":false,\"query_cache_maintenance_possible\":true,\"setter_called\":false,\"import_or_aggregate_created\":false,\"error\":",f);
  jsonString(f,error?error:historyStable?nullptr:"active_project_or_history_changed");fputc('}',f);p->release();
 }

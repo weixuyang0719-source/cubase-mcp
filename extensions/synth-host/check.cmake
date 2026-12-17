@@ -1,0 +1,15 @@
+# No plugin path or session. Each wmain must return 1 before opening a module.
+get_filename_component(dir "${WORKER}" DIRECTORY)
+get_filename_component(name "${WORKER}" NAME)
+file(READ "${dir}/host.json" manifest)
+string(JSON schema GET "${manifest}" schema)
+string(JSON expected GET "${manifest}" sha256 "${name}")
+file(SHA256 "${WORKER}" actual)
+if(NOT schema STREQUAL "1" OR NOT actual STREQUAL expected)
+    message(FATAL_ERROR "Manifest mismatch for ${name}")
+endif()
+execute_process(COMMAND "${WORKER}" WORKING_DIRECTORY "${dir}"
+    RESULT_VARIABLE status TIMEOUT 10)
+if(NOT status STREQUAL "1")
+    message(FATAL_ERROR "Expected ${name} to reject missing arguments, got ${status}")
+endif()

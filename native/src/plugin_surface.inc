@@ -1,5 +1,6 @@
 #include "bridge-collection-ceiling.hpp"
 #include "plugin-normalized-target.hpp"
+#include "plugin-target-guard.hpp"
 // Domain 11/12 plugin surface. Include after plugins-v2/plugin_insert_probe.inc and
 // plugin_slot_operations.inc (it uses NativePluginUID, parsePluginCID, pluginUIDZero,
 // pluginUIDEqual, acquiredPluginController, pluginJournalCommit, pluginSelectionService,
@@ -19,6 +20,10 @@
 //                                      MUTATING: performs begin/perform/end edit through the
 //                                      IComponentHandler on one existing parameter, then
 //                                      restores the previous value if the read-back disagrees
+//   set_plugin_parameter:<same>:expected_pid=<dec>:expected_root=<hex>:node=<hex>:controller=<hex>
+//                                      D151 (plugin_target_identity_v1, plugin-target-guard.hpp): the same write,
+//                                      refused BEFORE any setter unless the slot's instance acquired by this
+//                                      request is the named project root / node / controller
 //
 // The `<slot0-15>` field in set_plugin_parameter above means the plain decimal slot index; the
 // `-` separator and the serial that follow the epoch are the same stale-session gate the other
@@ -103,6 +108,35 @@ static bool pluginLocateOccupiedSlot(void* channels,unsigned channelSerial,int s
     void* plugin=slot<void*(*)(void*,int32_t)>(slotNode,11)(slotNode,0);if(!plugin)return false;
     out->channel=channel;out->slotNode=slotNode;out->plugin=reinterpret_cast<BridgeUnknown*>(plugin);
     return true;
+}
+
+// D151 (plugin_target_identity_v1). The expected-target guard of a write, evaluated on the target THIS request has
+// already located: no second channel walk, two standard-identity QIs and the current-root lookup.
+// Returns nullptr when the guard is absent or holds. Otherwise the refusal members (nothing submitted, expected and
+// observed tokens) are already written to `f` and the returned code is what the caller answers with controlError.
+// Identities are compared while this function holds them, so an address cannot be recycled under the comparison.
+static const char* pluginTargetGuardCheck(FILE* f,const plugin_target_guard::Guard& guard,BridgeUnknown* plugin,BridgeUnknown* controller){
+    if(!guard.present)return nullptr;
+    BridgeUnknown* root=currentProjectOwned();
+    BridgeUnknown* nodeIdentity=plugin?pluginStandardIdentity(plugin):nullptr;
+    BridgeUnknown* controllerIdentity=controller?pluginStandardIdentity(controller):nullptr;
+    const unsigned long long observedRoot=(unsigned long long)reinterpret_cast<uintptr_t>(root);
+    const unsigned long long observedNode=(unsigned long long)reinterpret_cast<uintptr_t>(nodeIdentity);
+    const unsigned long long observedController=(unsigned long long)reinterpret_cast<uintptr_t>(controllerIdentity);
+    const char* why=plugin_target_guard::compare(guard,GetCurrentProcessId(),observedRoot,observedNode,observedController);
+    if(why)plugin_target_guard::emitRefusalMembers(f,guard,GetCurrentProcessId(),observedRoot,observedNode,observedController);
+    if(controllerIdentity)controllerIdentity->release();
+    if(nodeIdentity)nodeIdentity->release();
+    if(root)root->release();
+    return why;
+}
+// The slot located by this request still holds the same device node (two local reads on the retained channel; no
+// mixer walk). Used immediately before the first edit call of a guarded write.
+static bool pluginSlotStillHolds(const PluginSlotRef& ref,int slotIndex){
+    if(!ref.channel||!ref.plugin)return false;
+    void* slotNode=insertSlotNode(ref.channel,slotIndex);
+    if(!slotNode||slot<int32_t(*)(void*)>(slotNode,10)(slotNode)!=1)return false;
+    return slot<void*(*)(void*,int32_t)>(slotNode,11)(slotNode,0)==reinterpret_cast<void*>(ref.plugin);
 }
 
 // Read-only: does the plugin node answer the official IComponentHandler IID? This is the QI
@@ -190,12 +224,21 @@ static bool pluginValueBitsFinite(uint32_t bits){
 static float pluginBitsToFloat(uint32_t bits){float v;memcpy(&v,&bits,4);return v;}
 
 // Build 55 (Round 22 item 4b): set_plugin_parameters runs this once per entry and needs each outcome.
+// D151: attempted = the first edit call (beginEdit) was reached; targetChanged = the expected-target guard refused
+// (always with attempted=false: the guard is evaluated before the journal and before any edit call).
 struct PluginSetStatus{bool ok=false,changed=false;const char* error=nullptr;double before=0,after=0;int32_t stepCount=-1;
-    ControllerParameterInfo published{};bool hasInfo=false;};
+    ControllerParameterInfo published{};bool hasInfo=false;bool attempted=false,targetChanged=false;};
 static void pluginSetNote(PluginSetStatus* st,const char* e){if(st){st->ok=false;st->error=e;}}
 
-static void setPluginParameter(FILE* f,void* channels,unsigned long long requestId,const char* op,PluginSetStatus* st=nullptr){
+static void setPluginParameter(FILE* f,void* channels,unsigned long long requestId,const char* wireOp,PluginSetStatus* st=nullptr){
     unsigned long long epoch=0,serial=0,slotIndex=0,paramId=0;
+    // D151: an optional expected-target guard rides as the last four fields. `op` below is the legacy text without
+    // it, so every legacy field keeps its parser; a request without a guard is byte-for-byte the old path.
+    plugin_target_guard::Guard guard;std::string legacyOp;
+    if(const char* guardError=plugin_target_guard::splitSuffix(wireOp,legacyOp,guard)){
+        fputs("\"write_attempted\":false,\"setter_called\":false,\"submitted\":false,\"submit_count\":0,",f);
+        pluginSetNote(st,guardError);controlError(f,guardError);return;}
+    const char* op=legacyOp.c_str();
     const char* body=op+strlen("set_plugin_parameter:");
     const char* dash=strchr(body,'-');
     const char* c1=dash?strchr(dash+1,':'):nullptr;
@@ -244,6 +287,10 @@ static void setPluginParameter(FILE* f,void* channels,unsigned long long request
     Result qr=-1,ar=-1;const char* source=nullptr;
     BridgeUnknown* ctrl=acquiredPluginController(ref.plugin,&qr,&ar,&source);
     if(!ctrl){project->release();pluginSetNote(st,"controller_unavailable");controlError(f,"controller_unavailable");return;}
+    // D151: the guard is checked on the instance and controller just acquired, before the table is read, before the
+    // journal and before any edit call. A different project root, node or controller answers here: nothing submitted.
+    if(const char* changed=pluginTargetGuardCheck(f,guard,ref.plugin,ctrl)){
+        ctrl->release();project->release();pluginSetNote(st,changed);if(st)st->targetChanged=true;controlError(f,changed);return;}
     using Count=int32_t(*)(void*);
     using Info=Result(*)(void*,int32_t,ControllerParameterInfo*);
     using Get=double(*)(void*,uint32_t);
@@ -314,6 +361,17 @@ static void setPluginParameter(FILE* f,void* channels,unsigned long long request
     else o.error="plugin_journal_commit_failed";
     if(phase==PWP_BEFORE_COMMITTED&&(!pluginSameProject(project)||pluginResolveChannel(channels,(unsigned)serial,nullptr)!=ref.channel))
         {phase=PWP_NONE;o.error="project_or_channel_changed";}
+    // D151: last look before the first edit call of a guarded write. The journal commit above is file I/O between the
+    // guard check and beginEdit; the slot must still hold the node this request acquired and the expected root must
+    // still be current. Local reads only. On a difference nothing is submitted (phase stays below WRITE_ATTEMPTED).
+    bool guardLost=false;
+    if(phase==PWP_BEFORE_COMMITTED&&guard.present){
+        BridgeUnknown* rootNow=currentProjectOwned();
+        const bool rootSame=rootNow&&(unsigned long long)reinterpret_cast<uintptr_t>(rootNow)==guard.root;
+        if(rootNow)rootNow->release();
+        if(!rootSame){phase=PWP_NONE;guardLost=true;o.error=plugin_target_guard::projectChanged;}
+        else if(!pluginSlotStillHolds(ref,(int)slotIndex)){phase=PWP_NONE;guardLost=true;o.error=plugin_target_guard::instanceChanged;}
+    }
 
     if(phase==PWP_BEFORE_COMMITTED){
         // (6) Acquire the official edit handler, use its standard SDK virtual contract.
@@ -403,6 +461,13 @@ static void setPluginParameter(FILE* f,void* channels,unsigned long long request
     fputs(",\"handler_identity_basis\":\"standard_sdk_qi_contract_not_pinned\"",f);
     fputs(",\"handler_return_is_not_success\":true,\"undo_kind\":\"tool_compensating_restore\",\"native_undo_verified\":false,\"project_saved\":false,\"writes_performed\":",f);
     fputs(phase>=PWP_WRITE_ATTEMPTED?"true":"false",f);
-    if(st){st->ok=o.readbackOk&&!o.error;st->error=o.error;st->changed=o.changed;st->before=o.normalizedValue;st->after=o.finalControllerValue;st->stepCount=o.stepCount;}
+    if(guard.present){
+        // D151: explicit attestation for the guarded form. write_attempted says whether beginEdit was reached.
+        fprintf(f,",\"write_attempted\":%s",phase>=PWP_WRITE_ATTEMPTED?"true":"false");
+        if(guardLost)fprintf(f,",\"setter_called\":false,\"submitted\":false,\"submit_count\":0,\"target_guard\":{\"protocol\":\"%s\",\"verified\":false,\"checked\":\"before_begin_edit\"}",plugin_target_guard::capabilityFlag);
+        else plugin_target_guard::emitVerifiedMember(f,guard,"at_target_acquisition_and_before_begin_edit");
+    }
+    if(st){st->ok=o.readbackOk&&!o.error;st->error=o.error;st->changed=o.changed;st->before=o.normalizedValue;st->after=o.finalControllerValue;st->stepCount=o.stepCount;
+        st->attempted=phase>=PWP_WRITE_ATTEMPTED;st->targetChanged=guardLost;}
     fputs(",\"error\":",f);if(o.error)jsonString(f,o.error);else fputs("null",f);fputc('}',f);
 }

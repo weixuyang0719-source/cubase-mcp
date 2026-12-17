@@ -25,6 +25,7 @@
 #include <utility>
 #include <unordered_map>
 #include "bridge-collection-ceiling.hpp"
+#include "plugin-target-guard.hpp"
 
 namespace plugin_parameter_values {
 
@@ -69,11 +70,15 @@ constexpr Iid midiMappingIid = makeIid(0xDF0FF9F7, 0x49B74669, 0xB63AB732, 0x7AD
 //   <epochHex>-<serial>:section=Inserts|Strips|Instrument:slot=N:child=M:ids=<id,id,...|all>[:offset=K][:limit=L]
 //       [:format=<id>@<binary32 hex>,...][:parse=<id>@<utf16 hex>,...][:steps=1]
 //   program lists: same head, then [:list=<id>:offset=K:limit=L] for one list's names.
+//   D151 (plugin_target_identity_v1): optional [:expected_pid=<dec>:expected_root=<hex>:node=<hex>:controller=<hex>]
+//   (all four or none, any position). The operation compares them with the target it acquired before it reads or,
+//   for resolve_plugin_parameter_display, before it sets anything.
 struct Wire {
     std::string head, section; int slot = -1, child = -1;
     bool all = false; std::vector<uint32_t> ids; int offset = 0, limit = 64; bool limitSeen = false;
     std::vector<std::pair<uint32_t, double>> formats; std::vector<std::pair<uint32_t, std::u16string>> parses; bool steps = false;
     bool listSeen = false; int32_t list = 0;
+    plugin_target_guard::Guard guard;   // D151, last member: existing positional uses are unaffected
 };
 inline bool uintField(const std::string& s, unsigned long long max, unsigned long long& v) {
     if (s.empty() || s.size() > 10) return false;
@@ -100,10 +105,14 @@ inline const char* parse(const char* body, Wire& w, bool programs) {
     const size_t dash = w.head.find('-');
     unsigned long long tmp = 0;
     if (dash == std::string::npos || !hexField(w.head.substr(0, dash), 16, tmp) || !tmp || !uintField(w.head.substr(dash + 1), 0xffffffffull, tmp) || !tmp) return "head_must_be_epochhex_dash_serial";
-    unsigned seen = 0;
+    unsigned seen = 0, guardSeen = 0;
     for (size_t i = 1; i < parts.size(); ++i) {
         const auto& t = parts[i]; const size_t eq = t.find('='); if (eq == std::string::npos) return "field_must_be_name_equals_value";
         const std::string k = t.substr(0, eq), v = t.substr(eq + 1); unsigned bit = 0;
+        if (const int taken = plugin_target_guard::field(k, v, w.guard, guardSeen)) {   // D151: expected-target guard member
+            if (taken < 0) return plugin_target_guard::malformed;
+            continue;
+        }
         if (k == "section") { bit = 1; if (v != "Inserts" && v != "Strips" && v != "Instrument") return "section_must_be_Inserts_Strips_or_Instrument"; w.section = v; }
         else if (k == "slot") { bit = 2; if (!uintField(v, 15, tmp)) return "slot_0_to_15"; w.slot = int(tmp); }
         else if (k == "child") { bit = 4; if (!uintField(v, 7, tmp)) return "child_0_to_7"; w.child = int(tmp); }
@@ -138,6 +147,7 @@ inline const char* parse(const char* body, Wire& w, bool programs) {
         if (seen & bit) return "duplicate_field";
         seen |= bit;
     }
+    if (const char* e = plugin_target_guard::fieldsComplete(w.guard, guardSeen)) return e;
     if ((seen & 7) != 7) return "section_slot_child_required";
     if (!programs && !(seen & 32)) return "ids_required";
     if (programs && !w.listSeen && (seen & 24)) return "offset_limit_only_with_list";

@@ -213,8 +213,8 @@ def run(targets, notes, render, end, args):
         if out_of_time(end):
             out.update(reason="reply_budget", next="Stopped between channels before the tool timeout.")
             break
-        if turn and turn.drag_thread and cooperation.captured(turn.drag_thread):
-            _pause(out, "manual_drag_active")
+        if turn and turn.drag_thread and (active := cooperation.captured(turn.drag_thread)):
+            _pause(out, cooperation.capture_reason(active))
             break
         try:
             item = render(ch, _stem(args.get("file_stem"), ch), i + 1 == len(targets))

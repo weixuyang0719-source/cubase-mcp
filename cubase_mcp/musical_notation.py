@@ -336,7 +336,7 @@ class TempoMap:
         return round(self.nodes[0].bpm, 4)
 
     def bpm_at_tick(self, tick: float) -> float:
-        idx = bisect_right([n.tick for n in self.nodes], tick) - 1
+        idx = bisect_right(self.nodes, tick, key=lambda n: n.tick) - 1
         idx = max(0, idx)
         return round(self.nodes[idx].bpm, 4)
 
@@ -349,7 +349,7 @@ class TempoMap:
         if tick <= self.nodes[0].tick:
             delta_q = (tick - self.nodes[0].tick) / self.ppq
             return self.nodes[0].seconds + delta_q * self.nodes[0].spb
-        idx = bisect_right([n.tick for n in self.nodes], tick) - 1
+        idx = bisect_right(self.nodes, tick, key=lambda n: n.tick) - 1
         a = self.nodes[idx]
         if idx + 1 >= len(self.nodes):
             return a.seconds + ((tick - a.tick) / self.ppq) * a.spb
@@ -376,7 +376,7 @@ class TempoMap:
             return (seconds / self.nodes[0].spb) * self.ppq
         if seconds <= self.nodes[0].seconds:
             return self.nodes[0].tick + ((seconds - self.nodes[0].seconds) / self.nodes[0].spb) * self.ppq
-        idx = bisect_right([n.seconds for n in self.nodes], seconds) - 1
+        idx = bisect_right(self.nodes, seconds, key=lambda n: n.seconds) - 1
         a = self.nodes[idx]
         if idx + 1 >= len(self.nodes):
             return a.tick + ((seconds - a.seconds) / a.spb) * self.ppq

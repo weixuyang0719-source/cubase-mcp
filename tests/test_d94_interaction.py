@@ -110,10 +110,10 @@ class Frame:
         if first and self.fault == "repeated_id":
             rows[-1].update(parameter_id=self.id_base, hidden=True)
         return dict(ok=True, read_only_project=True, metadata_only=True, controlled_page_state_unchanged=True,
-                    project_root_unchanged=True, section=args["section"], slot=int(args["slot"]), child=0, context=ctx,
+                    main_thread_us=500, project_root_unchanged=True, section=args["section"], slot=int(args["slot"]), child=0, context=ctx,
                     offset=first, reported_parameter_count=total, parameters=rows, has_more=first + len(rows) < total)
 
-    def mixer(self, *args):
+    def mixer(self, *args, controls_only=False):
         self.mixer_count += 1
         return dict(channels=[dict(row, role="Synth") for row in self.channels], complete=True, total_channels=50)
 
@@ -221,7 +221,7 @@ class InteractionTests(unittest.TestCase):
         f = self.frame
         f.controller = "d3"
         with patch.object(f.st, "_same_instance_plugin_id", return_value=(None, "foreign")):
-            self.assertRaisesRegex(BridgeError, "different instance", f.read)
+            self.assertRaisesRegex(BridgeError, "plugin instance changed", f.read)
         self.assertEqual(f.mixer_count, 1)
 
     def test_reissued_channel_goes_through_normal_resolution(self):
@@ -254,6 +254,7 @@ class InteractionTests(unittest.TestCase):
         self.assertTrue(response["complete"])
         self.assertEqual(len(response["slots"]), 50)
         self.assertEqual(response["slots"][TARGET-1]["plugin_id"], PLUGIN)
+        self.assertIn("read_batch", f.exchanges)
         self.assertLess(len(f.exchanges), 51)
         f.fault = "partial"
         self.assertEqual(response, f.all_slots())

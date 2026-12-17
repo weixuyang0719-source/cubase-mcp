@@ -1,7 +1,15 @@
 #pragma once
 struct StripStandardSnapshotRow{ControllerParameterInfo info={};double value=0;};
 struct StripStandardSnapshot{StripStandardSnapshotRow rows[256];int count=0;bool complete=false;};
-static bool stripStandardInfoEqual(const ControllerParameterInfo&a,const ControllerParameterInfo&b){return a.id==b.id&&a.stepCount==b.stepCount&&a.flags==b.flags&&a.unitId==b.unitId&&a.defaultNormalizedValue==b.defaultNormalizedValue&&! compat_pins::compare(a.title,b.title,sizeof(a.title))&&! compat_pins::compare(a.shortTitle,b.shortTitle,sizeof(a.shortTitle))&&! compat_pins::compare(a.units,b.units,sizeof(a.units));}
+// VST3 labels end at NUL. The plug-in does not own a contract for the remaining bytes.
+template <size_t N, size_t M> static bool controllerLabelEqual(const char16_t (&a)[N],const char16_t (&b)[M]) noexcept {
+    for (size_t i=0; i<N && i<M; ++i) {
+        if (a[i]!=b[i]) return false;
+        if (a[i]==0) return true;
+    }
+    return N==M;
+}
+static bool stripStandardInfoEqual(const ControllerParameterInfo&a,const ControllerParameterInfo&b){return a.id==b.id&&a.stepCount==b.stepCount&&a.flags==b.flags&&a.unitId==b.unitId&&a.defaultNormalizedValue==b.defaultNormalizedValue&&controllerLabelEqual(a.title,b.title)&&controllerLabelEqual(a.shortTitle,b.shortTitle)&&controllerLabelEqual(a.units,b.units);}
 static bool stripStandardSnapshot(void*ctrl,StripStandardSnapshot&out,const char**error){
  out.complete=false;out.count=0;auto fail=[&](const char*e){if(error)*error=e;return false;};int count=slot<int32_t(*)(void*)>(ctrl,8)(ctrl);if(count<0||count>256)return fail("strip_transaction_parameter_count_out_of_bounds");out.count=count;
  for(int i=0;i<count;++i){auto&r=out.rows[i];r=StripStandardSnapshotRow{};if(slot<Result(*)(void*,int32_t,ControllerParameterInfo*)>(ctrl,9)(ctrl,i,&r.info)!=OK)return fail("strip_parameter_info_unavailable");if(r.info.stepCount<0||!std::isfinite(r.info.defaultNormalizedValue))return fail("strip_parameter_metadata_invalid");for(int j=0;j<i;++j)if(out.rows[j].info.id==r.info.id)return fail("strip_parameter_id_ambiguous");r.value=slot<double(*)(void*,uint32_t)>(ctrl,14)(ctrl,r.info.id);if(!std::isfinite(r.value)||r.value<0||r.value>1)return fail("strip_parameter_value_invalid");}

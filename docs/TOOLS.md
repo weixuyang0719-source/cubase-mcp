@@ -1,8 +1,8 @@
 # 工具索引
 
-普通 stdio 服务的三个配置共用同一套工具。表中标出该入口最早出现的配置，full 包含 core，maintenance 包含 full。core 为 49 个，full 为 79 个，maintenance 为 82 个。可选的 Codex 监听扩展单独注册。
+普通 stdio 服务的三个配置共用同一套工具。表中标出该入口最早出现的配置，full 包含 core，maintenance 包含 full。core 为 49 个，full 为 81 个，maintenance 为 84 个。可选的 Codex 监听扩展单独注册。
 
-无需安装即可查看 [full 模式的 79 份输入 Schema](tools.full.json)，这份快照来自独立环境里的真实 stdio 枚举。
+无需安装即可查看 [full 模式的 81 份输入 Schema](tools.full.json)，这份快照来自独立环境里的真实 stdio 枚举。
 
 需要精确字段时，在安装后运行 `python scripts/catalog.py --profile full --tool automation_edit`。换成 `--json tools.local.json` 可将完整 Schema 导出到新文件。命令只发起初始化和工具枚举，无需启动 Cubase。
 
@@ -104,11 +104,13 @@
 |`plugins_search`|core|是|查找插件|
 |`plugins_read_slots`|core|是|读取插槽和实例信息|
 |`plugin_load`|core|—|加载乐器或效果器|
-|`plugin_remove`|full|—|移除插件|
+|`plugin_remove`|full|—|移除插件，可用 `expected_plugin_id` 指定预期实例|
 |`plugin_slot_control`|core|—|控制插槽、顺序和预设|
 |`plugin_parameters_read`|core|是|查询参数、原生显示与归一化值|
 |`plugin_parameters_set`|core|—|指定参数单写或批写|
 |`instrument_preset_load`|full|—|给乐器加载受支持的音色|
+|`synth_patch`|full|—|[音色编辑](SYNTH.md)、文件对比、试听与实例应用|
+|`kontakt_rack`|full|—|[Kontakt 8](UPGRADE-1.3.md) 槽位、快照、控制映射与 MIDI 路由|
 
 ## 采样、导入导出与批处理
 

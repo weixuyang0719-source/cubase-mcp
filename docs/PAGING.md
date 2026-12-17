@@ -1,4 +1,4 @@
-# 1.2.0 大工程对照指南
+# 大工程对照指南
 
 这轮优先看两件事。拖动时最长会卡多久。连续读写时，下一次读取能否看见刚才的改动。
 
@@ -7,6 +7,8 @@
 1. 按 [构建说明](../native/README.md) 编译，在空闲时段安装并正常重启 Cubase。请保留旧桥及原有工程。
 2. 从仓库根目录重新安装 Python 包，断开并重连客户端的 Cubase MCP 服务。已打开的长连接会保留原先导入的 Python 模块。
 3. 核对 `cubase_status` 和自己的 `native/build/build.json`。用 `scripts/catalog.py --tool arrangement_read` 查看工具定义，`limit` 默认 32、最小 1，已移除 128 的上限。新桥可向客户端报告 `audio_geometry_page_v1`。装有旧版 Python 的会话即使能看到新桥，也可能走旧读取路径。
+
+1.3.0 还会识别 `audio_geometry_detail_v1` 和 `track_row_views_v1`。在同一批次内复用已知的事件路径。音量、静音、淡化与时间仍读当前值。可连续查同轨六个 ID，再移动其中一颗并重新查询。记录是否找回正确的对象，尤其要防止原位置上的另一颗事件被当成目标。
 
 ## 在可丢弃工程里测试
 

@@ -29,16 +29,20 @@ struct Calls { long long walks = 0, iterator = 0, query = 0, getter = 0, tempo =
 static Calls& calls() { static Calls c; return c; }
 struct Frame { uintptr_t part = 0; double origin = 0; bool complete = false; const char* error = nullptr; std::vector<Row> rows; int expressionNotes = 0; };
 // One walk. Src: bool end(); void* next(); bool decode(void*, Row&). Each end()/next() is ONE host call.
-template <class Src> static bool walk(Src& src, Frame& f) {
+// D145. The before walk already proves ID uniqueness. Keep those ordinals
+// for this request only, never across a new host read or a subsequent edit.
+using EditRowIndex = std::unordered_map<uintptr_t,size_t>;
+template <class Src> static bool walk(Src& src, Frame& f, EditRowIndex* rowOf=nullptr) {
   auto& c = calls(); ++c.walks; f.rows.clear(); f.complete = false; f.expressionNotes = 0;
-  std::unordered_set<uintptr_t> seen; seen.reserve(src.sizeHint());
+  std::unordered_set<uintptr_t> seen;
+  if (rowOf) { rowOf->clear(); rowOf->reserve(src.sizeHint()); } else seen.reserve(src.sizeHint());
   try { f.rows.reserve(src.sizeHint()); } catch (...) { f.error = "tick_frame_allocation_failed"; return false; }
   for (;;) {
     ++c.iterator; if (src.end()) break;
     ++c.iterator; void* child = src.next(); if (!child) { f.error = "iterator_returned_null_before_end"; return false; }
     Row r; r.id = (uintptr_t)child;
     if (!src.decode(child, r)) { f.error = src.error ? src.error : "event_layout_unreadable"; return false; }
-    if (!seen.insert(r.id).second) { f.error = "duplicate_event_identity"; return false; }
+    if (!(rowOf ? rowOf->emplace(r.id, f.rows.size()).second : seen.insert(r.id).second)) { f.error = "duplicate_event_identity"; return false; }
     if (r.expression) ++f.expressionNotes;
     f.rows.push_back(r);
   }
@@ -200,15 +204,28 @@ static bool rowMatches(const Row& want, const Row& got, bool* exact) {
 }
 struct Verdict { bool ok = false; const char* error = nullptr; int changed = 0, inserted = 0, deleted = 0; bool ticksExact = true; std::vector<uintptr_t> newIds; };
 // ONE pass over the after array (hash lookups), O(n + k).
-static Verdict verify(const Frame& after, const Expected& x) {
+// Pure inserts leave old rows bit-exact. Refer to the immutable preimage
+// and its duplicate-checked ordinals rather than cloning every existing row.
+// Mixed edits still compare the fully projected mutable Expected.
+static Verdict verify(const Frame& after, const Expected& x, const Frame* pristine=nullptr, const EditRowIndex* ordinal=nullptr) {
   Verdict v; auto no = [&](const char* e) { v.error = e; v.ok = false; return v; };
   if (!after.complete) return no("after_frame_incomplete");
-  if (after.rows.size() != x.existing.size() + x.inserted.size()) return no("event_count_differs_from_expected");
+  if (pristine && (!ordinal || !pristine->complete || ordinal->size()!=pristine->rows.size() ||
+      !x.existing.empty() || !x.deleted.empty() || !x.touched.empty())) return no("insert_preimage_incomplete");
+  const auto retained = pristine ? pristine->rows.size() : x.existing.size();
+  if (after.rows.size() != retained + x.inserted.size()) return no("event_count_differs_from_expected");
   std::vector<char> used(x.inserted.size(), 0); size_t seenExisting = 0;
   auto bucketKey = [](const Row& r) { return ((unsigned long long)r.kind << 56) ^ ((unsigned long long)r.word << 40) ^ ((unsigned long long)(uint8_t)r.channel << 32) ^ (unsigned long long)(long long)std::llround(r.local); };
   std::unordered_multimap<unsigned long long, size_t> buckets; buckets.reserve(x.inserted.size());
   for (size_t k = 0; k < x.inserted.size(); ++k) buckets.emplace(bucketKey(x.inserted[k]), k);
   for (const auto& g : after.rows) {
+    if (pristine) {
+      const auto k = ordinal->find(g.id);
+      if (k!=ordinal->end()) {
+        if (k->second>=retained || !sameRow(pristine->rows[k->second],g)) return no("untouched_event_changed");
+        ++seenExisting; continue;
+      }
+    } else {
     auto it = x.existing.find(g.id);
     if (it != x.existing.end()) { ++seenExisting;
       if (!x.touched.count(g.id)) { if (!sameRow(it->second, g)) return no("untouched_event_changed"); continue; }   // R86: bit-exact
@@ -216,6 +233,7 @@ static Verdict verify(const Frame& after, const Expected& x) {
       if (g.local < 0 && it->second.local >= 0) return no("stored_tick_before_part_origin");   // R83
       continue; }
     if (x.deleted.count(g.id)) return no("deleted_event_still_present");
+    }
     bool found = false;
     auto range = buckets.equal_range(bucketKey(g));
     for (auto b = range.first; b != range.second; ++b) { size_t k = b->second; if (used[k]) continue; bool ex = true; Row w = x.inserted[k]; w.id = g.id; w.expression = g.expression; if (rowMatches(w, g, &ex)) { used[k] = 1; found = true; if (!ex) v.ticksExact = false; break; } }
@@ -223,7 +241,7 @@ static Verdict verify(const Frame& after, const Expected& x) {
     if (g.local < 0) return no("stored_tick_before_part_origin");   // R83: an insert never lands before the Part start
     v.newIds.push_back(g.id);
   }
-  if (seenExisting != x.existing.size()) return no("expected_event_missing");
+  if (seenExisting != retained) return no("expected_event_missing");
   v.inserted = (int)x.inserted.size(); v.deleted = (int)x.deleted.size(); v.ok = true; return v;
 }
 // Equality for Undo receipts: same ids, same tick-domain fields.

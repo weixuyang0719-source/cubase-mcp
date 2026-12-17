@@ -61,7 +61,7 @@ static void mixerSendFrame(FILE*f,void*channel){
 
 #include "mixer-solo-frame.hpp"
 #include "mixer-field-cas-core.hpp"
-static void inspectMixerChannelState(FILE*f,void*channels,bool overview=false){
+static void inspectMixerChannelState(FILE*f,void*channels,bool overview=false,bool omitSends=false){
  NativeProjectActivationRuntime runtime;auto a=runtime.snapshot();auto broker=runtime.brokerRoot();auto b=runtime.snapshot();
  if(!nativeActivationSameRegistry(a,b)||!runtime.brokerAvailable()||!a.activeRoot||broker!=a.activeRoot||a.busy||a.blocked){controlError(f,"stable_active_project_and_broker_required");return;}
  BridgeUnknown*project=pluginCurrentProjectIdentity();if(!project){controlError(f,"no_current_project_identity");return;}
@@ -92,11 +92,12 @@ static void inspectMixerChannelState(FILE*f,void*channels,bool overview=false){
    fputs(",\"display\":",f);if(formatted)emitUtf8(f,display);else fputs("null",f);
    fprintf(f,",\"display_whole\":%s,\"raw\":",whole?"true":"false");if(_finite(raw))fprintf(f,"%.9g",(double)raw);else fputs("null",f);
    fputs(",\"raw_unit\":\"native_parameter_value_not_display_units\"}",f);
-  }fputc(']',f);if(!overview){fputs(",\"sends\":",f);mixerSendFrame(f,ch);}fputc('}',f);
+  }fputc(']',f);if(!overview&&!omitSends){fputs(",\"sends\":",f);mixerSendFrame(f,ch);}fputc('}',f);
  }
  auto tail=runtime.snapshot();auto tailBroker=runtime.brokerRoot();bool stable=pluginSameProject(project)&&nativeActivationSameRegistry(a,tail)&&runtime.brokerAvailable()&&tailBroker==a.activeRoot;
  auto soloAfter=overview ? mixer_solo::Frame{} : mixer_solo::capture(channels);bool soloStable=!overview&&soloBefore==soloAfter;
  fputc(']',f);
+ if(omitSends)fputs(",\"sends_omitted\":true",f);
  if(!overview&&stable&&complete&&emitted==count)
   fprintf(f,",\"native_mute_solo_context\":\"%016llx\",\"native_fader_raw_cas\":true",soloContext.value());
  project->release();fprintf(f,",\"native_solo_frame_token\":\"%016llx\",\"native_solo_frame_complete\":%s,\"channels_reported\":%d,\"channels_total\":%d,\"complete_channel_census\":%s,\"same_project_verified\":%s,\"partial_observation\":%s,\"writes_performed\":0,\"audio_effect_verified\":false}",(unsigned long long)(soloStable?mixer_solo::hash(soloAfter):0),soloStable?"true":"false",emitted,count,complete&&emitted==count?"true":"false",stable?"true":"false",stable&&complete?"false":"true");
@@ -106,37 +107,81 @@ static void inspectMixerChannelState(FILE*f,void*channels,bool overview=false){
 // Use the precision Cubase reports after parsing the request.
 // Same formal volume parser/getter/edit bracket as controlRequest, for any real
 // channel exposing volume. Raw is only used for CAS and exact compensation.
+static bool mixerVolumeStamp(volume_wal::Transport& out){
+ __try{
+  NativeTransportState s{};const char* e=nullptr;
+  if(!readNativeTransport(s,&e))return false;
+  out.playing=s.playing;out.recording=s.recording;out.position=s.position;return true;
+ }__except(EXCEPTION_EXECUTE_HANDLER){return false;}
+}
 static void setMixerVolumeDb(FILE*f,void*channels,unsigned long long requestId,const char*op){
- unsigned pid=0,serial=0;unsigned long long root=0,epoch=0;float expected=0;double requested=0;int end=0;
- if(strlen(op)>512||sscanf_s(op,"set_mixer_volume_db:expected_pid=%u:expected_active_root=%llx:track_id=%llx-%u:expected_raw=%f:db=%lf%n",&pid,&root,&epoch,&serial,&expected,&requested,&end)!=6||!pid||!root||!epoch||!serial||!_finite(expected)||!_finite(requested)||requested< -60||requested>6){controlError(f,"invalid_mixer_volume_db_request");return;}
- int sendSlot=-1,sendEnd=0;char parameterKey[64]="volume";
- if(op[end]){if(sscanf_s(op+end,":send_slot=%d%n",&sendSlot,&sendEnd)!=1||op[end+sendEnd]||sendSlot<0||sendSlot>7){controlError(f,"invalid_mixer_send_slot");return;}sprintf_s(parameterKey,"Sends[%d]:volume",sendSlot);}
+ native_phases::next("validate");
+ volume_wal::Target target;
+ if(const auto* err=target.parse(op)){controlError(f,err);return;}
+ const auto pid=target.pid,serial=target.serial;const auto root=target.root,epoch=target.epoch;
+ const auto expected=target.expected;const auto requested=target.requested;
+ char parameterKey[64]="volume";
+ if(target.send>=0)sprintf_s(parameterKey,"Sends[%d]:volume",target.send);
+ const bool prepared=volume_wal::writer.active(requestId);
+ volume_wal::Transport fresh{};
+ if(prepared && (bridgeStopping || !mixerVolumeStamp(fresh) || bridgeStopping)){
+  controlError(f,"volume_intent_transport_unavailable");return;
+ }
  if(pid!=GetCurrentProcessId()||epoch!=controlEpoch){controlError(f,"mixer_volume_session_changed");return;}
  NativeProjectActivationRuntime runtime;auto a=runtime.snapshot();auto broker=runtime.brokerRoot();auto b=runtime.snapshot();
  if(!nativeActivationSameRegistry(a,b)||!runtime.brokerAvailable()||a.activeRoot!=root||broker!=root||a.busy||a.blocked){controlError(f,"mixer_volume_active_project_changed");return;}
- BridgeUnknown*project=pluginCurrentProjectIdentity();void*ch=pluginResolveChannel(channels,serial);
+ native_phases::next("resolve_project");
+    BridgeUnknown*project=pluginCurrentProjectIdentity();native_phases::next("resolve_channel");
+    void*ch=pluginResolveChannel(channels,serial);
  if(!project||!ch){if(project)project->release();controlError(f,"mixer_volume_project_or_channel_unavailable");return;}
- BridgeUnknown*p=parameterInScope(ch,parameterKey,nullptr,0,nullptr);BridgeUnknown*identity=p?pluginStandardIdentity(p):nullptr;
+ native_phases::next("resolve_parameter");
+    BridgeUnknown*p=parameterInScope(ch,parameterKey,nullptr,0,nullptr);native_phases::next("resolve_identity");
+    BridgeUnknown*identity=p?pluginStandardIdentity(p):nullptr;
  if(!p||!identity){if(p)p->release();if(identity)identity->release();project->release();controlError(f,"mixer_volume_parameter_unavailable");return;}
- float before=instrumentLoadRaw(p);char beforeText[1024]{};bool whole=false;bool beforeRead=instrumentLoadDisplay(p,beforeText,sizeof(beforeText),&whole);
+ native_phases::next("read_before");
+    float before=instrumentLoadRaw(p);char beforeText[1024]{};bool whole=false;bool beforeRead=instrumentLoadDisplay(p,beforeText,sizeof(beforeText),&whole);
  if(!_finite(before)||before!=expected||!beforeRead||!whole){identity->release();p->release();project->release();controlError(f,"mixer_volume_expected_raw_or_display_changed");return;}
- wchar_t journalPath[1024];swprintf_s(journalPath,L"%lscontrol-journal.jsonl",bridgeDir);FILE*j=nullptr;_wfopen_s(&j,journalPath,L"ab");
+ FILE*j=nullptr;
+ if(prepared){
+    native_phases::next("journal_handoff");
+    if(!bridgeStopping)j=volume_wal::writer.take(requestId,op,fresh);
+    if(!j){identity->release();p->release();project->release();controlError(f,"volume_intent_context_changed");return;}
+ }else{
+ native_phases::next("journal_open");
+    wchar_t journalPath[1024];swprintf_s(journalPath,L"%lscontrol-journal.jsonl",bridgeDir);_wfopen_s(&j,journalPath,L"ab");
  if(!j){identity->release();p->release();project->release();controlError(f,"journal_unavailable");return;}
- bool durable=fprintf(j,"{\"request\":%llu,\"kind\":\"mixer_volume_db\",\"phase\":\"before\",\"track_id\":\"%llx-%u\",\"before_raw\":%.9g,\"requested_db\":%.17g}\n",requestId,epoch,serial,(double)before,requested)>0&&fflush(j)==0&&_commit(_fileno(j))==0;
+ native_phases::next("journal_prepare_commit");
+    bool durable=fprintf(j,"{\"request\":%llu,\"kind\":\"mixer_volume_db\",\"phase\":\"before\",\"track_id\":\"%llx-%u\",\"before_raw\":%.9g,\"requested_db\":%.17g}\n",requestId,epoch,serial,(double)before,requested)>0&&fflush(j)==0&&_commit(_fileno(j))==0;
  if(!durable){fclose(j);identity->release();p->release();project->release();controlError(f,"mixer_volume_write_ahead_not_durable");return;}
- wchar_t text[64]{};swprintf_s(text,L"%.9f",requested);
- slot<void(*)(void*,bool)>(p,15)(p,true);slot<void(*)(void*,const wchar_t*,bool)>(p,18)(p,text,true);
- BridgeUnknown*again=parameterInScope(ch,parameterKey,nullptr,0,nullptr);BridgeUnknown*againIdentity=again?pluginStandardIdentity(again):nullptr;
+ }
+ native_phases::next("edit_begin");
+    wchar_t text[64]{};swprintf_s(text,L"%.9f",requested);
+ slot<void(*)(void*,bool)>(p,15)(p,true);native_phases::next("set_notify");
+    slot<void(*)(void*,const wchar_t*,bool)>(p,18)(p,text,true);
+ native_phases::next("verify_identity");
+    BridgeUnknown*again=parameterInScope(ch,parameterKey,nullptr,0,nullptr);BridgeUnknown*againIdentity=again?pluginStandardIdentity(again):nullptr;
  auto tail=runtime.snapshot();auto tailBroker=runtime.brokerRoot();
  bool sameIdentity=again&&againIdentity==identity&&pluginSameProject(project)&&nativeActivationSameRegistry(a,tail)&&runtime.brokerAvailable()&&tailBroker==root;
- float after=again?instrumentLoadRaw(again):0;wchar_t rendered[256]{};int cap=256;if(again)slot<void(*)(void*,wchar_t*,int*)>(again,17)(again,rendered,&cap);rendered[255]=0;
+ native_phases::next("read_display");
+    float after=again?instrumentLoadRaw(again):0;wchar_t rendered[256]{};int cap=256;if(again)slot<void(*)(void*,wchar_t*,int*)>(again,17)(again,rendered,&cap);rendered[255]=0;
  const auto reading=mixer_volume_display::read(rendered);
- char observedText[1024]{};bool observedWhole=false;bool observedRead=again?instrumentLoadDisplay(again,observedText,sizeof(observedText),&observedWhole):false;
+ char observedText[1024]{};bool observedWhole=false;// Slot 17 just returned the same 256-unit buffer used by instrumentLoadDisplay.
+ // Parse and report one observation. Keep the independent read after edit-end.
+ bool observedRead=again?instrumentLoadUtf8(rendered,observedText,sizeof(observedText),&observedWhole):false;
  bool accepted=sameIdentity&&_finite(after)&&observedRead&&observedWhole&&mixer_volume_display::matches(reading,requested);
- bool rolledBack=false;if(!accepted&&sameIdentity){slot<void(*)(void*,float,bool)>(p,29)(p,before,true);rolledBack=instrumentLoadRaw(p)==before;}
- float finalRaw=instrumentLoadRaw(p);slot<void(*)(void*,bool)>(p,15)(p,false);
- char afterText[1024]{};bool afterWhole=false;bool afterRead=again?instrumentLoadDisplay(again,afterText,sizeof(afterText),&afterWhole):false;
- fprintf(j,"{\"request\":%llu,\"kind\":\"mixer_volume_db\",\"phase\":\"complete\",\"accepted\":%s,\"after_raw\":",requestId,accepted?"true":"false");if(again&&_finite(after))fprintf(j,"%.9g",(double)after);else fputs("null",j);fputs(",\"final_raw\":",j);if(_finite(finalRaw))fprintf(j,"%.9g",(double)finalRaw);else fputs("null",j);fprintf(j,",\"rolled_back\":%s}\n",rolledBack?"true":"false");fflush(j);_commit(_fileno(j));fclose(j);
+ bool rolledBack=false;if(!accepted&&sameIdentity){native_phases::next("restore");slot<void(*)(void*,float,bool)>(p,29)(p,before,true);rolledBack=instrumentLoadRaw(p)==before;}
+ native_phases::next("edit_end");
+    float finalRaw=instrumentLoadRaw(p);slot<void(*)(void*,bool)>(p,15)(p,false);
+ native_phases::next("read_after");
+    char afterText[1024]{};bool afterWhole=false;bool afterRead=again?instrumentLoadDisplay(again,afterText,sizeof(afterText),&afterWhole):false;
+ native_phases::next("journal_complete");
+    fprintf(j,"{\"request\":%llu,\"kind\":\"mixer_volume_db\",\"phase\":\"complete\",\"accepted\":%s,\"after_raw\":",requestId,accepted?"true":"false");if(again&&_finite(after))fprintf(j,"%.9g",(double)after);else fputs("null",j);fputs(",\"final_raw\":",j);if(_finite(finalRaw))fprintf(j,"%.9g",(double)finalRaw);else fputs("null",j);fprintf(j,",\"rolled_back\":%s,\"prepared_intent\":%s,\"before_raw\":%.9g}\n",rolledBack?"true":"false",prepared?"true":"false",(double)before);
+ // The original completion flush is advisory. Keep that contract and expose
+ // any failed async flush on the following timing record. Pre-write is strict.
+ const bool transferred=accepted&&pendingReply.takeAfterJournal(j,requestId,false);
+ if(!transferred){fflush(j);_commit(_fileno(j));fclose(j);}
+ native_phases::next("emit_release");
+    fprintf(f,"\"post_journal_at_publication\":%s,",transferred?"true":"false");
  fprintf(f,"\"ok\":%s,\"track_id\":\"%llx-%u\",\"key\":\"%s\",\"before_raw\":%.9g,\"after_raw\":",accepted?"true":"false",epoch,serial,parameterKey,(double)before);if(again&&_finite(after))fprintf(f,"%.9g",(double)after);else fputs("null",f);
  fputs(",\"final_raw\":",f);if(_finite(finalRaw))fprintf(f,"%.9g",(double)finalRaw);else fputs("null",f);fprintf(f,",\"requested_db\":%.17g,\"accepted_db\":",requested);if(accepted)fprintf(f,"%.17g",reading.db);else fputs("null",f);
  fputs(",\"observed_db_before_restore\":",f);if(reading.known)fprintf(f,"%.17g",reading.db);else fputs("null",f);

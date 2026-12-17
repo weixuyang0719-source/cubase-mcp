@@ -1,8 +1,47 @@
+#include <unordered_set>
 #pragma once
 #include "bridge-edit-ambient.hpp"
 #include "plugin-lane-no-menu-native.hpp"
 struct PluginLaneParameterFrame {std::vector<StripStandardSnapshotRow>rows;};
-static bool pluginLaneParameterCapture(BridgeUnknown*controller,PluginLaneParameterFrame&frame){int n=slot<int(*)(void*)>(controller,8)(controller);if(n<1||n>4096)return false;frame.rows.resize(n);for(int i=0;i<n;++i){auto&r=frame.rows[i];if(slot<Result(*)(void*,int,ControllerParameterInfo*)>(controller,9)(controller,i,&r.info)!=OK)return false;r.value=slot<double(*)(void*,uint32_t)>(controller,14)(controller,r.info.id);if(!std::isfinite(r.value)||r.value<0||r.value>1)return false;for(int j=0;j<i;++j)if(frame.rows[j].info.id==r.info.id)return false;}return slot<int(*)(void*)>(controller,8)(controller)==n;}
+// Ppx state tokens include the entire fixed buffer. Align this private
+// snapshot with controllerLabelEqual without changing the plug-in buffer.
+template<size_t N> static void pluginLaneCanonicalLabel(char16_t (&text)[N]) noexcept {
+ size_t i=0;
+ while(i<N && text[i]) ++i;
+ if(i<N) {
+  ++i;
+  for(;i<N;++i) text[i]=0;
+ }
+}
+// The VST3 controller supplies its own parameter count. Keep a complete
+// ordered snapshot and reject duplicates in one pass. Do not trust the
+// count for a giant up-front allocation if a plug-in reports corrupt data.
+static bool pluginLaneParameterCapture(BridgeUnknown* controller, PluginLaneParameterFrame& frame) {
+ if(!controller) return false;
+ const int n=slot<int(*)(void*)>(controller,8)(controller);
+ if(n<1) return false;
+ try {
+  std::unordered_set<uint32_t> ids;
+  const auto initial=static_cast<size_t>(n<8192?n:8192);
+  ids.reserve(initial);
+  frame.rows.clear();
+  frame.rows.reserve(initial);
+  for(int i=0;i<n;++i) {
+   frame.rows.emplace_back();
+   auto& r=frame.rows.back();
+   if(slot<Result(*)(void*,int,ControllerParameterInfo*)>(controller,9)(controller,i,&r.info)!=OK
+      || !ids.insert(r.info.id).second) return false;
+   pluginLaneCanonicalLabel(r.info.title);
+   pluginLaneCanonicalLabel(r.info.shortTitle);
+   pluginLaneCanonicalLabel(r.info.units);
+   r.value=slot<double(*)(void*,uint32_t)>(controller,14)(controller,r.info.id);
+   if(!std::isfinite(r.value)||r.value<0||r.value>1) return false;
+  }
+  return slot<int(*)(void*)>(controller,8)(controller)==n;
+ } catch(const std::bad_alloc&) {
+  return false;
+ }
+}
 static bool pluginLaneParameterSame(const PluginLaneParameterFrame&a,const PluginLaneParameterFrame&b){if(a.rows.size()!=b.rows.size())return false;for(size_t i=0;i<a.rows.size();++i)if(!stripStandardInfoEqual(a.rows[i].info,b.rows[i].info)||a.rows[i].value!=b.rows[i].value)return false;return true;}
 // Mutating disposable-fixture pilot; never used by the readonly binding operation.
 // Syntax: create_owned_plugin_automation_lane:<original-load-receipt-decimal>:<full-existing-binding-wire>

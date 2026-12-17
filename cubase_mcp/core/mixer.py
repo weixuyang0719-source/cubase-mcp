@@ -103,10 +103,20 @@ def _release(owner):
         _LAST_READ = None
 
 
-def read_mixer_state(session: MailboxSession, project: "Project") -> MixerState:
+def controls_wire(project: "Project") -> str:
+    """All nine controls and solo context. Use a full frame if already fetched here."""
+    from . import batch_scope
+    full = "inspect_mixer_channel_state"
+    reduced = "inspect_mixer_controls_state"
+    if reduced not in getattr(project, "capabilities", ()) or batch_scope.has_cached_read(full):
+        return full
+    return reduced
+
+
+def read_mixer_state(session: MailboxSession, project: "Project", *, controls_only=False) -> MixerState:
     global _LAST_READ
     _LAST_READ = None  # Release the earlier frame before reading a replacement.
-    raw = session.call("inspect_mixer_channel_state")
+    raw = session.call(controls_wire(project) if controls_only else "inspect_mixer_channel_state")
     state = _ObservedMixer(parse_mixer_state(raw, project))
     _LAST_READ = (ref(state, _release), raw)
     return state

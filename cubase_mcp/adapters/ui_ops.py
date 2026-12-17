@@ -579,6 +579,14 @@ def settle_prompts(lane: UiLane, unsaved: str, *, done: Callable[[], bool], seco
         modal = _lifecycle_windows(rows)
         if modal:
             d = _window_summary(modal[0])
+            # Closing a large Multi may display this native progress window
+            # after the close command. Let it vanish without answering.
+            if (len(modal) == 1 and d["rule"] is None
+                    and str(d.get("class") or "").startswith("SteinbergWindowClass")
+                    and _norm(d.get("title")).rstrip(".…") in ("卸载 mixconsole", "unloading mixconsole")
+                    and not _live(modal[0].get("buttons"))):
+                sleep(0.2)
+                continue
             if len(modal) == 1 and _stock_prompt(modal[0], target_window) and (
                     d["rule"] == "save_changes" or (d["rule"] == "keep_or_delete_new_files" and unsaved == "discard")):
                 answer = _UNSAVED_TO_ANSWER[unsaved] if d["rule"] == "save_changes" else "keep"

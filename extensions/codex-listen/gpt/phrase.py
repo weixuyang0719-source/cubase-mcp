@@ -32,7 +32,7 @@ def position(x):
     if type(x) in (float, int):
         return {'project_seconds': x}
     if x is None or isinstance(x, bool):
-        raise ValueError("Give both start and end, e.g. '5:2' to '9:4', or seconds.")
+        raise ValueError("Give both start and end, e.g. '59:2' to '63:4', or seconds.")
     return x
 
 def intervals(studio, session, project, sr, start, end, ranges, start_ppq, end_ppq):
@@ -123,7 +123,7 @@ class Ticket:
                 7:'unavailable',8:'abandoned',9:'stop_unconfirmed',10:'host_detached',11:'outcome_unknown',
                 12:'no_audio_evidence_stop_not_sent'}
 
-    def __init__(self, project, src, armed, state, located, target, began):
+    def __init__(self, project, src, armed, state, located, target, began, first_wanted=0):
         import mmap, os, secrets, struct
         from threading import Lock
         self.lock=Lock()
@@ -141,6 +141,7 @@ class Ticket:
             if any(page[:]):
                 raise Interrupted('phrase_ticket_collision')
             page[:120] = spec
+            struct.pack_into("<q",page,248,first_wanted)  # optional D112 start of requested audio
             self.page = page
         except BaseException:
             page.close()
@@ -186,6 +187,23 @@ class Ticket:
             row['native_stop'] = dict(state=observed,plan_request_id=str(request_id) if request_id else None,
                 play_reply_matched=bool(request_id and row.get('play_request_id')==str(request_id)),
                 stop_confirmed=bool(row.get('stopped')))
+            if status>=3:
+                # D109 native page tail, valid only after terminal publication.
+                # All-zero tail on older bridges. Do not read a pending writer.
+                first,first_qpc,observed,end,bits,detail,initial=struct.unpack_from('<qqQqIId',self.page,200)
+                if bits&1:
+                    row['native_stop'].update(first_sample=first,first_qpc=first_qpc,
+                        observed_block=observed,observed_end_sample=end,
+                        early_audio=bool(bits&4),early_prefetch=bool(bits&2),
+                        crossed_start=bool(bits&8),cursor_witness=bool(bits&16),
+                        late_preroll=bool(bits&32),first_block_prefetch=bool(bits&2))
+                    if bits&16:
+                        row['native_stop']['initial_cursor_seconds']=initial
+                if detail:
+                    row['native_stop']['detail']={1:'owner_changed',2:'tap_discontinuous_or_source_changed',
+                        3:'start_not_covered',4:'audio_predates_request',5:'initial_transport_unavailable_or_recording',
+                        6:'initial_play_not_observed',7:'initial_cursor_moved',
+                        8:'missing_start_witness',9:'operator_moved_back'}.get(detail,'unknown')
             if status in (3,9,11) and stamp>=self.clock0:
                 flags=self.word(184)
                 row['native_stop'].update(serial=serial,epoch=epoch,early_audio=bool(flags&1),
@@ -400,6 +418,10 @@ def restore(studio,project,original,located,began,dispatch,src,armed,row,reason,
                 raise Interrupted('cursor_changed')
         elif not guarded:
             check_idle(state,original,located,sr)
+        # A matching audio witness + same transport and confirmed stop prove
+        # the clip before we attempt the independent UI position restoration.
+        if guarded and not reason and row.get('stop_trigger')=='audio_witness' and row.get('stopped'):
+            row['capture_confirmed']=True
         origin = original['position_seconds']
         if abs(state['position_seconds']-origin)>1.1/sr:
             with measured(row,'restore'):
@@ -407,7 +429,7 @@ def restore(studio,project,original,located,began,dispatch,src,armed,row,reason,
         check_idle(state,original,origin,sr)
         row['restored'] = True
 
-def perform(studio,project,original,src,group,preroll,grace,cancel,row):
+def perform(studio,project,original,src,group,preroll,grace,cancel,row,confirmed=None):
     sr = src['sample_rate']
     a,b,items = group
     located = max(0.,a/sr-preroll)
@@ -435,7 +457,7 @@ def perform(studio,project,original,src,group,preroll,grace,cancel,row):
                 buffers = [Buffer(src,armed['cursor'],item) for item in items]
                 began = time.monotonic()
                 if getattr(project,'supports',lambda _:False)('transport_phrase_begin'):
-                    ticket = Ticket(project,src,armed,original,located,b,began)
+                    ticket = Ticket(project,src,armed,original,located,b,began,a)
                     row['stop_mode'] = 'scoped_audio_witness'
                 else:
                     row['stop_mode'] = 'legacy_mailbox'
@@ -486,6 +508,9 @@ def perform(studio,project,original,src,group,preroll,grace,cancel,row):
                 except Exception as e:
                     row['cleanup'] = str(e)
                     if not row.get('failure'):
+                        if (confirmed is not None and row.get('capture_confirmed') and
+                                not cancel.is_set() and not isinstance(e,MemoryError)):
+                            confirmed.extend([x.finish() for x in buffers])
                         raise
                 finally:
                     if ticket:
@@ -533,10 +558,14 @@ def linear_pass(studio,project,original,sr,meta):
             raise
         meta['cycle_restored']=True
 
-def run(studio,source,start,end,ranges,start_ppq,end_ppq,preroll,grace,delivery,cancel,clock,stats):
+def run(studio,source,start,end,ranges,start_ppq,end_ppq,preroll,grace,delivery,cancel,clock,stats,
+        pin=None,match_loudness=False,pair_delivery="audio"):
     rows,clips = [],[]
+    delivering=False
     meta = dict(action='phrase',delivery=delivery,passes=rows,timing=stats)
     try:
+        if (delivery in ("pair","pin") and pin not in ("A","B")) or (match_loudness and delivery!="pair"):
+            raise ValueError("Use pin=A or B for pin/pair. Loudness matching requires a pair.")
         if studio is None:
             raise Interrupted('studio_unavailable')
         if not all(math.isfinite(v) and v>=0 for v in (preroll,grace)):
@@ -564,13 +593,15 @@ def run(studio,source,start,end,ranges,start_ppq,end_ppq,preroll,grace,delivery,
                 for group in groups:
                     row = {}
                     rows.append(row)
-                    clips.extend(perform(studio,project,idle,src,group,preroll,grace,cancel,row))
+                    clips.extend(perform(studio,project,idle,src,group,preroll,grace,cancel,row,clips))
             if c.latest(src)['status']!='ok' or cancel.is_set():
                 raise Interrupted('source_changed_or_cancelled')
         clips.sort(key=lambda pair:pair[0]['index'])
         meta.update(status='ok',clips=[m for m,_ in clips],restored=True)
         stats['before_delivery_ms'] = ms(clock)
-        result=listen.reply(meta,clips,delivery)
+        delivering=True
+        result=(listen.pin_phrase(meta,clips,src,pin,delivery,match_loudness,pair_delivery,cancel)
+                if pin else listen.reply(meta,clips,delivery))
         stats['delivery_ms']=round(ms(clock)-stats['before_delivery_ms'],3)
         stats['server_ms']=ms(clock)
         # CallToolResult may have validated a copy of the structured content.
@@ -586,4 +617,33 @@ def run(studio,source,start,end,ranges,start_ppq,end_ppq,preroll,grace,delivery,
         if rows:
             meta['restored'] = all(r.get('restored') for r in rows) and meta.get('cycle_restored',True)
             meta['retry'] = 'No automatic replay. Inspect passes and transport first.'
-        return listen.reply(meta)
+        # Previous verified passes survive a later failure. Never retry a
+        # delivery, play, seek or stop. Never deliver an ambiguous current pass.
+        safe=False
+        if clips and not delivering and not cancel.is_set() and not isinstance(e,MemoryError):
+            try:
+                safe=c.latest(src)['status']=='ok' and not cancel.is_set()
+            except Exception:
+                safe=False
+        last=rows[-1] if rows else {}
+        native=last.get('native_stop',{})
+        maybe_playing=bool(rows and ('play_dispatch_ms' in last or 'play_request_id' in last)
+                           and not last.get('stopped'))
+        header=dict(action='phrase',status=meta['status'],reason=meta['reason'],
+                    playback_may_be_active=maybe_playing,restored=meta.get('restored',False),
+                    stop_state=native.get('state'),stop_detail=native.get('detail'),
+                    completed_indexes=meta['completed_indexes'],delivered_indexes=[],
+                    audio_collected='audio_ready_ms' in last)
+        if 'first_sample' in native: header['first_sample']=native['first_sample']
+        info={**header,**meta}
+        if pin:
+            info.update(pin=pin, pin_committed=bool(meta.get("pinned")))
+        if safe and delivery not in ("pin","pair"):
+            clips.sort(key=lambda pair:pair[0]['index'])
+            info.update(clips=[m for m,_ in clips],delivered_indexes=[m['index'] for m,_ in clips])
+            try:
+                return listen.reply(info,clips,delivery)
+            except Exception as err:
+                info.pop('clips',None)
+                info.update(delivered_indexes=[],delivery_error=type(err).__name__)
+        return listen.reply(info)

@@ -619,6 +619,53 @@ def _read_scoped_audio_event(
     }
 
 
+def _target_detail(session, project, selector, event_path, event_ref, grid_out=None):
+    """One fresh, read-only target observation. Never issue an edit token or certify peers here."""
+    from ..core import batch_scope
+    with batch_scope.fresh_reads():
+        command = f"{_SOURCE_FILES_INSPECT}:detail:{selector}"
+        if grid_out is None:
+            data = session.call(command, defer=False)
+        else:
+            from ..core.arrangement import read_with_grid
+            data, frame = read_with_grid(session, project, command)
+            if frame is not None:
+                grid_out.append(frame)
+    if (data.get("host_fault") or data.get("executed") == "unknown" or data.get("setter_called") is True
+            or any(k in data and data[k] != v for k, v in (("pid", project.pid), ("thread", project.thread),
+                   ("build_id", project.build_id), ("active_root", project.root)))):
+        raise BridgeError("Cubase changed or could not verify the audio detail request.", request_id=data.get("id"))
+    row = data.get("detail")
+    files = data.get("source_files")
+    if (not all(data.get(k) is True for k in ("ok", "read_only", "live_event_source_file_path_join",
+                "two_source_file_frames_identical", "target_audio_frame_unchanged", "project_history_unchanged"))
+            or data.get("setter_called") is not False or data.get("active_root") != project.root
+            or data.get("event_id") != event_ref or not isinstance(row, dict)
+            or row.get("event_id") != event_ref or row.get("event_path") != event_path
+            or not isinstance(row.get("name"), str) or not isinstance(row.get("state_token"), str)
+            or not _TOKEN64.fullmatch(row["state_token"])
+            or not all(type(row.get(k)) in (float, int) and math.isfinite(row[k]) for k in
+                       ("source_sample_rate", "project_start_seconds", "project_end_seconds"))
+            or row["source_sample_rate"] <= 0 or row["project_start_seconds"] > row["project_end_seconds"]
+            or not all(type(row.get(k)) is bool for k in ("Move_source_units_eligible", "Trim_source_units_eligible"))
+            or not isinstance(files, dict) or files.get("complete") is not True
+            or not isinstance(files.get("files"), list) or not files["files"]
+            or any(not isinstance(x, dict) or not isinstance(x.get("absolute_path"), str)
+                   or not x["absolute_path"] for x in files["files"])):
+        return None
+    for cap, key, wanted in (
+            (_PROPS_INSPECT, "properties", ("muted", "gain_db", "gain_native_linear", "gain_silent",
+                                            "editable_gain_min_db", "editable_gain_max_db")),
+            (_FADES_INSPECT, "fades", ("crossfade_linked", "fade_in_seconds", "fade_out_seconds",
+                                       "fade_in_curve_shape", "fade_out_curve_shape"))):
+        if project.supports(cap):
+            part = row.get(key)
+            if (not isinstance(part, dict) or part.get("event_ref") != event_ref
+                    or part.get("state_token") != row["state_token"] or any(k not in part for k in wanted)):
+                return None
+    return data
+
+
 def read_audio_event(
     session: MailboxSession,
     project: Project,
@@ -626,6 +673,7 @@ def read_audio_event(
     event_ref: str,
     *,
     require_edit_token: bool = False,
+    _grid_out: list[dict] | None = None,
     peers: list[dict[str, Any]] | None = None,
     details: bool | None = None,
 ) -> AudioEventDetail:
@@ -640,36 +688,43 @@ def read_audio_event(
     if not _HANDLE.fullmatch(event_ref) or not event_path:
         raise ValueError("Invalid audio event identity.")
     selector = _event_wire(project, event_path, event_ref)
-    geom = session.call(f"inspect_audio_event_geometry:{selector}")
-    if (
-        not require_edit_token
-        and geom.get("ok") is False
-        and geom.get("error") == "non_generic_or_uncontextualized_project_child"
-        and geom.get("preflight_stage") == "first_graph_capture"
-        and project.supports(_SCOPED_CONTEXT_INSPECT)
-        and project.supports(_SOURCE_FILES_INSPECT)
-    ):
-        return _read_scoped_audio_event(session, project, event_path, event_ref)
-    row = geom.get("event")
-    if (
-        geom.get("ok") is not True
-        or geom.get("two_complete_snapshots_stable") is not True
-        or not isinstance(row, dict)
-        or row.get("event_id") != event_ref
-        or not isinstance(row.get("state_token"), str)
-        or not _TOKEN64.fullmatch(row["state_token"])
-    ):
-        raise BridgeError(
-            geom.get("error") or "Cubase could not verify this audio event's geometry.",
-            request_id=geom.get("id"),
-        )
+    bundle = None
+    if details and not require_edit_token and peers is None and project.supports("audio_geometry_detail_v1"):
+        bundle = _target_detail(session, project, selector, event_path, event_ref, _grid_out)
+    if bundle:
+        row, src = bundle["detail"], bundle
+    else:
+        geom = session.call(f"inspect_audio_event_geometry:{selector}")
+        if (
+            not require_edit_token
+            and geom.get("ok") is False
+            and geom.get("error") == "non_generic_or_uncontextualized_project_child"
+            and geom.get("preflight_stage") == "first_graph_capture"
+            and project.supports(_SCOPED_CONTEXT_INSPECT)
+            and project.supports(_SOURCE_FILES_INSPECT)
+        ):
+            return _read_scoped_audio_event(session, project, event_path, event_ref)
+        row = geom.get("event")
+        if (
+            geom.get("ok") is not True
+            or geom.get("two_complete_snapshots_stable") is not True
+            or not isinstance(row, dict)
+            or row.get("event_id") != event_ref
+            or not isinstance(row.get("state_token"), str)
+            or not _TOKEN64.fullmatch(row["state_token"])
+        ):
+            raise BridgeError(
+                geom.get("error") or "Cubase could not verify this audio event's geometry.",
+                request_id=geom.get("id"),
+            )
     start = float(row["project_start_seconds"])
     end = float(row["project_end_seconds"])
-    if peers is not None and isinstance(geom.get("all_Audio_events"), list):
+    if not bundle and peers is not None and isinstance(geom.get("all_Audio_events"), list):
         peers.extend(r for r in geom["all_Audio_events"] if isinstance(r, dict))
     files: list[str] = []
     try:
-        src = session.call(f"{_SOURCE_FILES_INSPECT}:{selector}") if details else {}
+        if not bundle:
+            src = session.call(f"{_SOURCE_FILES_INSPECT}:{selector}") if details else {}
         if src.get("ok") is True and isinstance((src.get("source_files") or {}).get("files"), list):
             for entry in src["source_files"]["files"]:
                 if isinstance(entry, dict) and isinstance(entry.get("absolute_path"), str):
@@ -692,14 +747,14 @@ def read_audio_event(
         return detail
     if project.supports(_PROPS_INSPECT):
         try:
-            props = read_audio_event_properties(session, project, event_ref)
+            props = dict(row["properties"]) if bundle else read_audio_event_properties(session, project, event_ref)
             props.pop("state_token", None)
             detail["properties"] = props
         except BridgeError:
             pass
     if project.supports(_FADES_INSPECT):
         try:
-            fades = read_audio_event_fades(session, project, event_ref)
+            fades = dict(row["fades"]) if bundle else read_audio_event_fades(session, project, event_ref)
             fades.pop("state_token", None)
             detail["fades"] = fades
         except BridgeError:

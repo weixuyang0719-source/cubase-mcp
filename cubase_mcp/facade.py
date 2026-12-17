@@ -21,6 +21,7 @@ import json
 import math
 import os
 import tempfile
+from .system_paths import folder as system_folder
 from pathlib import Path, PureWindowsPath
 import re
 import time
@@ -220,7 +221,7 @@ from .adapters.wav_verify_ops import TerminalSignal, WavBaselineStore, inspect_w
 from .core import transaction as _txn
 from .core import cooperation as _cooperation
 from .core import resource_pressure as _pressure
-from .core.arrangement import read_arrangement, read_audio_starts
+from .core.arrangement import read_arrangement, read_audio_starts, read_with_grid, track_midi_bounds
 from .core.audio_import import import_local_wav
 from .core.automation import (
     AutomationPointEdit,
@@ -246,6 +247,7 @@ from .core.control_values import ControlValueEdit, edit_control_values
 from .core.host import (
     HEX_HANDLE,
     TRACK_ROWS,
+    track_rows_wire,
     Cubase,
     Part,
     Project,
@@ -831,15 +833,84 @@ def _remember_root_path(out) -> None:
 _CHANNEL_RESOLUTIONS: list[dict] = []
 
 
+from .core import instance_identity as _identity  # noqa: E402
+
+
 def _remember_channel_names(channels) -> None:
     for ch in channels or []:
         parts = str(ch.get("id") or "").split(".")
         if len(parts) == 4 and isinstance(ch.get("name"), str) and ch["name"]:
             _CHANNEL_NAMES[(parts[0], parts[1], parts[3])] = (parts[2], ch["name"])
+    _identity.note_channels(channels)
 
 
-def read_mixer_state(session, project):
-    state = _read_mixer_state_raw(session, project)
+def _proven_remap(old_channel_id: str) -> str | None:
+    """_CHANNEL_ID_REMAP[old] when a native track join proved it (core/instance_identity); an entry without that
+    proof (a name-only mapping left by older code) is dropped, never followed. Every consumer of the table reads
+    it through here."""
+    new = _CHANNEL_ID_REMAP.get(old_channel_id) if isinstance(old_channel_id, str) else None
+    if new is None:
+        return None
+    if _identity.proven_reissue(old_channel_id) == new:
+        return new
+    _CHANNEL_ID_REMAP.pop(old_channel_id, None)
+    return None
+
+
+def _note_track_join(channel_id: str | None, track_ref: str | None) -> None:
+    """Remember a native track->channel join that was read anyway (no request; bookkeeping must never fail a tool)."""
+    try:
+        _identity.note_track_channel(channel_id, track_ref)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _track_channel_join(session, project, track_ref: str) -> str | None:
+    """resolve_track_mixer_channel_id, remembering the join as the evidence a later channel-ID re-issue needs."""
+    joined = resolve_track_mixer_channel_id(session, project, track_ref)
+    _note_track_join(joined, track_ref)
+    return joined
+
+
+def _gone_channel_successor(project, old_channel_id: str, channels, session=None,
+                            *, instance_candidate: bool = False) -> tuple[str | None, str, str | None]:
+    """(current channel ID | None, reason code, remembered name) for a mixer channel ID that is no longer listed.
+
+    A successor is named only when (a) this server observed the project being de-activated after the ID was issued
+    and no ID of that age survived, AND (b) the project track the old ID was natively joined to is, asked now, joined
+    to a listed channel that did not exist beside the old ID. (b) costs ONE read-only
+    inspect_project_track_mixer_identity for this one ID, only on this path (the ID is already gone); success is
+    kept in _CHANNEL_ID_REMAP so it is asked once. Same name, same role and an observed re-activation are NOT enough:
+    a track deleted and re-created under the name, or renamed while a new track took the name, is never a successor.
+
+    `instance_candidate` provides a same-name/same-role hint for diagnostics only (reason NAME_CANDIDATE).
+    Old object selectors must never follow such a hint or save it as a channel translation."""
+    parts = old_channel_id.split(".") if isinstance(old_channel_id, str) else []
+    if len(parts) != 4 or (parts[0], parts[1], parts[2]) != (str(project.pid), str(project.thread), project.root):
+        return None, "other_project_or_host", None
+    known = _CHANNEL_NAMES.get((parts[0], parts[1], parts[3]))
+    name = known[1] if known and known[0] == project.root else None
+    listing = list(channels or [])
+    ref, why = _identity.reissue_track(old_channel_id, listing)
+    if ref is None:
+        if why == _identity.NO_TRACK_EVIDENCE and instance_candidate:
+            cand, cand_why = _identity.name_candidate(old_channel_id, name, listing)
+            if cand is not None and cand.startswith(f"{project.id}."):
+                return cand, cand_why, name
+        return None, why, name
+    if session is None:
+        return None, why, name
+    with _batch_scope.fresh_reads():
+        joined = resolve_track_mixer_channel_id(session, project, ref)
+    new_ch, why = _identity.confirm_reissue(old_channel_id, joined, listing)
+    if new_ch is not None:
+        _CHANNEL_ID_REMAP[old_channel_id] = new_ch
+    return new_ch, why, name
+
+
+def read_mixer_state(session, project, *, controls_only=False):
+    state = (_read_mixer_state_raw(session, project, controls_only=True)
+             if controls_only else _read_mixer_state_raw(session, project))
     try:
         _remember_channel_names(state.get("channels"))
     except Exception:  # noqa: BLE001 - bookkeeping only
@@ -880,6 +951,18 @@ def _remember_plugin(
         if kn:
             t_name = kn[1]
     prev = _PLUGIN_REGISTRY.get(plugin_id) or {}
+    new_class = class_id.upper() if isinstance(class_id, str) and class_id else None
+    if new_class and prev.get("class_id") and prev["class_id"] != new_class:
+        # The same id string (channel, slot, node AND controller) now names a plug-in of another class: Cubase reused
+        # both addresses for a different plug-in. Nothing remembered under this id describes it.
+        from .adapters.plugin_ops import forget_published
+        from .core.param_display import forget_unit_names
+        forget_published(plugin_id)
+        forget_unit_names(plugin_id)
+        _EDITED_PLUGINS.discard(plugin_id)
+        if not name:
+            _PLUGIN_NAMES.pop(plugin_id, None)
+        prev = {"track_name": prev.get("track_name")}
     rec = {
         "project_id": proj_id,
         "ch_id": ch_id,
@@ -894,23 +977,158 @@ def _remember_plugin(
     if plugin_id not in _PLUGIN_REGISTRY and len(_PLUGIN_REGISTRY) >= _PLUGIN_REGISTRY_MAX:
         _PLUGIN_REGISTRY.pop(next(iter(_PLUGIN_REGISTRY)))
     _PLUGIN_REGISTRY[plugin_id] = rec
+    # Every caller passes an id Cubase reported just now. An older alias FROM this exact id (the instance once moved
+    # away, and the addresses were reused here since) must not redirect the id that is live again.
+    _PLUGIN_ID_ALIAS.pop(plugin_id, None)
 
 
 _STEPPED_POINTS_TEXT = ("This is a stepped (switch/choice) parameter: its automation lane exists, but this Cubase bridge "
                         "reads and writes automation points only on continuous parameters "
                         "(continuous_native_parameter_range_not_observed_0_32767). Draw these points in Cubase, "
                         "or automate a continuous parameter. Nothing was written to the lane.")
+_SAME_INSTANCE_REASON = ("same plug-in instance, found in another slot / under its channel's re-issued ID by its node "
+                         "and controller tokens (and class)")
 _RELOCATING: ContextVar[bool] = ContextVar("cubase_plugin_relocating", default=False)
 _AUTO_EDIT_WRAPPED: ContextVar[bool] = ContextVar("cubase_auto_edit_wrapped", default=False)
 
 
 def _alias_plugin_id(old: str, new: str) -> None:
     if old == new:
+        _PLUGIN_ID_ALIAS.pop(old, None)
         return
+    # Remove any outgoing alias from `new` (e.g. slot moved 0 -> 2 -> 0) and avoid self-aliases.
+    _PLUGIN_ID_ALIAS.pop(new, None)
     for k, v in list(_PLUGIN_ID_ALIAS.items()):
         if v == old:  # keep chains short
-            _PLUGIN_ID_ALIAS[k] = new
+            if k == new:
+                _PLUGIN_ID_ALIAS.pop(k, None)
+            else:
+                _PLUGIN_ID_ALIAS[k] = new
     _PLUGIN_ID_ALIAS[old] = new
+
+
+def _forget_plugin_entries(predicate: Callable[[str], bool], *, keep: str | None = None) -> None:
+    """Drop stale aliases, registry rows, names, edited markers, published lists and unit names matching predicate."""
+    from .adapters.plugin_ops import forget_published
+    from .core.param_display import forget_unit_names
+
+    for old, new in list(_PLUGIN_ID_ALIAS.items()):
+        if (predicate(old) or predicate(new)) and new != keep:
+            _PLUGIN_ID_ALIAS.pop(old, None)
+    for pid in [k for k in _PLUGIN_REGISTRY if predicate(k) and k != keep]:
+        _PLUGIN_REGISTRY.pop(pid, None)
+    for pid in [k for k in _PLUGIN_NAMES if predicate(k) and k != keep]:
+        _PLUGIN_NAMES.pop(pid, None)
+    for pid in [k for k in _EDITED_PLUGINS if predicate(k) and k != keep]:
+        _EDITED_PLUGINS.discard(pid)
+    from .adapters import plugin_ops as _pops
+    from .core import param_display as _pdisp
+    for pid in [k for k in _pops._PUBLISHED_CACHE if predicate(k) and k != keep]:
+        forget_published(pid)
+    for pid in [k for k in _pdisp._UNIT_NAME_CACHE if predicate(k) and k != keep]:
+        forget_unit_names(pid)
+
+
+def _forget_slot_plugins(ch_id: str, kind: str, slot: int | None = None, *, keep: str | None = None) -> None:
+    sec = "instrument" if kind in ("instrument", "Instrument", "Synth") else (
+        "strip" if kind in ("strip", "Strips") else "insert")
+    prefix = f"{ch_id}.{sec}." if slot is None else f"{ch_id}.{sec}.{int(slot)}."
+    _forget_plugin_entries(lambda pid: pid.startswith(prefix), keep=keep)
+
+
+def _forget_slot_parameter_caches(ch_id: str, kind: str, slot: int | None = None) -> None:
+    """Clear only cached parameter listings and IUnitInfo names after a preset/program change on the same instance."""
+    from .adapters.plugin_ops import forget_published
+    from .core.param_display import forget_unit_names
+    sec = "instrument" if kind in ("instrument", "Instrument", "Synth") else (
+        "strip" if kind in ("strip", "Strips") else "insert")
+    prefix = f"{ch_id}.{sec}." if slot is None else f"{ch_id}.{sec}.{int(slot)}."
+    forget_published(prefix=prefix)
+    forget_unit_names(prefix=prefix)
+
+
+def _forget_channel_ids(ch_ids: set[str]) -> None:
+    if not ch_ids:
+        return
+    prefixes = tuple(f"{cid}." for cid in ch_ids)
+    _forget_plugin_entries(lambda pid: pid.startswith(prefixes))
+    for old, new in list(_CHANNEL_ID_REMAP.items()):
+        if old in ch_ids or new in ch_ids:
+            _CHANNEL_ID_REMAP.pop(old, None)
+    for cid in ch_ids:
+        parts = cid.split(".")
+        if len(parts) == 4:
+            _CHANNEL_NAMES.pop((parts[0], parts[1], parts[3]), None)
+    _identity.forget_channels(ch_ids)
+
+
+def _forget_project_root(root: str | None) -> None:
+    if not isinstance(root, str) or not root:
+        return
+    marker = f".{root}."
+    _forget_plugin_entries(lambda pid: marker in pid)
+    for old, new in list(_CHANNEL_ID_REMAP.items()):
+        if marker in old or marker in new:
+            _CHANNEL_ID_REMAP.pop(old, None)
+    for key, val in list(_CHANNEL_NAMES.items()):
+        if val[0] == root:
+            _CHANNEL_NAMES.pop(key, None)
+    for key in [k for k in _TRACK_CHANNEL_JOIN if k[0].endswith(f".{root}")]:
+        _TRACK_CHANNEL_JOIN.pop(key, None)
+    for key in [k for k in _CONFIGURED_BUSES if k[0].endswith(f".{root}")]:
+        _CONFIGURED_BUSES.discard(key)
+    for key in [k for k in _CUBASE_RENAMED_TRACKS if k[0].endswith(f".{root}")]:
+        _CUBASE_RENAMED_TRACKS.pop(key, None)
+    for key in [k for k in _FORMER_NAMES if k[0].endswith(f".{root}")]:
+        _FORMER_NAMES.pop(key, None)
+    _ROOT_PATHS.pop(root, None)
+    _identity.forget_project(root, by_root=True)
+
+
+def _reset_all_host_state() -> None:
+    """Clear every process-wide host-bound registry, alias and cache (e.g. Cubase restart / reconnect)."""
+    from .adapters.plugin_ops import forget_published
+    from .core.param_display import forget_unit_names
+    from .core import own_receipts as _own, automation as _auto
+
+    _PLUGIN_ID_ALIAS.clear()
+    _PLUGIN_REGISTRY.clear()
+    _PLUGIN_NAMES.clear()
+    _EDITED_PLUGINS.clear()
+    _CHANNEL_ID_REMAP.clear()
+    _CHANNEL_NAMES.clear()
+    _TRACK_CHANNEL_JOIN.clear()
+    _CONFIGURED_BUSES.clear()
+    _CUBASE_RENAMED_TRACKS.clear()
+    _FORMER_NAMES.clear()
+    _ROOT_PATHS.clear()
+    _UNDO_BLOCKED_BY_REMOVAL.clear()
+    _REMOVAL_UNDO_TOP.clear()
+    forget_published()
+    forget_unit_names()
+    _own.OWN.clear()
+    _auto._PRE_RETAINED.clear()
+    _identity.reset()
+
+
+def _on_host_project_change(host_changed: bool, prior_project: Project | None, current_project: Project | None) -> None:
+    if host_changed:
+        _reset_all_host_state()
+        return
+    # The prior project stopped being the active one: the only event after which Cubase re-issues its mixer channel
+    # IDs. Counted so a channel ID that later turns out to be gone can be told apart from a deleted channel.
+    _identity.note_project_deactivated(getattr(prior_project, "id", None))
+    # Same Cubase process, active project switched: drop volatile per-project caches while keeping
+    # root-scoped registries/names (guarded strictly by root == project.root) for A -> B -> A reactivation.
+    from .adapters.plugin_ops import forget_published
+    from .core.param_display import forget_unit_names
+    forget_published()
+    forget_unit_names()
+    _forget_track_joins()
+
+
+from .core.host import register_project_observer as _register_project_observer  # noqa: E402
+_register_project_observer(_on_host_project_change)
 # (project id, track ref) -> mixer channel ID from a native inspect_project_track_mixer_identity join (project_overview).
 _TRACK_CHANNEL_JOIN: dict[tuple[str, str], str] = {}
 # (project id, bus track ref) -> True once read_bus_configuration confirmed a configured (non-empty) bus.
@@ -1451,7 +1669,7 @@ def discover_default_mailbox() -> Path | None:
     env = os.environ.get("CUBASE_BRIDGE_ROOT")
     if env:
         return Path(env)
-    local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    local = system_folder("LOCALAPPDATA")
     return local / "Cubase MCP" / "cubase-internals"
 
 
@@ -2438,6 +2656,7 @@ class CubaseStudio:
         mixer_by_id: dict[str, dict] = {}
         mixer_channels: list[dict] = []
         inserts_by_channel: dict[str, list[dict]] = {}
+        insert_inventory_error = None
         def read_mix_projection(mixer_session, mixer_project):
             nonlocal mstate
             native = mixer_session.call("inspect_overview_mixer_state", defer=False)
@@ -2456,6 +2675,8 @@ class CubaseStudio:
                 try:
                     ins = (read_insert_slots(session, project, initial_mixer=mstate, mixer_reader=read_mix_projection)
                            if fast else read_insert_slots(session, project))
+                    if ins.get("complete") is False:
+                        insert_inventory_error = "Some insert selectors were unavailable. See plugins_read_slots."
                     for ch_ins in ins["channels"]:
                         occupied = [
                             {"slot_index": s["slot_index"], "name": s["name"], "plugin_id": s["plugin_id"]}
@@ -2464,8 +2685,8 @@ class CubaseStudio:
                         ]
                         if occupied:
                             inserts_by_channel[ch_ins["channel_id"]] = occupied
-                except BridgeError:
-                    pass
+                except BridgeError as exc:
+                    insert_inventory_error = str(exc)
 
         if mstate is not None:
             mixer_channels = mstate["channels"]
@@ -2500,13 +2721,15 @@ class CubaseStudio:
             ):
                 native_id = links.get(ref) if isinstance(links, dict) else None
                 ch_id = f"{project.id}.{native_id}" if isinstance(native_id, str) else None
+                if ch_id:
+                    _note_track_join(ch_id, ref)
                 if not ch_id:
                     cached = _TRACK_CHANNEL_JOIN.get((project.id, ref)) if not fast else None
                     if (cached in mixer_by_id and isinstance(node.get("name"), str)
                             and mixer_by_id[cached].get("name") == node.get("name")):
                         ch_id = cached
                     else:
-                        ch_id = resolve_track_mixer_channel_id(session, project, ref)
+                        ch_id = _track_channel_join(session, project, ref)
                         if ch_id and not fast:
                             _TRACK_CHANNEL_JOIN[(project.id, ref)] = ch_id
                 if ch_id and ch_id in mixer_by_id:
@@ -2583,6 +2806,7 @@ class CubaseStudio:
             ],
             "audio_items": audio_items,
             "selected_part_ids": selection,
+            **({"insert_inventory_error": insert_inventory_error} if insert_inventory_error is not None else {}),
             "middle_c_convention": "C3 = MIDI 60 (Cubase)",
         }, history_changed
 
@@ -2600,12 +2824,14 @@ class CubaseStudio:
             _batch_scope.forget(TRACK_ROWS)
             _batch_scope.forget("inspect_project_track_tree")
             with _batch_scope.fresh_reads():
-                rows, native_grid = project_reads(session, project, f"{TRACK_ROWS}:{project.wire}", "inspect_time_grid")
+                wire = track_rows_wire(project, "page" if tracks is None else "all", offset, limit)
+                rows, native_grid = project_reads(session, project, wire, "inspect_time_grid")
                 grid, tempo = read_grid_and_tempo(session, project, time_grid_frame=native_grid, scoped=True)
                 resolved_ids = (
                     [self._resolve_track_id(project, rows, t) for t in tracks] if tracks is not None else None
                 )
-                page = read_arrangement(session, project, resolved_ids, offset, limit, track_rows=rows)
+                page = read_arrangement(session, project, resolved_ids, offset, limit,
+                                        track_rows=rows, paged=":view=page:" in wire)
             enriched_items = []
             for item in page["items"]:
                 row = dict(item)
@@ -2835,10 +3061,22 @@ class CubaseStudio:
                 self._annotate_seconds(out, out["position_seconds"], grid, tempo)
                 return out
             project = active_project(session)
+            turn = _cooperation.current()
+            if turn is not None and action in ("play", "stop", "set_position", "set_locators"):
+                if turn.takeover:
+                    return {**turn.hand_back("transport_control", turn.takeover), "action": action, "project_id": project.id}
+                protected = ((action == "play" and turn.cursor_guard is not None and _cooperation.GUARD_OWN_TRANSPORT)
+                             or (action == "stop" and turn.watch and turn.recording is False and turn.playing is not None))
+                if (protected and not (project.supports("set_transport_playback")
+                                       and project.supports("inspect_transport_playback"))):
+                    return {**turn.hand_back("transport_control", "native_guard_unsupported"),
+                            "action": action, "project_id": project.id}
             if (action in ("play", "stop") and project.supports("set_transport_playback")
                     and project.supports("inspect_transport_playback")):
                 from .adapters.transport_ops import scoped_playback
                 result, grid_frame = scoped_playback(session, project, action, checkpoint)
+                if _cooperation.paused(result):
+                    return result
                 grid, tempo = read_grid_and_tempo(session, project, time_grid_frame=grid_frame, scoped=True)
                 out = dict(result)
                 self._annotate_seconds(out, result["position_seconds"], grid, tempo)
@@ -2852,32 +3090,15 @@ class CubaseStudio:
                     mapped = iter(self._positions_seconds(session, project, specs, None)) if specs else iter(())
                 targets = dict(zip(("seconds", "left_seconds", "right_seconds"),
                                    (raw if raw is not None or spec is None else next(mapped) for spec, raw in pairs)))
-                # Blind r26: Cubase moves the cursor/locators only while stopped. A mixer engineer's 'go to bar 13'
-                # during playback is clear: stop, move, and resume playback from the new position.
-                # Deploy 33 (build 32, live C2): Cubase moves the cursor/locators while playing (the native op verifies
-                # the cursor lands in [x, x+2 s)); no stop/resume. Only if Cubase refuses the move during playback is
-                # the old stop -> move -> resume route used.
-                was_playing, resumed = False, None
                 res = set_transport_seconds(session, project, action, checkpoint=checkpoint, **targets)
                 if res.get("status") == "refused" and "record" not in str(res.get("error") or "").lower():
                     if (hasattr(project, "supports") and project.supports("set_transport_playback")
                             and project.supports("inspect_transport_playback")):
                         from .adapters.transport_ops import playback_move_fallback
                         return playback_move_fallback(session, project, action, res, targets, checkpoint)
-                    try:
-                        was_playing = bool(read_native_transport(session).get("playing"))
-                    except (BridgeError, KeyError, TypeError):
-                        was_playing = False
-                    if was_playing:
-                        extended_transport(session, "stop", checkpoint=checkpoint, expected_root=project.root, project=project)
-                        try:
-                            res = set_transport_seconds(session, project, action, checkpoint=checkpoint, **targets)
-                        finally:
-                            resumed = extended_transport(session, "play", checkpoint=checkpoint, expected_root=project.root,
-                                                         project=project).get("playing") is True
+                    # No scoped fallback on legacy bridges. Never run blind Stop/Play.
+                    res["fallback_unavailable"] = "no_scoped_playback_guard"
                 out: dict[str, Any] = dict(res)
-                if was_playing:
-                    out["stopped_to_move_and_resumed_playback"] = resumed
                 # Native set_* already returns the verified before/after snapshots.
                 # Read grid metadata only for results that actually use annotations.
                 if isinstance(out.get("position_seconds"), (int, float)):
@@ -3288,7 +3509,7 @@ class CubaseStudio:
                 return out
             current_name = track
             if track.startswith(project.id + "."):
-                rows = checked(session, f"{TRACK_ROWS}:{project.wire}")
+                rows = checked(session, track_rows_wire(project, "tracks"))
                 ref = track[len(project.id) + 1 :]
                 node = next((n for n in rows.get("tree") or [] if n.get("event_ref") == ref and n.get("formal_track_compatible")), None)
                 if node is None or not isinstance(node.get("name"), str):
@@ -3315,7 +3536,7 @@ class CubaseStudio:
             raise ValueError("Provide tracks (list of track IDs/names) and/or parts (list of MIDI part IDs/names).")
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows_wire = f"{TRACK_ROWS}:{project.wire}"
+            rows_wire = track_rows_wire(project, "midi")
             with _batch_scope.fresh_reads():
                 rows = checked(session, rows_wire)
             selected_track_refs = rows.get("selected_track_refs")
@@ -3482,9 +3703,10 @@ class CubaseStudio:
                         cid = f"{project.id}.{rep['channel_track_id']}"
                         out[ref] = cid
                         _TRACK_CHANNEL_JOIN[(project.id, ref)] = cid
+                        _note_track_join(cid, ref)
                 return out
         for ref in todo:
-            cid = resolve_track_mixer_channel_id(session, project, ref)
+            cid = _track_channel_join(session, project, ref)
             if cid:
                 out[ref] = cid
                 _TRACK_CHANNEL_JOIN[(project.id, ref)] = cid
@@ -3782,6 +4004,7 @@ class CubaseStudio:
                                  "sends_before": before["sends"], "sends_after": now.get("sends")})
         removed_names = [{"track_id": f"{project.id}.{r}", "name": tracks_by_ref[r].get("name"), "kind": kinds.get(r, "other")}
                          for r in removed_refs if r in tracks_by_ref]
+        _forget_channel_ids({channel_of[r]["id"] for r in gone_scope if r in channel_of})
         verified = check["verified"] and mixer_check["verified"] and history_ok and not incomplete_batches
         out.update(
             status="applied" if verified else "unverified",
@@ -3897,7 +4120,7 @@ class CubaseStudio:
             raise ValueError("Provide at least one root track ID/name to group into a Folder.")
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows = checked(session, f"{TRACK_ROWS}:{project.wire}")
+            rows = checked(session, track_rows_wire(project, "tracks"))
             hwnd = resolve_project_hwnd(session, project)
             tgt_refs = [
                 self._resolve_track_id(project, rows, t).removeprefix(f"{project.id}.")
@@ -3951,7 +4174,7 @@ class CubaseStudio:
             project = active_project(session)
             if action == "read_palette":
                 return read_track_color_palette(session, project)
-            rows = checked(session, f"{TRACK_ROWS}:{project.wire}")
+            rows = checked(session, track_rows_wire(project, "tracks"))
             if action == "set_color":
                 if track is None or palette_index is None:
                     raise ValueError("action='set_color' requires track and palette_index (0..511).")
@@ -4027,7 +4250,7 @@ class CubaseStudio:
                         refs.add(target[len(prefix):])
                         continue
                     if rows is None:
-                        rows = checked(session, f"{TRACK_ROWS}:{project.wire}")
+                        rows = checked(session, track_rows_wire(project, "tracks"))
                     refs.add(self._resolve_track_id(project, rows, target).removeprefix(prefix))
                 wire += ":tracks=" + ",".join(sorted(refs, key=lambda ref: int(ref, 16)))
 
@@ -4120,7 +4343,7 @@ class CubaseStudio:
         with self.mailbox.session() as session:
             project = active_project(session)
             needs_grid = isinstance(parsed, Position)
-            rows, grid = project_track_grid(session, project, needs_grid)
+            rows, grid = project_track_grid(session, project, needs_grid, view="midi")
             all_parts = midi_parts(rows, project)
             target_part = self._resolve_part(session, project, all_parts, part)
             if isinstance(parsed, ProjectSeconds):
@@ -4217,7 +4440,7 @@ class CubaseStudio:
         parsed_start = parse_musical_position(start)
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows, native_grid = project_reads(session, project, f"{TRACK_ROWS}:{project.wire}", "inspect_time_grid")
+            rows, native_grid = project_reads(session, project, track_rows_wire(project, "midi"), "inspect_time_grid")
             grid = ScoreGrid.from_native(native_grid)
             src = self._resolve_part(session, project, midi_parts(rows, project), source_part)
             dest_track_id = (
@@ -4260,9 +4483,31 @@ class CubaseStudio:
         """Read an audio event's exact geometry (musical + seconds) and source WAV paths."""
         with self.mailbox.session() as session:
             project = active_project(session)
-            path, ref = self._resolve_audio_event(session, project, event)
-            detail = read_audio_event(session, project, path, ref)
-            grid, tempo = read_grid_and_tempo(session, project)
+            from .core.host import require_ok
+            scope = _batch_scope.current()
+            if (scope is None or scope.per_call or _batch_scope.needs_fresh_reads()
+                    or not project.supports("audio_geometry_detail_v1")):
+                scope = None
+            hint = scope.audio_paths.get(event) if scope and event.startswith(project.id + ".") else None
+            with _batch_scope.fresh_reads():
+                if hint:
+                    # The native reader checks both the full path and event ID twice. Only the
+                    # hint is reused. The existing full-graph fallback can relocate a moved ID.
+                    frames = []
+                    detail = read_audio_event(session, project, list(hint), event.rsplit(".", 1)[1], _grid_out=frames)
+                    native_grid = frames[0] if frames else None
+                else:
+                    wire = f"inspect_project_track_tree:{project.wire}"
+                    tree, native_grid = read_with_grid(session, project, wire)
+                    require_ok(tree, wire, writes=False)
+                    if tree.get("active_root", project.root) != project.root:
+                        raise BridgeError("The active project changed during the audio event lookup.")
+                    nodes = self._audio_event_nodes(tree.get("nodes") or [])
+                    path, ref = self._match_audio_event(project, event, nodes)
+                    if scope is not None:
+                        scope.audio_paths = {project.id + "." + n["event_ref"]: tuple(n["event_path"]) for n in nodes}
+                    detail = read_audio_event(session, project, path, ref)
+                grid, tempo = read_grid_and_tempo(session, project, time_grid_frame=native_grid)
             out: dict[str, Any] = dict(detail)
             out.pop("state_token", None)
             if grid is not None and tempo is not None:
@@ -4284,7 +4529,7 @@ class CubaseStudio:
             ignored_repeat, repeat = "repeat was ignored: the start list names every copy.", None
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows, native_grid = project_reads(session, project, f"{TRACK_ROWS}:{project.wire}", "inspect_time_grid")
+            rows, native_grid = project_reads(session, project, track_rows_wire(project, "midi"), "inspect_time_grid")
             grid = ScoreGrid.from_native(native_grid)
             src = self._resolve_part(session, project, midi_parts(rows, project), source_part)
             dest_track_id = (self._resolve_track_id(project, rows, target_track,
@@ -4332,18 +4577,24 @@ class CubaseStudio:
                 break
             created.append({"part_id": new_id, "tick": t, "notes_copied": res.get("notes_copied"),
                             "controls_copied": res.get("controls_copied"), "events_verified": res.get("events_verified")})
+        read_back_error = None
         found: dict[str, float] = {}
         if created and not (stopped and (stopped.get("result_unknown") or stopped.get("pending_batch")
                                          or stopped.get("stage_outcome") == "applied_pending")):
             with self.mailbox.session() as session:
                 project = active_project(session)
-                offset: int | None = 0
-                while offset is not None:
-                    page = read_arrangement(session, project, [dest_track_id], offset, 64)
-                    for item in page["items"]:
-                        if item.get("kind") == "midi_part" and type(item.get("project_start_tick")) in (int, float):
-                            found[item["id"]] = float(item["project_start_tick"])
-                    offset = page.get("next_offset")
+                try:
+                    with _batch_scope.fresh_reads():
+                        dest = checked(session, track_rows_wire(project, "midi"))
+                        wanted = {copy["part_id"] for copy in created}
+                        for item in track_midi_bounds(session, project, dest_track_id, dest, requested=wanted):
+                            if type(item.get("project_start_tick")) in (int, float):
+                                found[item["id"]] = float(item["project_start_tick"])
+                except ModalDialogUp:
+                    raise
+                except (BridgeError, ValueError) as exc:
+                    # Keep the successful copy IDs if the independent read-back failed.
+                    read_back_error = str(exc)
         copies = []
         for c in created:
             got = found.get(c["part_id"])
@@ -4366,6 +4617,8 @@ class CubaseStudio:
                             f"{len(created)} copies completed. Inspect stopped_at before continuing.")
         elif read_back != len(ticks):
             out["error"] = f"{len(created)} copies were reported, but only {read_back} read back at their starts."
+        if read_back_error:
+            out.update(read_back_error=read_back_error, automatic_retry_allowed=False)
         if ignored_repeat:
             out["note"] = ignored_repeat
         return out
@@ -5238,7 +5491,7 @@ class CubaseStudio:
             raise ValueError("limit must be >= 1.")
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows, native_grid = project_reads(session, project, f"{TRACK_ROWS}:{project.wire}", "inspect_time_grid")
+            rows, native_grid = project_reads(session, project, track_rows_wire(project, "midi"), "inspect_time_grid")
             grid, tempo = read_grid_and_tempo(session, project, time_grid_frame=native_grid)
             resolved_part_id = None
             if part is not None:
@@ -5339,7 +5592,7 @@ class CubaseStudio:
 
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows, native_grid = project_reads(session, project, f"{TRACK_ROWS}:{project.wire}", "inspect_time_grid")
+            rows, native_grid = project_reads(session, project, track_rows_wire(project, "midi"), "inspect_time_grid")
             grid = ScoreGrid.from_native(native_grid)
             core_notes = self._core_notes(notes, grid, default_channel, default_velocity)
             groups = None
@@ -5391,17 +5644,13 @@ class CubaseStudio:
         ends = [s + float(n.duration_ticks) if n.duration_ticks is not None else float(resolve_tick(n.end, grid))
                 for s, n in zip(starts, core_notes)]
         lo, hi = min(starts), max(ends)
-        offset: int | None = 0
-        while offset is not None:
-            page = read_arrangement(session, project, [track_id], offset, 64)
-            for item in page["items"]:
-                if (item.get("kind") == "midi_part" and type(item.get("project_start_tick")) in (int, float)
-                        and item["project_start_tick"] <= lo and item.get("project_end_tick", -1) >= hi):
-                    found = next((p for p in midi_parts(rows, project) if p.id == item["id"]), None)
-                    if found is not None:
-                        return found, {"part_id": found.id, "name": item.get("name"), "created": False,
-                                       "why": f"track {track_label!r}: its MIDI part that holds these notes"}
-            offset = page.get("next_offset")
+        for item in track_midi_bounds(session, project, track_id, rows):
+            if (type(item.get("project_start_tick")) in (int, float)
+                    and item["project_start_tick"] <= lo and item.get("project_end_tick", -1) >= hi):
+                found = next((p for p in midi_parts(rows, project) if p.id == item["id"]), None)
+                if found is not None:
+                    return found, {"part_id": found.id, "name": item.get("name"), "created": False,
+                                   "why": f"track {track_label!r}: its MIDI part that holds these notes"}
         first_bar, last_bar = self._bar_of_tick(grid, lo), self._bar_of_tick(grid, max(lo, hi - 1))
         start_tick, end_tick = grid.tick(Position(bar=first_bar)), grid.tick(Position(bar=last_bar + 1))
         name = f"{self._track_name(project, rows, track_id, track_label)} Part".strip()
@@ -5409,7 +5658,7 @@ class CubaseStudio:
                                 ProjectTick(project_tick=end_tick), True, checkpoint)
         if made.get("status") != "applied" or not made.get("part_id"):
             raise BridgeError(made.get("error") or f"Could not create a MIDI part on track {track_label!r} for these notes.")
-        fresh = checked(session, f"{TRACK_ROWS}:{project.wire}")
+        fresh = checked(session, track_rows_wire(project, "midi"))
         found = next((p for p in midi_parts(fresh, project) if p.id == made["part_id"]), None)
         if found is None:
             raise BridgeError(f"The new MIDI part {made['part_id']} was created but could not be read back.")
@@ -5577,7 +5826,7 @@ class CubaseStudio:
         color_result: dict[str, Any] | None = None
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows, native_grid = project_reads(session, project, f"{TRACK_ROWS}:{project.wire}", "inspect_time_grid")
+            rows, native_grid = project_reads(session, project, track_rows_wire(project, "midi"), "inspect_time_grid")
             grid = ScoreGrid.from_native(native_grid)
             start_tick = resolve_tick(parse_musical_position(start), grid)
             beats_per_bar = 4.0
@@ -5738,7 +5987,7 @@ class CubaseStudio:
 
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows, native_grid = project_reads(session, project, f"{TRACK_ROWS}:{project.wire}", "inspect_time_grid")
+            rows, native_grid = project_reads(session, project, track_rows_wire(project, "midi"), "inspect_time_grid")
             grid = ScoreGrid.from_native(native_grid)
             target_part = self._resolve_part(session, project, midi_parts(rows, project), part)
 
@@ -5974,7 +6223,7 @@ class CubaseStudio:
         """Background-safe musical transforms on MIDI notes (quantize, transpose+scale, velocity_scale/ramp, humanize, legato, fixed/scale length)."""
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows, native_grid = project_reads(session, project, f"{TRACK_ROWS}:{project.wire}", "inspect_time_grid")
+            rows, native_grid = project_reads(session, project, track_rows_wire(project, "midi"), "inspect_time_grid")
             grid = ScoreGrid.from_native(native_grid)
             target_part = self._resolve_part(session, project, midi_parts(rows, project), part)
             st_tick = resolve_tick(parse_musical_position(start), grid) if start is not None else None
@@ -6027,7 +6276,7 @@ class CubaseStudio:
         """Read native per-note Note Expression points in a MIDI Part and/or VST3 Note Expression types on an Instrument channel."""
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows, native_grid = project_reads(session, project, f"{TRACK_ROWS}:{project.wire}", "inspect_time_grid")
+            rows, native_grid = project_reads(session, project, track_rows_wire(project, "midi"), "inspect_time_grid")
             grid, tempo = read_grid_and_tempo(session, project, time_grid_frame=native_grid)
             out: dict[str, Any] = {"project_id": project.id}
             if part is not None or not include_catalog:
@@ -6065,7 +6314,7 @@ class CubaseStudio:
         """Initialize, add/delete, or edit Note Expression points using musical positions (background-safe, auto-retained)."""
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows, native_grid = project_reads(session, project, f"{TRACK_ROWS}:{project.wire}", "inspect_time_grid")
+            rows, native_grid = project_reads(session, project, track_rows_wire(project, "midi"), "inspect_time_grid")
             grid = ScoreGrid.from_native(native_grid)
             target_part = self._resolve_part(session, project, midi_parts(rows, project), part)
 
@@ -6170,7 +6419,7 @@ class CubaseStudio:
     ) -> dict:
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows, native_grid = project_reads(session, project, f"{TRACK_ROWS}:{project.wire}", "inspect_time_grid")
+            rows, native_grid = project_reads(session, project, track_rows_wire(project, "midi"), "inspect_time_grid")
             grid, tempo = read_grid_and_tempo(session, project, time_grid_frame=native_grid)
             resolved_part_id = (
                 self._resolve_part(session, project, midi_parts(rows, project), part).id if part is not None else None
@@ -6311,7 +6560,7 @@ class CubaseStudio:
     ) -> dict:
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows, native_grid = project_reads(session, project, f"{TRACK_ROWS}:{project.wire}", "inspect_time_grid")
+            rows, native_grid = project_reads(session, project, track_rows_wire(project, "midi"), "inspect_time_grid")
             grid, tempo = read_grid_and_tempo(session, project, time_grid_frame=native_grid)
             resolved_part_id = (
                 self._resolve_part(session, project, midi_parts(rows, project), part).id if part is not None else None
@@ -6393,7 +6642,7 @@ class CubaseStudio:
             raise ValueError("Provide at least one MIDI lane edit.")
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows, native_grid = project_reads(session, project, f"{TRACK_ROWS}:{project.wire}", "inspect_time_grid")
+            rows, native_grid = project_reads(session, project, track_rows_wire(project, "midi"), "inspect_time_grid")
             grid = ScoreGrid.from_native(native_grid)
             target_part = self._resolve_part(session, project, midi_parts(rows, project), part)
 
@@ -6492,7 +6741,7 @@ class CubaseStudio:
             _batch_scope.forget("inspect_mixer_channel_state")
         with self.mailbox.session() as session:
             project = active_project(session)
-            state = read_mixer_state(session, project)
+            state = read_mixer_state(session, project, controls_only=True)
             temporary_mix.observe(self, project, state, mixer_raw_of(state))
             rows = state["channels"]
             if channel is not None:
@@ -7000,7 +7249,7 @@ class CubaseStudio:
             _batch_scope.forget("inspect_mixer_channel_state")
         with self.mailbox.session() as session:
             project = active_project(session)
-            state = read_mixer_state(session, project)
+            state = read_mixer_state(session, project, controls_only=True)
             mixer_raw = mixer_raw_of(state)  # reused as edit_mixer's 'before' frame (one mixer read less)
             tm.observe(self, project, state, mixer_raw)
             by_id = {ch["id"]: ch for ch in state["channels"]}
@@ -7134,7 +7383,7 @@ class CubaseStudio:
         with self.mailbox.session() as session:
             project = active_project(session)
             if route == "midi_track":
-                rows = checked(session, f"{TRACK_ROWS}:{project.wire}")
+                rows = checked(session, track_rows_wire(project, "tracks"))
                 track_id = self._resolve_track_id(project, rows, target, allowed_families=("native_midi_track_event",))
                 ref = track_id[len(project.id) + 1 :]
                 if project.supports("inspect_midi_track_io"):
@@ -7302,16 +7551,21 @@ class CubaseStudio:
     def _read_plugin_slots(self, channel, kind):
         with self.mailbox.session() as session:
             project = active_project(session)
-            ch_id = self._resolve_channel_id(session, project, channel) if channel is not None else None
+            with _batch_scope.fresh_reads():
+                mix = self._slot_channel_state(session, project)
+            ch_id = self._resolve_channel_id(session, project, channel, mixer=mix) if channel is not None else None
             out: dict[str, Any] = {"project_id": project.id}
             if kind in ("inserts", "both"):
-                out["inserts"] = read_insert_slots(session, project, ch_id)
+                out["inserts"] = read_insert_slots(session, project, ch_id, initial_mixer=mix,
+                                                   mixer_reader=self._slot_channel_state)
             if kind in ("instruments", "both"):
                 try:
                     if ch_id is None and _removal.enabled(session):
-                        out["instruments"] = read_instrument_slots(session, project, read_windows=_removal.windows)
+                        out["instruments"] = read_instrument_slots(session, project, read_windows=_removal.instrument_windows,
+                            initial_mixer=mix if kind == "instruments" else None, mixer_reader=self._slot_channel_state, include_power=True)
                     else:
-                        out["instruments"] = read_instrument_slots(session, project, ch_id)
+                        out["instruments"] = read_instrument_slots(session, project, ch_id,
+                            initial_mixer=mix if kind == "instruments" else None, mixer_reader=self._slot_channel_state, include_power=True)
                 except BridgeError as exc:
                     if kind == "instruments":
                         raise
@@ -7337,7 +7591,8 @@ class CubaseStudio:
             if not isinstance(row, dict) or row.get("state") != "loaded" or not row.get("channel_id"):
                 continue
             try:
-                row["slot_power_on"] = read_slot_power(session, project, row["channel_id"], "instrument")
+                if type(row.get("slot_power_on")) is not bool:
+                    row["slot_power_on"] = read_slot_power(session, project, row["channel_id"], "instrument")
             except (BridgeError, ValueError):
                 row["slot_power_on"] = None
             if row["slot_power_on"] is False:
@@ -7353,7 +7608,8 @@ class CubaseStudio:
         """Blind r29: a HALion instrument loads with an EMPTY slot 1 (no program) and plays nothing. Its Quick Control
         titles read 'S1 QC<n> not in use' until a program is loaded (measured on HALion 7). None = not HALion/unknown."""
         try:
-            slots = read_instrument_slots(session, project, channel_id).get("slots") or []
+            slots = read_instrument_slots(session, project, channel_id,
+                                          mixer_reader=CubaseStudio._slot_channel_state).get("slots") or []
         except ModalDialogUp:
             if after_load:
                 raise
@@ -7366,7 +7622,8 @@ class CubaseStudio:
         try:
             # d53c (live, HALion 7): slot 1's Quick Controls are rows 5..14 of 9,793 ('S1 Mute, Solo, Volume, Pan, Program
             # Change, S1 QC1..QC10'), so one 16-row page answers this (was a full search: 77 pages, ~8 s per load).
-            page = read_plugin_parameters(session, project, row["plugin_id"], 0, 16)
+            with _batch_scope.fresh_reads():
+                page = read_plugin_parameters(session, project, row["plugin_id"], 0, 16)
         except ModalDialogUp:
             if after_load:
                 raise
@@ -7408,6 +7665,8 @@ class CubaseStudio:
         if kind == "effect" and isinstance(plugin, str) and plugin.strip().upper() in (
                 _plugins.STRIP_MODULE_CIDS | _plugins._INSERT_REFUSED):
             raise ValueError(_not_insert_message(plugin))
+        if kind == "instrument":
+            self._close_cached_browsers()
         try:
             result = self._plugin_load(kind, channel, plugin, slot_index=slot_index,
                                        suppress_editor_window=suppress_editor_window, checkpoint=checkpoint)
@@ -7459,7 +7718,7 @@ class CubaseStudio:
                                          f"{name} program file is indexed on this computer (its factory sounds live in "
                                          ".vstsound libraries the bridge cannot open). For a sound that plays now, load "
                                          "an instrument that sounds from its default patch on this track, e.g. "
-                                         "plugin_load(kind='instrument', plugin='Retrologue') (replaces it; Undo restores), "
+                                         "plugin_load(kind='instrument', plugin='Retrologue') (replaces it), "
                                          "or instrument_preset_load(track=..., sound_id=<an auto_loadable preset from "
                                          "media_search(sound_types=['preset'])>), which loads that preset's own instrument.")
                 result["sound_note"] = result["warning"]
@@ -7472,34 +7731,47 @@ class CubaseStudio:
         if isinstance(result, dict) and result.get("status") == "applied" and result.get("channel_id") and "plugin_id" not in result:
             # Blind r32: without a plugin_id in this reply the model assembled one from 'device' and a guessed last
             # part, and plugin_parameters_read refused it. Return the exact id (one metadata read).
-            try:
-                with self.mailbox.session() as session:
-                    project = active_project(session)
-                    section = "Instrument" if kind == "instrument" else "Inserts"
-                    slot = 0 if kind == "instrument" else int(result.get("slot_index") or 0)
-                    native = _channel_address(project, result["channel_id"])[0]
-                    _, ctx = _load_progress.read_metadata(session, _parameter_page, project, native, slot, 0, 1,
-                                                          section=section)
-                node = ctx["node_identity_token"]
-                if node == (result.get("after") or {}).get("device", node):
-                    result["plugin_id"] = (f"{result['channel_id']}.{'instrument' if kind == 'instrument' else 'insert'}."
-                                           f"{slot}.{node}.{ctx['controller_identity_token']}")
-            except ModalDialogUp as exc:
-                return _load_progress.blocked(result, exc)
-            except Exception as exc:  # Metadata unavailable. Preserve the verified load.
-                result["slot_readback"] = {"status": "unavailable", "error": str(exc)}
+            # When the load reply carries an `after` dict (suppress-editor / scoped load), require an explicit matching
+            # `after.device` token so a replaced/swapped slot is never attributed to this load.
+            has_after = isinstance(result.get("after"), dict)
+            expected_device = result["after"].get("device") if has_after else None
+            if not has_after or expected_device:
+                try:
+                    with self.mailbox.session() as session:
+                        project = active_project(session)
+                        section = "Instrument" if kind == "instrument" else "Inserts"
+                        slot = 0 if kind == "instrument" else int(result.get("slot_index") or 0)
+                        native = _channel_address(project, result["channel_id"])[0]
+                        with _batch_scope.fresh_reads():
+                            _, ctx = _load_progress.read_metadata(session, _parameter_page, project, native, slot, 0, 1,
+                                                                  section=section)
+                    node = ctx["node_identity_token"]
+                    if not has_after or node == expected_device:
+                        result["plugin_id"] = (f"{result['channel_id']}.{'instrument' if kind == 'instrument' else 'insert'}."
+                                               f"{slot}.{node}.{ctx['controller_identity_token']}")
+                except ModalDialogUp as exc:
+                    return _load_progress.blocked(result, exc)
+                except Exception as exc:  # Metadata unavailable. Preserve the verified load.
+                    result["slot_readback"] = {"status": "unavailable", "error": str(exc)}
+        if isinstance(result, dict) and result.get("status") == "applied" and result.get("channel_id"):
+            slot = 0 if kind == "instrument" else (int(result["slot_index"]) if result.get("slot_index") is not None else None)
+            _forget_slot_plugins(result["channel_id"], kind, slot, keep=result.get("plugin_id"))
         if isinstance(result, dict) and result.get("status") == "applied" and result.get("plugin_id"):
             loaded_name = (result.get("after") or {}).get("plugin_name") or (plugin if not _CLASS_ID_RE.fullmatch(str(plugin or "")) else None)
             _remember_plugin(result["plugin_id"], name=loaded_name, class_id=(result.get("after") or {}).get("class_id"))
         return result
 
     def _same_instance_plugin_id(self, session, project, plugin_id: str) -> tuple[str | None, str | None]:
-        """(plugin_id to use, current plugin_id in that slot) for an id whose node/controller tokens do not match.
-        The first is set only when the slot still holds the same instance (same node token) - then the caller means
-        that plugin unambiguously; a different instance in the slot is never substituted."""
+        """(plugin_id to use instead, plugin_id the requested slot holds now) for an id that Cubase did not accept.
+
+        The first is set only when the SAME instance is found elsewhere by its full (node, controller) pair on a
+        channel proven to be the same one (_relocate_plugin_id). The occupant of the requested slot is never
+        substituted: a slot whose node token equals the id's but whose controller differs is ambiguous (the D150
+        records show node addresses reused by other plug-ins), so it is only reported, for an explicit choice."""
         try:
             native, section, slot, node, controller = _parameter_address(project, plugin_id)
-            _, ctx = _parameter_page(session, project, native, slot, 0, 1, section=section)
+            with _batch_scope.fresh_reads():
+                _, ctx = _parameter_page(session, project, native, slot, 0, 1, section=section)
         except Exception:  # noqa: BLE001 - read-only lookup; the slot or channel is gone: look for the instance
             moved = self._relocate_plugin_id(session, project, plugin_id)
             return moved, moved
@@ -7507,11 +7779,43 @@ class CubaseStudio:
         current = plugin_id.rsplit(".", 2)[0] + f".{cur_node}.{cur_ctrl}"
         if (cur_node, cur_ctrl) == (node, controller):
             return None, current
-        if cur_node == node:
-            _alias_plugin_id(plugin_id, current)
-            return current, current
         moved = self._relocate_plugin_id(session, project, plugin_id)
         return moved, (moved or current)
+
+    def _follow_stale_plugin_id(self, session, project, plugin_id: str,
+                                registered: bool = True) -> tuple[str | None, dict | None, str | None]:
+        """After Cubase did not accept `plugin_id` (nothing written): (id of the SAME instance | None, note for the
+        answer, plugin_id the requested slot holds now | None). One rule for every tool: the instance is followed
+        only with the evidence of _current_plugin_id / _relocate_plugin_id; the occupant is only reported."""
+        if registered:
+            current_id, note = self._current_plugin_id(session, project, plugin_id)
+            if current_id != plugin_id:
+                return current_id, note, None
+        same, occupant = self._same_instance_plugin_id(session, project, plugin_id)
+        if same is None or same == plugin_id:
+            return None, None, occupant
+        return same, {"plugin_id_resolved": {"requested": plugin_id, "used": same,
+                                             "reason": _SAME_INSTANCE_REASON}}, occupant
+
+    @staticmethod
+    def _stale_plugin_id_error(exc: Exception, plugin_id: str, current: str | None) -> BridgeError:
+        """The refusal for a plugin_id that could not be followed: Cubase's own reason, plus what the slot holds now,
+        ready to pass. Keeps the request id and outcome of the original refusal."""
+        text = str(exc)
+        if current and current != plugin_id:
+            m = _PLUGIN_ID_RE.fullmatch(plugin_id or "")
+            text += (f" plugin_id {plugin_id!r} named another plug-in instance than the one in that slot now, so "
+                     f"nothing was sent to it. The slot now holds plugin_id {current!r}"
+                     + (f" ({_PLUGIN_NAMES[current]})" if current in _PLUGIN_NAMES else "")
+                     + ": pass that id (or 'Channel/<slot>', 'Channel/instrument') to address the plug-in that is "
+                       "there now.")
+            if m and current.rsplit(".", 2)[0] == plugin_id.rsplit(".", 2)[0] and current.split(".")[-2] == m["node"]:
+                text += (" (Its node token equals the old id's but its controller differs; address tokens are reused "
+                         "by Cubase, so this is not taken as the same instance.)")
+        err = BridgeError(text, outcome=getattr(exc, "outcome", "not_submitted") or "not_submitted",
+                          request_id=getattr(exc, "request_id", None))
+        err.no_rerun = True  # server: the same explicit id would only be refused again; never re-run the tool for it
+        return err
 
     def _retry_with_relocated_plugin(self, plugin_id: str | None, call):
         """Deploy 33: run call(plugin_id); when it raises before this tool call wrote anything and the plug-in instance
@@ -7520,9 +7824,10 @@ class CubaseStudio:
         before = len(current_tool_writes() or [])
         try:
             return call(plugin_id)
-        except BridgeError:
-            if not plugin_id or _RELOCATING.get() or len(current_tool_writes() or []) != before:
-                raise
+        except BridgeError as exc:
+            if (not plugin_id or _RELOCATING.get() or len(current_tool_writes() or []) != before
+                    or getattr(exc, "outcome", None) != "not_submitted" or getattr(exc, "pending_batch", None)):
+                raise  # something was (or may have been) written: never sent again under another id
             try:
                 with self.mailbox.session() as session:
                     new_id = self._relocate_plugin_id(session, active_project(session), plugin_id)
@@ -7537,47 +7842,77 @@ class CubaseStudio:
             _RELOCATING.reset(token)
         if isinstance(out, dict):
             out = {**out, "plugin_id_resolved": {"requested": plugin_id, "used": new_id,
-                                                 "reason": "same plug-in instance (found by its identity)"}}
+                                                 "reason": _SAME_INSTANCE_REASON}}
         return out
 
     def _relocate_plugin_id(self, session, project, plugin_id: str) -> str | None:
-        """Deploy 33 (blind d2-b31): find the plug-in instance a plugin_id named by its node identity - on its channel
-        (or the channel Cubase re-issued under a new ID, joined by the remembered channel name) in any slot. Read-only;
-        only called after a plugin_id failed. Returns the instance's current plugin_id, or None."""
+        """Deploy 33 (blind d2-b31): find the plug-in instance a plugin_id named - in another slot of its channel, or
+        on the channel Cubase re-issued under a new ID. Read-only; only called after a plugin_id failed. Returns the
+        instance's current plugin_id, or None.
+
+        Evidence required (core/instance_identity, review 2026-12-17): the channel is the SAME channel (its ID is
+        still listed, it was re-issued by this server's own activation cycle, or by a project re-activation this
+        server observed), the slot shows the id's full (node, controller) pair, no known class conflict, and exactly
+        one such slot. A node token alone, a same-named channel alone, or a same-named plug-in never qualifies."""
         m = _PLUGIN_ID_RE.fullmatch(plugin_id or "")
         if not m:
             return None
+        proj_id = getattr(project, "id", None)
+        if isinstance(proj_id, str) and proj_id and not m["ch"].startswith(f"{proj_id}."):
+            return None
         try:
-            channels = read_mixer_state(session, project)["channels"]
+            with _batch_scope.fresh_reads():
+                channels = self._slot_channel_state(session, project)["channels"]
         except Exception:  # noqa: BLE001 - read-only best effort; no answer means no substitution
             return None
-        current = {c["id"] for c in channels}
-        candidates = [m["ch"]] if m["ch"] in current else []
-        if _CHANNEL_ID_REMAP.get(m["ch"]) in current:
-            candidates.append(_CHANNEL_ID_REMAP[m["ch"]])
-        parts = m["ch"].split(".")
-        known = _CHANNEL_NAMES.get((parts[0], parts[1], parts[3])) if len(parts) == 4 else None
-        if known:
-            same_name = [c["id"] for c in channels if c.get("name") == known[1]]
-            if len(same_name) == 1 and same_name[0] not in candidates:
-                candidates.append(same_name[0])
-        for ch in candidates:
-            try:
+        new_ch = self._same_channel_now(project, m["ch"], channels, session)
+        if new_ch is None:
+            return None
+        old_class = (_PLUGIN_REGISTRY.get(plugin_id) or {}).get("class_id")
+        try:
+            with _batch_scope.fresh_reads():
                 if m["kind"] == "insert":
-                    ids = [r.get("plugin_id") for r in read_insert_slots(session, project, ch)["channels"][0]["slots"]]
+                    rows = [(r.get("plugin_id"), r.get("class_id")) for r in read_insert_slots(
+                        session, project, new_ch, mixer_reader=self._slot_channel_state)["channels"][0]["slots"]]
                 elif m["kind"] == "instrument":
-                    ids = [r.get("plugin_id") for r in read_instrument_slots(session, project, ch)["slots"]]
+                    rows = [(r.get("plugin_id"), r.get("class_id")) for r in read_instrument_slots(
+                        session, project, new_ch, mixer_reader=self._slot_channel_state)["slots"]]
                 else:
-                    ids = [strip_plugin_id(session, project, ch, int(m["slot"]))]
-            except (BridgeError, KeyError, IndexError, TypeError, ValueError):
-                continue
-            hits = [i for i in ids if isinstance(i, str) and (h := _PLUGIN_ID_RE.fullmatch(i)) and h["node"] == m["node"]]
-            if len(hits) == 1 and hits[0] != plugin_id:
-                _alias_plugin_id(plugin_id, hits[0])
-                if plugin_id in _PLUGIN_NAMES:
-                    _PLUGIN_NAMES.setdefault(hits[0], _PLUGIN_NAMES[plugin_id])
-                return hits[0]
+                    rows = [(strip_plugin_id(session, project, new_ch, int(m["slot"])), None)]
+        except (BridgeError, KeyError, IndexError, TypeError, ValueError):
+            return None
+        hits = [i for i, cls in rows if isinstance(i, str) and (h := _PLUGIN_ID_RE.fullmatch(i))
+                and _identity.instance_conflict(m["node"], m["ctrl"], h["node"], h["ctrl"],
+                                                old_class=old_class, new_class=cls) is None]
+        if len(hits) == 1 and hits[0] != plugin_id:
+            _alias_plugin_id(plugin_id, hits[0])
+            if plugin_id in _PLUGIN_NAMES:
+                _PLUGIN_NAMES.setdefault(hits[0], _PLUGIN_NAMES[plugin_id])
+            return hits[0]
         return None
+
+    @staticmethod
+    def _same_channel_now(project, old_ch: str, channels, session=None) -> str | None:
+        """The current ID of the channel `old_ch` named, with evidence; None when the channel is gone or unproven.
+        `channels` is the mixer listing the caller just read. Only for plug-in INSTANCE relocation (the caller
+        matches the full node/controller pair on the result). With `session`, a gone ID that has a remembered
+        project track costs one native join. A name candidate is a hint for an explicit new selection only.
+        Even the full pair of addresses can belong to a different track after reactivation."""
+        current = {c["id"] for c in channels}
+        if old_ch in current:
+            return old_ch                                  # channel tokens are never reused in a Cubase session
+        proj_id = getattr(project, "id", None)
+        remapped = _proven_remap(old_ch)                   # proven earlier by a native track join
+        if remapped and remapped in current and (not proj_id or remapped.startswith(f"{proj_id}.")):
+            return remapped
+        try:
+            # The final selector must establish track continuity before comparing plugin identities.
+            new_ch, _why, _name = _gone_channel_successor(project, old_ch, channels, session)
+        except ModalDialogUp:
+            raise
+        except Exception:  # noqa: BLE001 - bookkeeping; no evidence means no translation
+            return None
+        return new_ch
 
     def _plugin_load(
         self,
@@ -7599,8 +7934,10 @@ class CubaseStudio:
             if suppress_editor_window and not supports_background_plugin_load(project, kind):
                 raise BridgeError(f"The loaded bridge does not support silent {kind} loading.")
             if kind == "instrument" and suppress_editor_window:
-                _batch_scope.prefetch(session, f"{TRACK_ROWS}:{project.wire}")  # build 52: with the mixer census
-            ch_id = self._resolve_channel_id(session, project, channel)
+                _batch_scope.prefetch(session, track_rows_wire(project, "tracks"))  # build 52: with the mixer census
+            with _batch_scope.fresh_reads():
+                mix = read_mixer_state(session, project, controls_only=True)
+            ch_id = self._resolve_channel_id(session, project, channel, mixer=mix)
             if kind == "instrument":
                 if suppress_editor_window:
                     t_ref, rows = self._instrument_track_ref(session, project, channel, ch_id)
@@ -7613,17 +7950,14 @@ class CubaseStudio:
                     if result.get("status") != "applied" or _load_progress.check_plugin_window(
                             session, project, result, checkpoint):
                         return result
-                    # build 52/59: the read-backs this call makes after the load (track name + new instance plugin_id,
-                    # plus HALion slot census only when loading HALion) go in ONE exchange.
+                    # Fetch track name and instance identity together. HALion's optional slot check
+                    # takes its own fresh observation and cannot use a prefetched mixer or slot.
                     native_ch, _ = _channel_address(project, ch_id)
                     page_wire = _page_wire(native_ch, 0, 0, 1, "Instrument")
-                    prefetch_wires = [f"{TRACK_ROWS}:{project.wire}", page_wire]
-                    if "halion" in str(plugin or "").casefold():
-                        ch_serial = native_ch.rsplit("-", 1)[-1]
-                        prefetch_wires.extend(["inspect_mixer_channel_state", f"inspect_instrument_load:{ch_serial}"])
+                    prefetch_wires = [track_rows_wire(project, "tracks"), page_wire]
                     try:
                         _batch_scope.prefetch(session, *prefetch_wires)
-                        after_rows = _load_progress.read_metadata(session, checked, f"{TRACK_ROWS}:{project.wire}")
+                        after_rows = _load_progress.read_metadata(session, checked, track_rows_wire(project, "tracks"))
                         name_after = next((n.get("name") for n in after_rows.get("tree") or [] if n.get("event_ref") == t_ref), None)
                     except ModalDialogUp as exc:
                         return _load_progress.blocked(result, exc)
@@ -7631,19 +7965,21 @@ class CubaseStudio:
                         name_after = None
                         result["track_name_read_error"] = str(exc)
                     if result.get("status") == "applied" and "plugin_id" not in result:
-                        try:
-                            _, ctx = _load_progress.read_metadata(session, _parameter_page, project, native_ch, 0, 0, 1,
-                                                                  section="Instrument")
-                            node = ctx["node_identity_token"]
-                            if node == (result.get("after") or {}).get("device", node):
-                                result["plugin_id"] = f"{ch_id}.instrument.0.{node}.{ctx['controller_identity_token']}"
-                                _remember_plugin(result["plugin_id"],
-                                                 name=(result.get("after") or {}).get("plugin_name") or name_after,
-                                                 class_id=class_id, track_name=name_before or name_after)
-                        except ModalDialogUp as exc:
-                            return _load_progress.blocked(result, exc)
-                        except Exception as exc:
-                            result["parameter_page_error"] = str(exc)
+                        device = (result.get("after") or {}).get("device") if isinstance(result.get("after"), dict) else None
+                        if device:
+                            try:
+                                _, ctx = _load_progress.read_metadata(session, _parameter_page, project, native_ch, 0, 0, 1,
+                                                                      section="Instrument")
+                                node = ctx["node_identity_token"]
+                                if node == device:
+                                    result["plugin_id"] = f"{ch_id}.instrument.0.{node}.{ctx['controller_identity_token']}"
+                                    _remember_plugin(result["plugin_id"],
+                                                     name=(result.get("after") or {}).get("plugin_name") or name_after,
+                                                     class_id=class_id, track_name=name_before or name_after)
+                            except ModalDialogUp as exc:
+                                return _load_progress.blocked(result, exc)
+                            except Exception as exc:
+                                result["parameter_page_error"] = str(exc)
                     track_id = f"{project.id}.{t_ref}"
                     result["track"] = {"track_id": track_id, "name_before_load": name_before, "name_after_load": name_after,
                                        "renamed_by_cubase": bool(name_before and name_after and name_before != name_after)}
@@ -7656,15 +7992,26 @@ class CubaseStudio:
                         session, project, ch_id, "instrument", None, dict(load_instrument(session, project, slot_id, class_id, checkpoint)), checkpoint
                     )
             else:
+                guard_empty = slot_index is None and suppress_editor_window and project.supports("empty_insert_load_v1")
                 if slot_index is None:
-                    slots_info = read_insert_slots(session, project, ch_id)
-                    empty = next((s["slot_index"] for s in slots_info["channels"][0]["slots"] if s["state"] == "empty"), None)
+                    if guard_empty:
+                        # One selector vector, with native pre-submit checks protecting the actual destination.
+                        from .core.plugins import _slot_selectors
+                        with _batch_scope.fresh_reads():
+                            _, serial = _channel_address(project, ch_id)
+                            values = _slot_selectors(session, serial, range(16))
+                        empty = next((i for i in range(16) if values.get(i, {}).get("raw") == 0), None)
+                    else:
+                        slots_info = read_insert_slots(session, project, ch_id, initial_mixer=mix,
+                                                      mixer_reader=self._slot_channel_state)
+                        empty = next((s["slot_index"] for s in slots_info["channels"][0]["slots"] if s["state"] == "empty"), None)
                     if empty is None:
                         raise BridgeError("No empty insert slot is available on this channel.")
                     slot_index = empty
                 if suppress_editor_window:
                     loaded = dict(load_plugin_suppress_editor(
-                        session, project, "effect", ch_id, class_id, slot_index=slot_index, checkpoint=checkpoint
+                        session, project, "effect", ch_id, class_id, slot_index=slot_index, checkpoint=checkpoint,
+                        require_empty=guard_empty
                     ))
                     if _load_progress.check_plugin_window(session, project, loaded, checkpoint):
                         return loaded
@@ -7676,8 +8023,9 @@ class CubaseStudio:
                         device = (loaded.get("after") or {}).get("device") if isinstance(loaded.get("after"), dict) else None
                         try:
                             native = _channel_address(project, ch_id)[0]
-                            _, ctx = _load_progress.read_metadata(session, _parameter_page, project, native, slot_index,
-                                                                  0, 1, section="Inserts")
+                            with _batch_scope.fresh_reads():
+                                _, ctx = _load_progress.read_metadata(session, _parameter_page, project, native, slot_index,
+                                                                      0, 1, section="Inserts")
                             if device and ctx["node_identity_token"] == device:
                                 loaded["plugin_id"] = (f"{ch_id}.insert.{slot_index}.{ctx['node_identity_token']}."
                                                        f"{ctx['controller_identity_token']}")
@@ -7693,6 +8041,9 @@ class CubaseStudio:
                             row = _load_progress.read_metadata(session, read_insert_slots, project, ch_id)["channels"][0]
                             slot = next(s for s in row["slots"] if s["slot_index"] == slot_index)
                             if slot.get("state") == "occupied" and slot.get("plugin_id"):
+                                if not device or slot["plugin_id"].split(".")[-2] != device:
+                                    loaded["slot_census_error"] = "Cannot attribute the current instance to this load."
+                                    return loaded
                                 loaded["plugin_id"] = slot["plugin_id"]
                                 _remember_plugin(loaded["plugin_id"], name=slot.get("name"), class_id=class_id)
                         except ModalDialogUp as exc:
@@ -7750,15 +8101,29 @@ class CubaseStudio:
         *,
         kind: Literal["effect", "instrument"] = "effect",
         allow_foreground_ui: bool = False,
+        expected_plugin_id: str | None = None,
         checkpoint: Callable[[], None] | None = None,
     ) -> dict:
         """Clear an occupied VST3 insert slot (0..15) or (on f994+) an Instrument Track's Synth slot."""
         self._close_cached_browsers()
         with self.mailbox.session() as session:
             project = active_project(session)
-            ch_id = self._resolve_channel_id(session, project, channel)
+            with _batch_scope.fresh_reads():
+                mix = read_mixer_state(session, project, controls_only=True)
+            ch_id = self._resolve_channel_id(session, project, channel, mixer=mix)
+            if expected_plugin_id is not None:
+                from .core import target_guard
+                native, section, index, _, _ = _parameter_address(project, expected_plugin_id)
+                if not (supports_scoped_clear(project) and target_guard.supported(project)):
+                    raise ValueError("This bridge cannot check a specific instance at removal. Nothing was removed.")
+                target = ("Instrument", 0) if kind == "instrument" else ("Inserts", slot_index)
+                if f"{project.id}.{native}" != ch_id or (section, index) != target:
+                    raise ValueError("The expected_plugin_id does not name this channel and slot. Nothing was removed.")
+                with _batch_scope.fresh_reads():
+                    return self._scoped_remove(session, project, channel, ch_id, kind, slot_index, checkpoint,
+                                               initial_mixer=mix, expected_plugin_id=expected_plugin_id)
             if supports_scoped_clear(project):
-                return self._scoped_remove(session, project, channel, ch_id, kind, slot_index, checkpoint)
+                return self._scoped_remove(session, project, channel, ch_id, kind, slot_index, checkpoint, initial_mixer=mix)
             if kind == "instrument":
                 if not allow_foreground_ui:
                     # Blind r23 (50faf9d4): clearing a LOADED Instrument slot without Cubase's own dialog is a stop-loss
@@ -7778,6 +8143,8 @@ class CubaseStudio:
                 out = clear_instrument_slot_native(
                     session, project, ch_id, allow_foreground_ui=allow_foreground_ui, checkpoint=checkpoint
                 )
+                if isinstance(out, dict) and out.get("status") in ("cleared", "already_empty"):
+                    _forget_slot_plugins(ch_id, "instrument", 0)
                 if isinstance(out, dict) and out.get("submitted") is not False:
                     _UNDO_BLOCKED_BY_REMOVAL[project.id] = f"instrument on {channel!r}"
                     out["project_undo_blocked"] = True
@@ -7788,7 +8155,7 @@ class CubaseStudio:
 
     def _instrument_track_ref(self, session, project, channel: str, ch_id: str) -> tuple[str, dict]:
         """The unique Instrument track bound to mixer channel ch_id, and the track rows read."""
-        rows = checked(session, f"{TRACK_ROWS}:{project.wire}")
+        rows = checked(session, track_rows_wire(project, "tracks"))
         tree = rows.get("tree") or []
         if channel.startswith(f"{project.id}.") and HEX_HANDLE.fullmatch(channel[len(project.id) + 1:]):
             cand = channel[len(project.id) + 1:]
@@ -7799,7 +8166,7 @@ class CubaseStudio:
         # A mixer ID can be bound to multiple differently named project tracks.
         # Only a name the caller explicitly supplied can disambiguate a track.
         # Never infer a requested track name from the mixer or its name cache.
-        named = channel != ch_id and not _MIXER_CHANNEL_ID.fullmatch(channel) and channel not in _CHANNEL_ID_REMAP
+        named = channel != ch_id and not _MIXER_CHANNEL_ID.fullmatch(channel) and _proven_remap(channel) is None
         with _batch_scope.fresh_reads():
             if named:
                 candidates = [n["event_ref"] for n in tree
@@ -7832,35 +8199,59 @@ class CubaseStudio:
                               "before further structural edits.")
         return out
 
+    @staticmethod
+    def _slot_channel_state(session, project):
+        return read_mixer_state(session, project, controls_only=True)
+
     def _scoped_remove(self, session, project, channel: str, ch_id: str, kind: str, slot_index: int | None,
-                       checkpoint) -> dict:
-        """Deploy 25: plugin_remove through clear_scoped_plugin_slot (the slot's own "No connection" entry, no prompt)."""
+                       checkpoint, *, initial_mixer=None, expected_plugin_id: str | None = None) -> dict:
+        """A request naming one object must not be retargeted to whatever occupies that slot."""
+        def expected(slot):
+            if expected_plugin_id is None:
+                return {}
+            actual = slot.get("plugin_id")
+            if actual is None and kind == "instrument":
+                native, section, index, _, _ = _parameter_address(project, expected_plugin_id)
+                _, ctx = _parameter_page(session, project, native, index, 0, 1, section=section)
+                actual = f"{ch_id}.instrument.0.{ctx['node_identity_token']}.{ctx['controller_identity_token']}"
+            if actual != expected_plugin_id:
+                error = BridgeError("The expected plugin instance no longer occupies this slot. Nothing was removed. "
+                                    "Read plugins_read_slots for the current selection.", outcome="not_submitted")
+                error.no_rerun = True
+                raise error
+            return {"expected_instance": expected_plugin_id.rsplit(".", 2)[-2]}
         if kind == "instrument":
-            slot = read_instrument_slots(session, project, ch_id)["slots"][0]
+            slot = read_instrument_slots(session, project, ch_id, initial_mixer=initial_mixer,
+                                         mixer_reader=self._slot_channel_state)["slots"][0]
             if slot.get("state") == "empty":
                 return {"channel_id": ch_id, "section": "Synth", "status": "already_empty"}
             if slot.get("state") != "loaded" or not slot.get("class_id"):
                 raise BridgeError("Cubase could not verify which instrument is in this slot; nothing was written. "
                                   "Read plugins_read_slots and retry.")
+            guard = expected(slot)
             t_ref, _ = self._instrument_track_ref(session, project, channel, ch_id)
-            out = clear_scoped_plugin_slot(session, project, ch_id, slot["class_id"], track_ref=t_ref, checkpoint=checkpoint)
+            out = clear_scoped_plugin_slot(session, project, ch_id, slot["class_id"], track_ref=t_ref, checkpoint=checkpoint, **guard)
             name = slot.get("name")
             what = f"the instrument {name or slot['class_id']} on {channel!r}"
         else:
             if slot_index is None:
                 raise ValueError("kind='effect' requires slot_index (0..15).")
-            row = next(c for c in read_insert_slots(session, project, ch_id)["channels"] if c.get("channel_id") == ch_id)
+            row = next(c for c in read_insert_slots(session, project, ch_id, initial_mixer=initial_mixer,
+                                                    mixer_reader=self._slot_channel_state)["channels"] if c.get("channel_id") == ch_id)
             slot = next((s for s in row["slots"] if s.get("slot_index") == slot_index), {})
             if slot.get("state") == "empty":
                 return {"channel_id": ch_id, "slot_index": slot_index, "section": "Inserts", "status": "already_empty"}
+            guard = expected(slot)
             cid = inspect_slot_controls(session, project, ch_id, slot_index).get("plugin_class_id")
-            out = clear_scoped_plugin_slot(session, project, ch_id, cid, slot_index=slot_index, checkpoint=checkpoint)
+            out = clear_scoped_plugin_slot(session, project, ch_id, cid, slot_index=slot_index, checkpoint=checkpoint, **guard)
             name = slot.get("name")
             what = f"{name or 'the insert'} from slot {slot_index}"
-            if slot.get("plugin_id") in _EDITED_PLUGINS:
+            if out.get("status") == "cleared" and slot.get("plugin_id") in _EDITED_PLUGINS:
                 out["edited_settings_discarded"] = True
-        if name:
+        if out.get("status") == "cleared" and name:
             out["removed_plugin"] = name
+        if out.get("status") in ("cleared", "already_empty"):
+            _forget_slot_plugins(ch_id, kind, 0 if kind == "instrument" else slot_index)
         if out.get("status") != "cleared":
             return self._clear_failure(out, what)
         self._note_removal(session, project, what)
@@ -7903,6 +8294,8 @@ class CubaseStudio:
             result["expected_discard_prompt"] = True
         if answers:
             result["discard_prompt"] = answers[-1]
+        if result.get("status") in ("cleared", "already_empty"):
+            _forget_slot_plugins(ch_id, "effect", slot_index)
         if result.get("status") == "cleared":
             # Measured v21_remove / v21_corrupt (1294b253): Edit|Undo after a removal leaves the slot empty and corrupts
             # the project for its next structural edit, so undo_edit(project_undo/redo) is refused in this project.
@@ -7980,7 +8373,9 @@ class CubaseStudio:
                              "Instrument slots take action='inspect_power', 'set_power' or 'apply_preset'.")
         with self.mailbox.session() as session:
             project = active_project(session)
-            ch_id = self._resolve_channel_id(session, project, channel)
+            with _batch_scope.fresh_reads():
+                mix = self._slot_channel_state(session, project)
+            ch_id = self._resolve_channel_id(session, project, channel, mixer=mix)
             if section == "Instrument":
                 return self._instrument_slot_power(session, project, ch_id, action, power, checkpoint)
             if action in ("move", "move_to_empty", "reorder"):
@@ -7992,13 +8387,20 @@ class CubaseStudio:
                 # Pass 4 (blind g6) + Build 59 (blind g16): read back the full slot order AND immediately alias every
                 # moved plugin_id by its node token so existing plugin_id references survive insert reordering!
                 try:
-                    ch_row = read_insert_slots(session, project, ch_id)["channels"][0]
+                    with _batch_scope.fresh_reads():
+                        ch_row = read_insert_slots(
+                            session, project, ch_id, mixer_reader=self._slot_channel_state
+                        )["channels"][0]
                     rows = ch_row["slots"]
                     ch_name = ch_row.get("channel_name") or ch_row.get("name")
-                    prior_by_node: dict[str, list[str]] = {}
+                    # This server just moved the slot itself (a controlled move record). Even so an id is followed
+                    # only by its full (node, controller) pair and without a known class conflict: registry rows of
+                    # instances that died earlier on this channel can share a node token with a live one.
+                    prior_by_node: dict[tuple[str, str], list[str]] = {}
                     for old_pid, rec in list(_PLUGIN_REGISTRY.items()):
-                        if rec.get("ch_id") == ch_id and rec.get("section") == "insert" and rec.get("node"):
-                            prior_by_node.setdefault(rec["node"], []).append(old_pid)
+                        if (rec.get("ch_id") == ch_id and rec.get("section") == "insert" and rec.get("node")
+                                and rec.get("controller")):
+                            prior_by_node.setdefault((rec["node"], rec["controller"]), []).append(old_pid)
                     aliased: list[dict[str, str]] = []
                     for r in rows:
                         new_pid = r.get("plugin_id")
@@ -8006,8 +8408,11 @@ class CubaseStudio:
                             continue
                         m_new = _PLUGIN_ID_RE.fullmatch(new_pid)
                         if m_new:
-                            for old_pid in prior_by_node.get(m_new["node"], ()):
-                                if old_pid != new_pid:
+                            for old_pid in prior_by_node.get((m_new["node"], m_new["ctrl"]), ()):
+                                if old_pid != new_pid and _identity.instance_conflict(
+                                        m_new["node"], m_new["ctrl"], m_new["node"], m_new["ctrl"],
+                                        old_class=(_PLUGIN_REGISTRY.get(old_pid) or {}).get("class_id"),
+                                        new_class=r.get("class_id")) is None:
                                     _alias_plugin_id(old_pid, new_pid)
                                     aliased.append({"from": old_pid, "to": new_pid})
                         _remember_plugin(new_pid, name=r.get("name"), class_id=r.get("class_id"), track_name=ch_name)
@@ -8037,8 +8442,11 @@ class CubaseStudio:
                 return inspect_slot_preset_state(session, project, ch_id, section, slot_index)
             if not preset_path:
                 raise ValueError("action='apply_preset' requires preset_path (absolute .vstpreset path).")
-            archive_root = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Cubase MCP" / "preset-archives"
-            return apply_slot_preset(session, project, ch_id, section, slot_index, preset_path, archive_root, checkpoint)
+            archive_root = system_folder("LOCALAPPDATA") / "Cubase MCP" / "preset-archives"
+            out = apply_slot_preset(session, project, ch_id, section, slot_index, preset_path, archive_root, checkpoint)
+            if isinstance(out, dict) and out.get("status") == "applied":
+                _forget_slot_parameter_caches(ch_id, section, slot_index)
+            return out
 
     @staticmethod
     def _instrument_slot_power(session, project, ch_id: str, action: str, power: bool | None,
@@ -8088,7 +8496,7 @@ class CubaseStudio:
             # for every mixer channel. Keep the original repair path on failure.
             parsed = _PLUGIN_ID_RE.fullmatch(plugin_id or "")
             direct = (parsed and plugin_id in _PLUGIN_REGISTRY and plugin_id not in _PLUGIN_ID_ALIAS
-                      and parsed["ch"] not in _CHANNEL_ID_REMAP and parsed["ch"].startswith(f"{project.id}."))
+                      and _proven_remap(parsed["ch"]) is None and parsed["ch"].startswith(f"{project.id}."))
             plugin_id, refreshed = (plugin_id, None) if direct else self._current_plugin_id(session, project, plugin_id)
             sample = []
 
@@ -8114,10 +8522,9 @@ class CubaseStudio:
                 # Deploy 33: any failure - the same instance is also looked for in other slots / a re-issued channel.
                 same, current = self._same_instance_plugin_id(session, project, plugin_id)
                 if same is None:
-                    raise BridgeError(f"{exc} The slot now holds plugin_id {current!r} (a different instance)."
-                                      if current else str(exc)) from exc
+                    raise self._stale_plugin_id_error(exc, plugin_id, current) from exc
                 refreshed = {**(refreshed or {}), "plugin_id_resolved": {
-                    "requested": plugin_id, "used": same, "reason": "same plug-in instance (found by its identity)"}}
+                    "requested": plugin_id, "used": same, "reason": _SAME_INSTANCE_REASON}}
                 plugin_id = same
                 out = search()
             titles = [str(p.get("title") or "") for p in out.get("parameters") or []] or sample
@@ -8146,12 +8553,38 @@ class CubaseStudio:
     ) -> dict:
         with self.mailbox.session() as session:
             project = active_project(session)
-            plugin_id, refreshed = self._current_plugin_id(session, project, plugin_id)
+            # Same direct fast path as plugin_parameters_read: instruments verify (node, controller)
+            # natively and inserts run a 1-row fresh identity check before writing, so an exact
+            # registered unaliased ID needs no preflight full mixer scan. Fall back on error.
+            parsed = _PLUGIN_ID_RE.fullmatch(plugin_id or "")
+            direct = (parsed and plugin_id in _PLUGIN_REGISTRY and plugin_id not in _PLUGIN_ID_ALIAS
+                      and _proven_remap(parsed["ch"]) is None and parsed["ch"].startswith(f"{project.id}."))
+            plugin_id, refreshed = (plugin_id, None) if direct else self._current_plugin_id(session, project, plugin_id)
             from .adapters.plugin_ops import _published_parameters
             listing = None
             if any(isinstance(_parameter_ref(p.parameter_id), str) for p in parameters):
                 # Deploy 28 (blind r36c): parameters may be named; the full listing resolves names to ids.
-                listing = _published_parameters(session, project, plugin_id, None)
+                listing_error: Exception | None = None
+                try:
+                    listing = _published_parameters(session, project, plugin_id, None)
+                except BridgeError as exc:
+                    listing, listing_error = None, exc
+                if not listing and _PLUGIN_ID_RE.fullmatch(plugin_id or ""):
+                    # The listing is unreadable under this id (_published_parameters answers None for that, it does
+                    # not raise). Before a name is called unknown: is the instance in another slot / under a
+                    # re-issued channel ID (review 2026-12-17: after a real slot move a numeric id followed, a name
+                    # did not)? Failure path only - a readable listing costs nothing extra.
+                    followed, note, occupant = self._follow_stale_plugin_id(session, project, plugin_id, direct)
+                    if followed:
+                        plugin_id, refreshed = followed, {**(refreshed or {}), **(note or {})}
+                        direct = False
+                        listing = _published_parameters(session, project, plugin_id, None)
+                    elif occupant and occupant != plugin_id:
+                        raise self._stale_plugin_id_error(
+                            listing_error or BridgeError("Nothing was written: Cubase did not list this plug-in's "
+                                                         "parameters under that plugin_id."), plugin_id, occupant)
+                    elif listing_error is not None:
+                        raise listing_error
                 parameters, by_name = _resolve_parameter_refs(parameters, listing)
                 refreshed = {**(refreshed or {}), "parameter_names_resolved": by_name}
             else:
@@ -8161,7 +8594,8 @@ class CubaseStudio:
                    for k in ("display", "delta", "steps", "factor", "to")):
                 # d55 B: typed intents (display / delta / steps / factor / to), resolved from the plug-in's own formatter
                 # before any write and verified by read-back (core/param_intent.py).
-                return self._intent_set(session, project, plugin_id, parameters, refreshed or {}, checkpoint)
+                return self._intent_set(session, project, plugin_id, parameters, refreshed or {}, checkpoint,
+                                        published=listing)
             writes, merged = _merge_duplicate_parameter_writes(parameters)
             if merged:
                 refreshed = {**(refreshed or {}), "duplicates_merged": merged}
@@ -8177,18 +8611,29 @@ class CubaseStudio:
             except (BridgeError, ValueError) as exc:
                 if not isinstance(exc, BridgeError) and "instance" not in str(exc):
                     raise
-                # A plugin_id whose last part was guessed or went stale: the same instance (same slot, another slot after
-                # a move, or a re-issued channel) -> use it (blind r32, deploy 33). set_plugin_parameters reports a
-                # failure after a write as an incomplete result, so an exception here means nothing was written.
-                same, _ = self._same_instance_plugin_id(session, project, plugin_id)
-                if same is None or same == plugin_id:
+                if isinstance(exc, BridgeError) and (getattr(exc, "outcome", None) != "not_submitted"
+                                                     or getattr(exc, "pending_batch", None)):
+                    raise  # applied / unknown / pending: never sent again, to this or any other id
+                # Cubase (or the insert identity check) refused this id before anything was written. The write is
+                # sent once more ONLY to the same instance, found by its full (node, controller) pair in another slot
+                # or under its channel's re-issued ID (blind d2-b31, deploy 33). The plug-in that occupies the slot
+                # now is never written through the old id - not even when it reuses the old node address (review
+                # 2026-12-17, P0-1): it is named in the refusal so the caller can choose it.
+                followed, note, occupant = self._follow_stale_plugin_id(session, project, plugin_id, direct)
+                if not followed:
+                    if isinstance(exc, BridgeError) and occupant and occupant != plugin_id:
+                        raise self._stale_plugin_id_error(exc, plugin_id, occupant) from exc
                     raise
-                refreshed = {**(refreshed or {}), "plugin_id_resolved": {
-                    "requested": plugin_id, "used": same, "reason": "same plug-in instance (found by its identity)"}}
-                plugin_id = same
+                refreshed = {**(refreshed or {}), **(note or {})}
+                plugin_id = followed
+                conflicts = self._plugin_automation_conflicts(session, project, plugin_id, wanted, None)
+                if conflicts:
+                    return {**_automation_priority_answer(conflicts), **(refreshed or {})}
                 out = dict(set_plugin_parameters(session, project, plugin_id, writes, checkpoint))
             if out.get("changes"):
                 _EDITED_PLUGINS.add(plugin_id)  # A write may have reached the plug-in even without confirmation.
+            from .core.param_display import refresh_current_text
+            refresh_current_text(session, project, plugin_id, out)
             after_by_id = out.get("_after_by_id", {})
             details_by_id = out.pop("_details_by_id", {})
             self._add_display_after(session, project, plugin_id, out)
@@ -8209,6 +8654,11 @@ class CubaseStudio:
                 elif pid in same:
                     status, confirmed = "exact", True
                     display, value = after_by_id.get(pid, (None, None))
+                elif pid in (out.get("not_attempted_parameter_ids") or []):
+                    status = "not_submitted"
+                elif out.get("result_unknown") or out.get("pending_batch") or out.get("receipt_pending"):
+                    if pid != out.get("refused_parameter_id"):
+                        status = "unconfirmed"
                 if confirmed and value is not None and abs(value-write.normalized) > 1e-6:
                     status = "nearest"
                 rows.append({"parameter_id": pid, "requested": f"normalized={write.normalized:g}",
@@ -8241,7 +8691,7 @@ class CubaseStudio:
         return it
 
     def _intent_set(self, session: MailboxSession, project: Project, plugin_id: str, parameters: list,
-                    refreshed: dict, checkpoint) -> dict:
+                    refreshed: dict, checkpoint, *, published=None) -> dict:
         """d55 B: one call, many parameters. Each request is resolved from the plug-in's formatter before any write
         (its text->value is only a candidate it must confirm), written in one pass, read back, and judged per parameter:
         exact | nearest | refused (a refused one is put back to its previous value; the others stay)."""
@@ -8255,16 +8705,41 @@ class CubaseStudio:
             intents[p.parameter_id] = self._intent_of(p)
         parse = {pid: str(it.value) for pid, it in intents.items()
                  if it.mode == "display" and PI.quantity(str(it.value)) is not None and len(str(it.value)) <= 63}
-        info_reply = parameter_values(session, project, plugin_id, sorted(intents), steps=True, parse=parse or None)
+        first_err: BridgeError | None = None
+        try:
+            info_reply = parameter_values(session, project, plugin_id, sorted(intents), steps=True, parse=parse or None)
+        except BridgeError as exc:
+            first_err = exc
+            info_reply = None
         if not info_reply or info_reply.get("ok") is not True:
             # Build 59: if the slot moved or channel re-issued, try unambiguous same-instance relocation before failing.
-            same, current_slot_id = self._same_instance_plugin_id(session, project, plugin_id)
+            current_id, current_note = self._current_plugin_id(session, project, plugin_id)
+            if current_id != plugin_id:
+                refreshed = {**refreshed, **(current_note or {})}
+                plugin_id = current_id
+                published = None
+                first_err = None
+                try:
+                    info_reply = parameter_values(session, project, plugin_id, sorted(intents), steps=True, parse=parse or None)
+                except BridgeError as exc:
+                    first_err = exc
+                    info_reply = None
+        occupant: str | None = None
+        if not info_reply or info_reply.get("ok") is not True:
+            same, occupant = self._same_instance_plugin_id(session, project, plugin_id)
             if same and same != plugin_id:
                 refreshed = {**refreshed, "plugin_id_resolved": {
-                    "requested": plugin_id, "used": same, "reason": "same plug-in instance (found by its identity)"}}
+                    "requested": plugin_id, "used": same, "reason": _SAME_INSTANCE_REASON}}
                 plugin_id = same
+                published = None
+                first_err = None
+                occupant = None
                 info_reply = parameter_values(session, project, plugin_id, sorted(intents), steps=True, parse=parse or None)
         if not info_reply or info_reply.get("ok") is not True:
+            if first_err is not None:
+                if occupant and occupant != plugin_id:
+                    raise self._stale_plugin_id_error(first_err, plugin_id, occupant) from first_err
+                raise first_err
             raise BridgeError("Nothing was written: this bridge cannot read the plug-in's parameter values, so a value "
                               "can only be given as normalized (0..1).")
         info = {r.get("id"): r for r in info_reply.get("parameters") or [] if isinstance(r, dict) and r.get("known")}
@@ -8349,7 +8824,10 @@ class CubaseStudio:
                         else:
                             plan = self._intent_probe(session, project, plugin_id, pid, it, target, res, units)
             except (ValueError, BridgeError) as exc:
-                if isinstance(exc, BridgeError) and getattr(exc, "outcome", None) == "applied":
+                # Only a request Cubase verifiably did not run becomes an ordinary per-parameter refusal. A probe
+                # that set a value (applied) or whose write outcome is unknown is never re-labelled "not written".
+                if isinstance(exc, BridgeError) and (getattr(exc, "outcome", None) != "not_submitted"
+                                                     or getattr(exc, "pending_batch", None)):
                     raise
                 plan = PI.Refusal(str(exc))
             if isinstance(plan, PI.Refusal) and len(plan.alternatives) < 2 and isinstance(cur_n, (int, float))                     and not str(plan.reason).startswith(("formatter_current_only", "this plug-in shows the same text")):
@@ -8389,15 +8867,27 @@ class CubaseStudio:
                 if steps > 0:
                     normalized = math.floor(normalized * steps + .5) / steps
                 writes.append(PluginParamWrite(parameter_id=pid, normalized=normalized))
-            conflicts = self._plugin_automation_conflicts(session, project, plugin_id, list(plans), None)
+            conflicts = self._plugin_automation_conflicts(session, project, plugin_id, list(plans), published)
             if conflicts:
                 return {**_automation_priority_answer(conflicts), **refreshed}
             wrote = dict(set_plugin_parameters(session, project, plugin_id, writes, checkpoint))
+            from .core.param_display import refresh_current_text
+            refresh_current_text(session, project, plugin_id, wrote)
             after_by_id = wrote.pop("_after_by_id", None) or {}
             details_by_id = wrote.pop("_details_by_id", None) or {}
             changes = {c.get("parameter_id"): c for c in wrote.get("changes") or [] if isinstance(c, dict)}
-            if wrote.get("status") == "incomplete":
-                out["error"] = wrote.get("error")
+            # A lost write receipt is not a failed conversion. Preserve the actual
+            # envelope, including earlier successes and rows not submitted.
+            unsettled = bool(wrote.get("result_unknown") or wrote.get("receipt_pending")
+                             or wrote.get("pending_batch") or wrote.get("outcome") == "unknown")
+            if unsettled or wrote.get("busy") or wrote.get("status") == "incomplete":
+                for key in ("error", "request_id", "request_outcome", "edit_request_id", "not_attempted_parameter_ids", "refused_parameter_id",
+                            "receipt_id", "receipt_pending", "pending_batch", "outcome", "result_unknown",
+                            "busy", "reason", "dialogs", "post_read_request_id", "retryable", "written"):
+                    if key in wrote:
+                        out[key] = wrote[key]
+                if unsettled or wrote.get("busy"):
+                    out.update(automatic_retry_allowed=False, retryable=False)
             unchanged_ids = set(wrote.get("unchanged_parameter_ids") or [])
             written_pids = [pid for pid in plans if pid in changes or pid in unchanged_ids]
             now: dict[int, dict] = {}
@@ -8407,12 +8897,12 @@ class CubaseStudio:
                 disp_a, norm_a = pair if isinstance(pair, tuple) and len(pair) == 2 else (None, None)
                 have_ok = (isinstance(norm_a, (int, float)) if plans[pid].expect[0] == "normalized"
                            else has_text(disp_a) and isinstance(norm_a, (int, float)))
-                if have_ok:
+                if have_ok or details_by_id.get(pid, {}).get("display_source") == "unavailable":
                     now[pid] = {"id": pid, "known": True, "display": disp_a, "normalized": norm_a,
                                 "units": (info.get(pid) or {}).get("units")}
                 else:
                     missing_after.append(pid)
-            if missing_after:
+            if missing_after and not (unsettled or wrote.get("busy")):
                 after = parameter_values(session, project, plugin_id, sorted(missing_after), steps=False) or {}
                 for r in after.get("parameters") or []:
                     if isinstance(r, dict) and r.get("known"):
@@ -8422,6 +8912,11 @@ class CubaseStudio:
                 res, row = results[pid], now.get(pid) or {}
                 written = pid in changes or pid in (wrote.get("unchanged_parameter_ids") or [])
                 if not written:
+                    if (unsettled and pid != wrote.get("refused_parameter_id")
+                            and pid not in (wrote.get("not_attempted_parameter_ids") or [])):
+                        res.update(status="unconfirmed", normalized=None, written=None, confirmed=False,
+                                   reason="No conclusive write receipt. Do not repeat this write.")
+                        continue
                     res.update(status="refused", normalized=None, reason=out.get("error") or "not written")
                     continue
                 txt, norm = shown(row), row.get("normalized")
@@ -8439,6 +8934,30 @@ class CubaseStudio:
                         reason="The plug-in did not confirm the requested value.",
                     )
                     continue
+                late_label = details.get("target_formatter") == "current_only" or details.get("display_source") == "unavailable"
+                count = int(info[pid].get("step_count") or 0)
+                wrong_index = count and math.floor(norm * count + .5) != math.floor(plan.normalized * count + .5)
+                if ((late_label and plan.expect[0] != "normalized") or
+                        (plan.via == "steps" and (late_label or wrong_index))):
+                    # For an explicit step request the actual index is authoritative.
+                    # A current-only text read may still describe the previous block.
+                    landed = not wrong_index if count else abs(norm - plan.normalized) <= 1e-6
+                    text_ok = has_text(txt) and PI.verify(plan, txt, norm, intents[pid])["status"] != "refused"
+                    if txt and not text_ok and landed:
+                        res.update(display_mismatch=True, observed_display=txt, display_after=None,
+                                   normalized_only=True)
+                    if plan.via == "steps" and landed:
+                        res.update(status="nearest" if plan.nearest_ok else "exact", confirmed=True)
+                        if not has_text(txt):
+                            res["normalized_only"] = True
+                        continue
+                    if not landed or not text_ok:
+                        if not landed and txt and text_ok:
+                            res.update(display_mismatch=True, observed_display=txt, display_after=None)
+                        res.update(status="unconfirmed", confirmed=False, written=True,
+                                   normalized_confirmed=landed, retryable=False,
+                                   reason="The controller and display did not jointly confirm the target. The observed value was kept.")
+                        continue
                 if plan.expect[0] != "normalized" and not has_text(txt):
                     # A missing display is not evidence that the value is wrong.
                     # Direct step offsets can still be checked by index alone.
@@ -8461,6 +8980,10 @@ class CubaseStudio:
                 if v.get("error"):
                     res["error"] = v["error"]
                 if v["status"] == "refused":
+                    if unsettled or wrote.get("busy") or details.get("target_formatter") == "current_only":
+                        res.update(status="unconfirmed", confirmed=False, written=True, retryable=False,
+                                   reason="Value not confirmed. The observed value was kept.")
+                        continue
                     before = (changes.get(pid) or {}).get("before_normalized")
                     res.update(reason=f"the plug-in showed {txt!r} after the write, not {intents[pid].requested!r}"
                                + (f" ({v['why']})" if v.get("why") else ""),
@@ -8471,10 +8994,27 @@ class CubaseStudio:
                     if isinstance(before, (int, float)) and pid in changes:
                         back.append(PluginParamWrite(parameter_id=pid, normalized=float(before)))
             if back:
-                again = dict(set_plugin_parameters(session, project, plugin_id, back, checkpoint))
-                ok = again.get("status") in ("applied", "no_change")
+                # The refused rows WERE written. If putting them back is itself refused (the slot's plug-in changed
+                # in between) or its outcome is unknown, each row keeps written=True, restored=False and the reason;
+                # the exception is not allowed to turn the whole call into "nothing was written".
+                put_back_error = None
+                try:
+                    again = dict(set_plugin_parameters(session, project, plugin_id, back, checkpoint))
+                    ok = again.get("status") in ("applied", "no_change")
+                    if not ok:
+                        put_back_error = str(again.get("error") or "put-back not confirmed")
+                except (BridgeError, ValueError) as exc:
+                    ok = False
+                    put_back_error = str(exc)
+                    out.update(restore_request_outcome=getattr(exc, "outcome", "not_submitted"),
+                               **({"restore_request_id": str(exc.request_id)}
+                                  if getattr(exc, "request_id", None) is not None else {}))
                 for w in back:
                     results[w.parameter_id]["restored"] = ok
+                    if put_back_error:
+                        results[w.parameter_id]["restore_error"] = put_back_error
+                if put_back_error:
+                    out.update(automatic_retry_allowed=False, retryable=False)
         rows = list(results.values())
         good = [r for r in rows if r.get("status") in ("exact", "nearest")]
         bad = [r for r in rows if r.get("status") == "refused"]
@@ -8486,6 +9026,8 @@ class CubaseStudio:
                 r.update(written=True, restored=False)
             elif str(r.get("probe") or "").startswith("used"):
                 r.update(written=True, restored=r["probe"] == "used, restored")
+            elif pid in (out.get("not_attempted_parameter_ids") or []) or pid == out.get("refused_parameter_id"):
+                r.update(written=False)
             elif pid in plans and out.get("error"):   # the bridge stopped before confirming this one
                 r.update(written=None, restored=False)
             else:
@@ -8497,8 +9039,14 @@ class CubaseStudio:
         )
         out["applied_count"], out["refused_count"] = len(good), len(bad)
         if unconfirmed:
-            out.update(result_unknown=True, unconfirmed_parameter_ids=[r["parameter_id"] for r in unconfirmed])
-        if bad and not unconfirmed:
+            out["unconfirmed_parameter_ids"] = [r["parameter_id"] for r in unconfirmed]
+            if wrote.get("result_unknown") or any(not r.get("normalized_confirmed") for r in unconfirmed):
+                out["result_unknown"] = True
+            else:
+                out.update(retryable=False, written=True, normalized_confirmed=True)
+        if plans and (unsettled or wrote.get("busy")):
+            out["status"] = "partial" if good or wrote.get("busy") else "incomplete"
+        if bad and not unconfirmed and not (plans and (unsettled or wrote.get("busy"))):
             out["recoverable"] = all(r.get("restored") is True for r in bad)
         if changes:
             _EDITED_PLUGINS.add(plugin_id)
@@ -8566,11 +9114,27 @@ class CubaseStudio:
         back = [PluginParamWrite(parameter_id=w["parameter_id"], normalized=float(w["before_normalized"]))
                 for w in wrong if isinstance(w["before_normalized"], (int, float))]
         restored = False
+        restore_error: dict | None = None
         if back:
-            again = dict(set_plugin_parameters(session, project, plugin_id, back, checkpoint))
-            restored = again.get("status") in ("applied", "no_change")
+            # The first write happened. A put-back that Cubase refuses (e.g. the slot's plug-in was swapped in
+            # between) must not replace that fact by an exception that reads as "nothing was written".
+            try:
+                again = dict(set_plugin_parameters(session, project, plugin_id, back, checkpoint))
+                restored = again.get("status") in ("applied", "no_change")
+                if not restored:
+                    restore_error = {"error": again.get("error"), "request_id": again.get("request_id"),
+                                     "result_unknown": bool(again.get("result_unknown"))}
+            except (BridgeError, ValueError) as exc:
+                restore_error = {"error": str(exc), "request_outcome": getattr(exc, "outcome", "not_submitted"),
+                                 "request_id": (str(exc.request_id) if getattr(exc, "request_id", None) is not None
+                                                else None)}
         detail = "; ".join(f"parameter {w['parameter_id']}: asked {w['requested']!r}, the plug-in then showed "
                            f"{w['read_back']!r}" for w in wrong)
+        if restore_error is not None:
+            out["display_restore_failed"] = {**restore_error, "values_now": [
+                {"parameter_id": w["parameter_id"], "before_normalized": w["before_normalized"],
+                 "read_back": w["read_back"]} for w in wrong]}
+            out.update(automatic_retry_allowed=False, retryable=False)
         message = (f"Display text did not land: {detail}. "
                    + ("Those parameters were put back to their previous values. " if restored
                       else "Putting them back could not be verified. ")
@@ -8598,11 +9162,13 @@ class CubaseStudio:
             if has_text(c.get("display_after")):
                 u = c.get("units") or (cached_pub.get(c["parameter_id"]) or {}).get("units")
                 c["display_after"] = write_text(c["display_after"], u)
+            elif c.get("display_source") == "unavailable":
+                continue
             elif c.get("display_status") == "no_text" and c.get("confirmed") is True:
                 continue
             else:
                 need.append(c)
-        if not need:
+        if not need or out.get("busy") or out.get("result_unknown") or out.get("receipt_pending"):
             return
         from .core.param_display import parameter_values
         try:
@@ -8647,6 +9213,13 @@ class CubaseStudio:
             return []
         if not self._read_switch_on(session, project, channel_id):
             return []
+        # Read is on (the rare, protective path): the lane facts that decide the refusal are observed now as well,
+        # so points drawn by hand since an earlier step of the same batch count.
+        with _batch_scope.fresh_reads():
+            return self._plugin_lane_conflicts(session, project, plugin_id, channel_id, parameter_ids, published)
+
+    def _plugin_lane_conflicts(self, session: MailboxSession, project: Project, plugin_id: str, channel_id: str,
+                               parameter_ids: list[int], published: dict | None = None) -> list[dict]:
         wanted = set(parameter_ids)
         if published is None and len(wanted) <= 8:
             # Live x1 (deploy 33): without SDK indices the lane inventory pages the whole plug-in (9 pages for 2,083
@@ -8655,7 +9228,14 @@ class CubaseStudio:
             published = _published_parameters(session, project, plugin_id, sorted(wanted))
         rows = None
         indices = {pid: (published or {}).get(pid, {}).get("index") for pid in wanted}
-        if published and len(wanted) <= 8 and all(type(index) is int for index in indices.values()):
+        # A contiguous window already resolved by this call can use one targeted
+        # native lane read even for >8 controls. Never scan sparse long runs.
+        # read_plugin_automation_rows checks node/controller and each ID/index,
+        # returning None on mismatch so the full inventory still applies.
+        positions = list(indices.values())
+        if published and positions and all(type(index) is int for index in positions) and (
+                len(wanted) <= 8 or (len(wanted) <= 256 and len(set(positions)) == len(wanted)
+                                     and max(positions) - min(positions) + 1 == len(wanted))):
             try:
                 rows = read_plugin_automation_rows(session, project, plugin_id, indices)
             except BridgeError:
@@ -8688,18 +9268,28 @@ class CubaseStudio:
     def sidechain_read(self, plugin_id: str) -> dict:
         with self.mailbox.session() as session:
             project = active_project(session)
-            plugin_id, refreshed = self._current_plugin_id(session, project, plugin_id)
+            parsed = _PLUGIN_ID_RE.fullmatch(plugin_id or "")
+            direct = (parsed and plugin_id in _PLUGIN_REGISTRY and plugin_id not in _PLUGIN_ID_ALIAS
+                      and _proven_remap(parsed["ch"]) is None and parsed["ch"].startswith(f"{project.id}."))
+            plugin_id, refreshed = (plugin_id, None) if direct else self._current_plugin_id(session, project, plugin_id)
             try:
-                out = dict(read_plugin_sidechain(session, project, plugin_id))
+                try:
+                    out = dict(read_plugin_sidechain(session, project, plugin_id))
+                except BridgeError:
+                    if not direct:
+                        raise
+                    current_id, refreshed = self._current_plugin_id(session, project, plugin_id)
+                    if current_id == plugin_id:
+                        raise
+                    plugin_id = current_id
+                    out = dict(read_plugin_sidechain(session, project, plugin_id))
             except BridgeError as exc:
                 # Blind r33: same rule as plugin_parameters_read - substitute only the same plug-in instance.
                 same, current = self._same_instance_plugin_id(session, project, plugin_id)
                 if same is None:
-                    raise BridgeError(f"{exc} That slot now holds plugin_id {current!r}; pass it if that is the "
-                                      "plugin you mean." if current else str(exc)) from exc
+                    raise self._stale_plugin_id_error(exc, plugin_id, current) from exc
                 refreshed = {**(refreshed or {}), "plugin_id_resolved": {
-                    "requested": plugin_id, "used": same,
-                    "reason": "same plugin instance in that slot; the plugin_id's last part (controller) did not match"}}
+                    "requested": plugin_id, "used": same, "reason": _SAME_INSTANCE_REASON}}
                 out = dict(read_plugin_sidechain(session, project, same))
             return {**out, **(refreshed or {})}
 
@@ -8719,7 +9309,13 @@ class CubaseStudio:
             level_db, clamp = clamp_level(level_db, "send_level_db")
         with self.mailbox.session() as session:
             project = active_project(session)
-            src_ch_id = self._resolve_channel_id(session, project, source_channel)
+            with _batch_scope.fresh_reads():
+                mix = self._slot_channel_state(session, project)
+            src_ch_id = self._resolve_channel_id(session, project, source_channel, mixer=mix)
+            parsed = _PLUGIN_ID_RE.fullmatch(plugin_id or "")
+            direct = (parsed and plugin_id in _PLUGIN_REGISTRY and plugin_id not in _PLUGIN_ID_ALIAS
+                      and _proven_remap(parsed["ch"]) is None and parsed["ch"].startswith(f"{project.id}."))
+            plugin_id, refreshed = (plugin_id, None) if direct else self._current_plugin_id(session, project, plugin_id)
             route = read_routing(session, project, src_ch_id, "send", send_number, prepare_choices=False, checkpoint=checkpoint)
             if route["current"] is None:
                 raise BridgeError("Could not read current destination of the source send.")
@@ -8737,7 +9333,7 @@ class CubaseStudio:
             )
             if clamp:
                 out["clamped"] = clamp
-            return out
+            return {**out, **(refreshed or {})}
 
     def channel_strip_read(
         self,
@@ -8751,7 +9347,9 @@ class CubaseStudio:
     ) -> dict:
         with self.mailbox.session() as session:
             project = active_project(session)
-            ch_id = self._resolve_channel_id(session, project, channel)
+            with _batch_scope.fresh_reads():
+                mix = self._slot_channel_state(session, project)
+            ch_id = self._resolve_channel_id(session, project, channel, mixer=mix)
             out = dict(
                 read_channel_strip(
                     session,
@@ -8798,11 +9396,16 @@ class CubaseStudio:
         """Load a Channel Strip module into an EMPTY slot, edit parameters (chunks of 16), or clear a slot (f994+)."""
         with self.mailbox.session() as session:
             project = active_project(session)
-            ch_id = self._resolve_channel_id(session, project, channel)
+            with _batch_scope.fresh_reads():
+                mix = self._slot_channel_state(session, project)
+            ch_id = self._resolve_channel_id(session, project, channel, mixer=mix)
             if action == "clear_module":
-                return clear_strip_slot(
+                out = clear_strip_slot(
                     session, project, ch_id, slot_index, allow_foreground_ui=allow_foreground_ui, checkpoint=checkpoint
                 )
+                if isinstance(out, dict) and out.get("status") in ("cleared", "already_empty"):
+                    _forget_slot_plugins(ch_id, "strip", slot_index)
+                return out
             if action == "load_empty_module":
                 if module is None:
                     raise ValueError("action='load_empty_module' requires module (native item_id int or unique module label).")
@@ -8822,7 +9425,10 @@ class CubaseStudio:
                     else:
                         avail = ", ".join(f"{o['label']!r}" for o in opts[:10] if o.get("label"))
                         raise ValueError(f"No Channel Strip module matched {module!r} in slot {slot_index}. Available: {avail}")
-                return dict(load_empty_strip_slot(session, project, ch_id, slot_index, item_id, checkpoint))
+                out = dict(load_empty_strip_slot(session, project, ch_id, slot_index, item_id, checkpoint))
+                if out.get("status") == "applied":
+                    _forget_slot_plugins(ch_id, "strip", slot_index)
+                return out
             if not parameters:
                 raise ValueError("action='set_parameters' requires at least one parameter.")
             # Same rule as mixer_edit: a strip parameter whose lane has points while Read is on is pulled back to the
@@ -8913,17 +9519,18 @@ class CubaseStudio:
     def _project_activation_cycle(self, project_id: str) -> dict:
         """Deactivate and re-activate the project, recording how Cubase re-issued the mixer channel IDs
         (blind r28: plugin_ids taken before the cycle went stale -> exact_Mixer_Instrument_channel_unavailable)."""
-        before_ids = self._mixer_ids_by_name()
+        # Cross-project review 2026-12-17: NO old->new table is built here any more. Pairing the channel names
+        # before and after the cycle mapped an old ID onto a track that was deleted and re-created under the name
+        # (or onto a new track that took the name of a renamed one) while the other project was active. An old
+        # channel ID or plugin_id is instead proven when it is next used: _gone_channel_successor asks Cubase which
+        # channel the ID's own project track has now (one read for that ID, then kept in _CHANNEL_ID_REMAP).
+        # The two full mixer reads this method made for the name pairing are gone with it.
         out = self._project_activation_cycle_inner(project_id)
-        after_ids = self._mixer_ids_by_name()
-        remap = {old: after_ids[name] for name, old in before_ids.items() if name in after_ids and after_ids[name] != old}
-        for old, new in list(_CHANNEL_ID_REMAP.items()):
-            if new in remap:  # keep chains short: older ids point at the newest
-                _CHANNEL_ID_REMAP[old] = remap[new]
-        _CHANNEL_ID_REMAP.update(remap)
-        if remap:
-            out["channel_ids_reissued"] = {"note": "Cubase re-issued mixer channel IDs; old channel and plugin IDs are "
-                                                   "translated automatically.", "count": len(remap)}
+        if out.get("status") == "applied":
+            out["channel_ids_reissued"] = {
+                "note": "Cubase re-issues mixer channel IDs on re-activation. An older channel ID or plugin_id is "
+                        "followed to the same project track's channel when it is used; one whose track cannot be "
+                        "confirmed is refused with how to choose explicitly (name, current ID or track ID)."}
         return out
 
     def _plugin_id_by_name(self, session, project, text: str) -> str | None:
@@ -8933,26 +9540,66 @@ class CubaseStudio:
         if not raw:
             return None
         channel, _, what = raw.rpartition("/") if "/" in raw else ("", "", raw)
+        want = what.strip()
+        key = want.casefold()
+        if not want:
+            return None
+        ch_id: str | None = None
+
+        def instruments() -> list[dict]:
+            # The instrument slot(s) are read only when the insert rows did not settle the name exactly.
+            try:
+                got = read_instrument_slots(session, project, ch_id, initial_mixer=mix,
+                                            mixer_reader=self._slot_channel_state)["slots"]
+            except (BridgeError, KeyError, IndexError, TypeError, ValueError):
+                return []                      # not an Instrument channel / unreadable: it offers no candidate
+            return [{**r, "kind": "instrument"} for r in got if isinstance(r, dict) and r.get("plugin_id")]
+
         try:
-            if channel:
-                ch_id = self._resolve_channel_id(session, project, channel.strip())
-                if what.strip().casefold() in ("instrument", "inst"):
-                    rows = read_instrument_slots(session, project, ch_id)["slots"]
-                    hit = [r for r in rows if r.get("plugin_id")]
+            with _batch_scope.fresh_reads():
+                mix = self._slot_channel_state(session, project)
+                if channel:
+                    ch_id = self._resolve_channel_id(session, project, channel.strip(), mixer=mix)
+                    if key in ("instrument", "inst"):
+                        hit = instruments()
+                        return hit[0]["plugin_id"] if len(hit) == 1 else None
+                    rows = read_insert_slots(
+                        session, project, ch_id, initial_mixer=mix, mixer_reader=self._slot_channel_state
+                    )["channels"][0]["slots"]
+                else:
+                    rows = [s for c in read_insert_slots(
+                        session, project, initial_mixer=mix, mixer_reader=self._slot_channel_state
+                    )["channels"] for s in c["slots"]]
+                rows = [{**r, "kind": "insert"} for r in rows if isinstance(r, dict) and r.get("plugin_id")]
+                if channel and want.isdigit():
+                    hit = [r for r in rows if r.get("slot_index") == int(want)]
                     return hit[0]["plugin_id"] if len(hit) == 1 else None
-                rows = read_insert_slots(session, project, ch_id)["channels"][0]["slots"]
-            else:
-                rows = [s for c in read_insert_slots(session, project)["channels"] for s in c["slots"]]
+
+                def named(pool: list[dict], exact: bool) -> list[dict]:
+                    return [r for r in pool if (str(r.get("name") or "").casefold() == key if exact
+                                                else key in str(r.get("name") or "").casefold())]
+
+                # Review 2026-12-17: an exact name wins over a partial one ACROSS inserts and the instrument
+                # ('Keys/Retrologue' is the instrument, not an insert 'Retrologue FX'); several candidates at the
+                # same level are listed, never picked from.
+                hit = named(rows, True)
+                if len(hit) != 1:
+                    rows = rows + instruments()
+                    hit = named(rows, True) or named(rows, False)
+        except BridgeError:
+            if channel and _MIXER_CHANNEL_ID.fullmatch(channel.strip()):
+                raise  # '<old channel ID>/<slot>': the refusal says the channel is gone and how to reach the new one
+            return None
         except Exception:  # noqa: BLE001 - a name that cannot be resolved stays as given (the caller reports it)
             return None
-        rows = [r for r in rows if isinstance(r, dict) and r.get("plugin_id")]
-        want = what.strip()
-        if channel and want.isdigit():
-            hit = [r for r in rows if r.get("slot_index") == int(want)]
-        else:
-            hit = [r for r in rows if str(r.get("name") or "").casefold() == want.casefold()]
-            if not hit:
-                hit = [r for r in rows if want.casefold() in str(r.get("name") or "").casefold()]
+        if len(hit) > 1:
+            shown = "; ".join(
+                f"{r.get('name')!r} ({'instrument' if r['kind'] == 'instrument' else 'insert slot ' + str(r.get('slot_index'))}"
+                + (f" on {r.get('channel_name')!r}" if not channel and r.get("channel_name") else "")
+                + f", plugin_id={r['plugin_id']})" for r in hit[:8])
+            raise ValueError(f"{raw!r} names {len(hit)} plug-ins, so none was chosen (nothing was sent to Cubase): "
+                             f"{shown}{' ...' if len(hit) > 8 else ''}. Pass one of these plugin_ids, "
+                             "'Channel/<slot>' or 'Channel/instrument'.")
         return hit[0]["plugin_id"] if len(hit) == 1 else None
 
     def _current_plugin_id(self, session, project, plugin_id: str) -> tuple[str, dict | None]:
@@ -8961,8 +9608,10 @@ class CubaseStudio:
         proj_id = getattr(project, "id", None)
         if plugin_id in _PLUGIN_ID_ALIAS:
             new_id = _PLUGIN_ID_ALIAS[plugin_id]
+            if new_id == plugin_id:
+                _PLUGIN_ID_ALIAS.pop(plugin_id, None)
             # Project-scope guard (Build 59): only follow alias when target belongs to the currently active project.
-            if not isinstance(proj_id, str) or not proj_id or new_id.startswith(f"{proj_id}."):
+            elif not isinstance(proj_id, str) or not proj_id or new_id.startswith(f"{proj_id}."):
                 return new_id, {"plugin_id_refreshed": {"from": plugin_id, "to": new_id,
                                                         "reason": "same plug-in instance; Cubase re-issued its channel ID or it moved slot"}}
         m = _PLUGIN_ID_RE.fullmatch(plugin_id or "")
@@ -8975,39 +9624,37 @@ class CubaseStudio:
         # Project-scope guard: NEVER silently translate a plugin_id from another open project onto this project!
         if isinstance(proj_id, str) and proj_id and not m["ch"].startswith(f"{proj_id}."):
             return plugin_id, None
-        in_remap = m["ch"] in _CHANNEL_ID_REMAP
+        in_remap = _proven_remap(m["ch"]) is not None
         reg = _PLUGIN_REGISTRY.get(plugin_id)
         if not in_remap and reg is None:
             return plugin_id, None
         try:
-            channels = read_mixer_state(session, project)["channels"]
+            with _batch_scope.fresh_reads():
+                mix = self._slot_channel_state(session, project)
+                channels = mix["channels"]
         except (BridgeError, KeyError, TypeError):
             return plugin_id, None
         current = {c["id"] for c in channels}
         if m["ch"] in current:
             return plugin_id, None
-        # Channel ID was re-issued within the SAME project (project re-activation / switch away & back).
-        new_ch: str | None = _CHANNEL_ID_REMAP.get(m["ch"]) if in_remap else None
-        if new_ch not in current:
-            new_ch = None
-            t_name = (reg or {}).get("track_name")
-            if not t_name:
-                parts = m["ch"].split(".")
-                kn = _CHANNEL_NAMES.get((parts[0], parts[1], parts[3])) if len(parts) == 4 else None
-                t_name = kn[1] if kn else None
-            if t_name:
-                same_name = [c["id"] for c in channels if c.get("name") == t_name]
-                if len(same_name) == 1:
-                    new_ch = same_name[0]
+        # The channel ID is gone. It is translated only with evidence that Cubase RE-ISSUED it (this server's own
+        # activation cycle, or an observed project re-activation); a channel deleted and re-created under the same
+        # name is a different channel, and the old plugin_id stays as given (Cubase then refuses it).
+        new_ch = self._same_channel_now(project, m["ch"], channels, session)
         if not new_ch:
             return plugin_id, None
+        # Only a natively proven channel translation counts as "in the table" (a same-name candidate does not).
+        in_remap = _proven_remap(m["ch"]) == new_ch
         slot = int(m["slot"])
+        old_class = (reg or {}).get("class_id")
         if m["kind"] == "strip":
             try:
-                new_id = strip_plugin_id(session, project, new_ch, slot)
+                with _batch_scope.fresh_reads():
+                    new_id = strip_plugin_id(session, project, new_ch, slot)
             except (BridgeError, KeyError, ValueError, TypeError):
                 new_id = None
-            if not new_id:
+            h_strip = _PLUGIN_ID_RE.fullmatch(new_id or "")
+            if not h_strip or _identity.instance_conflict(m["node"], m["ctrl"], h_strip["node"], h_strip["ctrl"]):
                 return plugin_id, None
             if not in_remap:
                 _alias_plugin_id(plugin_id, new_id)
@@ -9017,30 +9664,24 @@ class CubaseStudio:
                                                     "reason": "Cubase re-issued this channel's ID (project re-activation)"}}
         rows: list[dict] = []
         try:
-            if m["kind"] == "insert":
-                rows = read_insert_slots(session, project, new_ch)["channels"][0]["slots"]
-            elif m["kind"] == "instrument":
-                rows = read_instrument_slots(session, project, new_ch)["slots"]
+            with _batch_scope.fresh_reads():
+                if m["kind"] == "insert":
+                    rows = read_insert_slots(
+                        session, project, new_ch, initial_mixer=mix, mixer_reader=self._slot_channel_state
+                    )["channels"][0]["slots"]
+                elif m["kind"] == "instrument":
+                    rows = read_instrument_slots(
+                        session, project, new_ch, initial_mixer=mix, mixer_reader=self._slot_channel_state
+                    )["slots"]
         except (BridgeError, KeyError, IndexError, TypeError, ValueError):
             return plugin_id, None
         occupied = [r for r in rows if r.get("plugin_id") and r.get("state") in ("occupied", "loaded")]
-        # 1) Exact node match first (if Cubase kept node pointer)
-        node_hits = [r for r in occupied if (h := _PLUGIN_ID_RE.fullmatch(str(r["plugin_id"]))) and h["node"] == m["node"]]
+        # Full (node, controller) pair and no class conflict ONLY: never rebind a targeted plugin_id to a replaced
+        # same-name/same-class instance, to a slot that merely reuses the node address, or to a re-created track.
+        node_hits = [r for r in occupied if (h := _PLUGIN_ID_RE.fullmatch(str(r["plugin_id"])))
+                     and _identity.instance_conflict(m["node"], m["ctrl"], h["node"], h["ctrl"],
+                                                     old_class=old_class, new_class=r.get("class_id")) is None]
         chosen = node_hits[0] if len(node_hits) == 1 else None
-        # 2) Same slot + same name (or unique name match on this channel if slot moved)
-        if chosen is None:
-            known_name = _PLUGIN_NAMES.get(plugin_id) or (reg or {}).get("name")
-            known_cid = (reg or {}).get("class_id")
-            slot_hits = [r for r in occupied if r.get("slot_index", 0) == slot]
-            if len(slot_hits) == 1:
-                cand = slot_hits[0]
-                cand_name, cand_cid = cand.get("name"), str(cand.get("class_id") or "").upper() or None
-                if (not known_name or not cand_name or cand_name == known_name) and (not known_cid or not cand_cid or cand_cid == known_cid):
-                    chosen = cand
-            elif known_name:
-                name_hits = [r for r in occupied if r.get("name") == known_name]
-                if len(name_hits) == 1:
-                    chosen = name_hits[0]
         if chosen is None:
             return plugin_id, None
         new_id = chosen["plugin_id"]
@@ -9082,7 +9723,7 @@ class CubaseStudio:
         names = track if batch else [track]
         if not names or any(not isinstance(name, str) or not name.strip() for name in names):
             raise ValueError("Choose a MIDI track name or ID, or a list of them.")
-        rows = checked(session, f"{TRACK_ROWS}:{project.wire}")
+        rows = checked(session, track_rows_wire(project, "tracks"))
         ids = list(dict.fromkeys(self._resolve_track_id(
             project, rows, name, allowed_families=("native_midi_track_event",)) for name in names))
         if not batch:
@@ -9440,7 +10081,7 @@ class CubaseStudio:
         )
         return out
 
-    def _close_cached_browsers(self, *, keep_key: tuple[str, str, str] | None = None) -> int:
+    def _close_cached_browsers(self, *, keep_key: tuple[str, ...] | None = None) -> int:
         """Close any parked off-screen plug-in browser editors held for consecutive preset switches."""
         cache = getattr(self, "_browser_contexts", None)
         if not cache:
@@ -9461,6 +10102,10 @@ class CubaseStudio:
             for k, _ in to_close:
                 cache.pop(k, None)
         return closed_n
+
+    def synth_patch(self, jobs: dict | list[dict], *, checkpoint=None) -> dict:
+        from .synth_patch import run
+        return run(self, jobs, checkpoint)
 
     @_pressure.observed
     def instrument_preset_load(
@@ -9502,19 +10147,111 @@ class CubaseStudio:
             return self._load_sound(sound_id, track, position, checkpoint=checkpoint, foreground=foreground,
                                     keep_browser_open=keep_browser_open)
         if not preset_path and track and name:
+            from .kontakt_loader import is_kontakt_class, is_kontakt_path, load_kontakt_file_unified
+            slot = None
+            use_kontakt = is_kontakt_path(name)
+            if not use_kontakt:
+                try:
+                    slot = ((self.plugins_read_slots(channel=track, kind="instruments").get("instruments") or {}).get("slots") or [{}])[0]
+                    use_kontakt = slot.get("state") == "loaded" and is_kontakt_class(slot.get("class_id"))
+                except ModalDialogUp:
+                    raise
+                except Exception:
+                    slot = None
+                    use_kontakt = False
+            if use_kontakt:
+                return load_kontakt_file_unified(self, track=track, name=name, checkpoint=checkpoint)
+            # No call or edit between classification and dispatch. Keep the same
+            # target snapshot as the preset_path route; _drop_target and the
+            # editor still validate project, track and current plug-in class.
             return self._load_by_browser(track, name, foreground=foreground, checkpoint=checkpoint,
-                                         keep_browser_open=keep_browser_open)
+                                         keep_browser_open=keep_browser_open, slot=slot or None)
         if not preset_path or not track:
-            raise ValueError("Pass sound_id (from media_search), track + preset_path (.vstpreset/.vital/.SerumPreset), "
-                             "or track + name (searched in the instrument's own preset browser).")
+            raise ValueError("Pass sound_id (from media_search), track + preset_path (.vstpreset/.vital/.SerumPreset/.nki/.nksn/.nkm), "
+                             "or track + name (searched in the instrument's own preset browser / Kontakt index).")
         return self._instrument_preset_file_load(track, preset_path, foreground=foreground,
                                                  keep_browser_open=keep_browser_open, checkpoint=checkpoint)
+
+    @_pressure.observed
+    def _kontakt_apply_routes(self, project_id, tinfo, specs, *, checkpoint=None):
+        from .kontakt_routes import apply_routes
+        return apply_routes(self, project_id, tinfo, specs, checkpoint=checkpoint)
+
+    def kontakt_rack(
+        self,
+        action: Literal[
+            "inspect", "controls", "load_slot", "load_snapshot", "load_multi",
+            "map_control", "unmap_control", "set_routing",
+        ] = "inspect",
+        *,
+        track: str | list[str] | None = None,
+        tracks: list[str] | None = None,
+        slot: int | str = 1,
+        mode: str | None = None,
+        sound_id: str | None = None,
+        preset_path: str | None = None,
+        name: str | None = None,
+        library: str | None = None,
+        midi_channel: int | str | None = None,
+        output: str | None = None,
+        key_range: dict[str, int] | None = None,
+        routes: list[dict] | None = None,
+        control_name: str | None = None,
+        host_automation_id: int | None = None,
+        midi_cc: int | None = None,
+        query: str | None = None,
+        control_kind: Literal["all", "host", "midi_cc", "keyswitch"] = "all",
+        param_limit: int = 64,
+        param_offset: int = 0,
+        include_unbound: bool = False,
+        read_state: bool = False,
+        read_panel: bool = False,
+        replace_existing: bool = False,
+        record_observed: bool = False,
+        auto_load_parent: bool = False,
+        configure_track_channel: bool = False,
+        checkpoint: Callable[[], None] | None = None,
+    ) -> dict:
+        """Inspect or control a Kontakt 8 Rack (performance inventory, slots, snapshots, multis, controls, routing)."""
+        from .kontakt_rack import run_kontakt_rack
+        return run_kontakt_rack(
+            self,
+            action,
+            track=track,
+            tracks=tracks,
+            slot=slot,
+            mode=mode,
+            sound_id=sound_id,
+            preset_path=preset_path,
+            name=name,
+            library=library,
+            midi_channel=midi_channel,
+            output=output,
+            key_range=key_range,
+            routes=routes,
+            control_name=control_name,
+            host_automation_id=host_automation_id,
+            midi_cc=midi_cc,
+            query=query,
+            control_kind=control_kind,
+            param_limit=param_limit,
+            param_offset=param_offset,
+            include_unbound=include_unbound,
+            read_state=read_state,
+            read_panel=read_panel,
+            replace_existing=replace_existing,
+            record_observed=record_observed,
+            auto_load_parent=auto_load_parent,
+            configure_track_channel=configure_track_channel,
+            checkpoint=checkpoint,
+        )
 
     def _instrument_preset_file_load(
         self,
         track: str,
         preset_path: str,
         *,
+        expected_state: dict | None = None,
         foreground: str = "auto",
         keep_browser_open: bool = False,
         checkpoint: Callable[[], None] | None = None,
@@ -9526,7 +10263,11 @@ class CubaseStudio:
             )
         src_path = Path(preset_path)
         ext = src_path.suffix.lower()
-        # Dispatch native plug-in presets (.SerumPreset / .fxp / .nki) through the proven plug-in browser route.
+        # Unified Kontakt path (.nki/.nksn/.nkm): exact parity with sound_id and name (never blocked by plugin_browser).
+        from .kontakt_loader import is_kontakt_ext, load_kontakt_file_unified
+        if is_kontakt_ext(ext):
+            return load_kontakt_file_unified(self, track=track, preset_path=preset_path, checkpoint=checkpoint)
+        # Dispatch native plug-in presets (.SerumPreset / .fxp) through the proven plug-in browser route.
         if ext not in (".vstpreset", ".vital"):
             from .adapters.plugin_browser import in_library, profile_for_ext, query_for
             prof = profile_for_ext(ext)
@@ -9603,7 +10344,7 @@ class CubaseStudio:
                     f"Nothing was written: {blocked} cannot take a .vstpreset through the VST3 state interface (its controller "
                     "does not implement setComponentState; measured, it leaves the instrument half-changed). Load the sound "
                     f"inside {blocked} itself, or pick a sound with auto_loadable=true in media_search.")
-        archive_root = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Cubase MCP" / "preset-archives"
+        archive_root = system_folder("LOCALAPPDATA") / "Cubase MCP" / "preset-archives"
         tmp_wrap_dir: Path | None = None
         load_path = src_path
         if is_vital:
@@ -9618,10 +10359,22 @@ class CubaseStudio:
         try:
             with self.mailbox.session() as session:
                 project = active_project(session)
-                rows = checked(session, f"{TRACK_ROWS}:{project.wire}")
+                with _batch_scope.fresh_reads():
+                    rows = checked(session, track_rows_wire(project, "tracks"))
                 tid = self._resolve_track_id(project, rows, track, allowed_families=("native_instrument_track_event",))
                 track_ref = tid.removeprefix(f"{project.id}.")
-                res = dict(load_instrument_preset(session, project, track_ref, load_path, archive_root, checkpoint=checkpoint))
+                extra = {"expected_state": expected_state} if expected_state else {}
+                res = dict(load_instrument_preset(session, project, track_ref, load_path, archive_root,
+                                                  checkpoint=checkpoint, **extra))
+                if res.get("status") == "applied":
+                    ch_id = _TRACK_CHANNEL_JOIN.get((project.id, track_ref))
+                    if ch_id:
+                        _forget_slot_parameter_caches(ch_id, "instrument", 0)
+                    else:
+                        from .adapters.plugin_ops import forget_published
+                        from .core.param_display import forget_unit_names
+                        forget_published(prefix=f"{project.id}.")
+                        forget_unit_names(prefix=f"{project.id}.")
         finally:
             if tmp_wrap_dir is not None:
                 import shutil
@@ -9635,7 +10388,7 @@ class CubaseStudio:
     def _track_names(self) -> set[str]:
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows = checked(session, f"{TRACK_ROWS}:{project.wire}")
+            rows = checked(session, track_rows_wire(project, "tracks"))
         return {str(n.get("name")) for n in rows.get("tree") or [] if n.get("name")}
 
     def _new_track_for(self, kind: str, base: str, checkpoint) -> dict:
@@ -9678,13 +10431,14 @@ class CubaseStudio:
         if profile is None:
             return {"status": "not_loadable", "written": False, "route": "plugin_browser", "track": track,
                     "plugin": slot.get("name"), "why_not": why_not_profiled(slot.get("name"))}
-        archive_root = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Cubase MCP" / "preset-archives"
+        archive_root = system_folder("LOCALAPPDATA") / "Cubase MCP" / "preset-archives"
         cache = getattr(self, "_browser_contexts", None)
         if cache is None:
             cache = {}
             self._browser_contexts = cache
-        key = (project.id, track_ref, cid.upper())
-        # Close any parked browser belonging to another track/plug-in before driving this one.
+        slot_pid = str(slot.get("plugin_id") or "")
+        key = (project.id, track_ref, cid.upper(), slot_pid)
+        # Close any parked browser belonging to another track/plug-in instance before driving this one.
         self._close_cached_browsers(keep_key=key)
         reuse_ctx = cache.pop(key, None)
         with self.mailbox.session() as session:
@@ -9692,7 +10446,10 @@ class CubaseStudio:
                                   profile=profile, archive_root=archive_root, foreground=foreground, cubase_pid=project.pid,
                                   checkpoint=checkpoint,
                                   capture_window=lambda handle: self.window_capture(window=handle, max_side=1200)[1],
-                                  reuse_context=reuse_ctx, keep_open=keep_browser_open)
+                                  reuse_context=reuse_ctx, keep_open=keep_browser_open,
+                                  plugin_id=slot_pid or None)
+        if out.get("status") in ("loaded", "loaded_other") and slot.get("channel_id"):
+            _forget_slot_parameter_caches(slot["channel_id"], "instrument", 0)
         kept = out.pop("_browser_context", None)
         if kept is not None:
             cache[key] = kept
@@ -9845,7 +10602,10 @@ class CubaseStudio:
                     "alternatives": self.sounds.alternatives(sound)}
         if route == "audio_import":
             return self._load_sound_sample(sound, public, track, position, checkpoint)
-        if route == "plugin_file_drop":
+        if route in ("plugin_file_drop", "kontakt_rack_multi", "kontakt_rack_snapshot"):
+            from .kontakt_loader import is_kontakt_path, load_kontakt_file_unified
+            if is_kontakt_path(sound.get("path")):
+                return load_kontakt_file_unified(self, track=track, sound_id=sound["sound_id"], checkpoint=checkpoint)
             return self._load_sound_by_drop(sound, public, track, checkpoint)
         if route == "plugin_browser":
             if sound.get("format") == "vital" and sound.get("plugin") == "Vital":
@@ -9860,7 +10620,8 @@ class CubaseStudio:
             slot = ((self.plugins_read_slots(channel=track, kind="instruments").get("instruments") or {}).get("slots") or [{}])[0]
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows = checked(session, f"{TRACK_ROWS}:{project.wire}")
+            with _batch_scope.fresh_reads():
+                rows = checked(session, track_rows_wire(project, "tracks"))
             tid = self._resolve_track_id(project, rows, track, allowed_families=("native_instrument_track_event",))
         from .core.plugins import _channel_address
         native, _ = _channel_address(project, slot.get("channel_id"))
@@ -9879,6 +10640,8 @@ class CubaseStudio:
         def on_queued(pend):
             nonlocal submitted, saved
             submitted = pend
+            if sound.get("_kontakt_before"):
+                pend.control_witness = (sound["_kontakt_target"]["plugin_id"], sound["_kontakt_before"])
             self._cache_pending_drop(pend)
             if pend.receipt:
                 try:
@@ -9893,13 +10656,34 @@ class CubaseStudio:
             track = created["name"]
             out["created_track"] = created
         try:
-            slot = ((self.plugins_read_slots(channel=track, kind="instruments").get("instruments") or {}).get("slots") or [{}])[0]
+            expected = sound.get("_kontakt_target")
+            with _batch_scope.fresh_reads():
+                slot = ((self.plugins_read_slots(channel=track, kind="instruments").get("instruments") or {}).get("slots") or [{}])[0]
             current = str(slot.get("class_id") or "").upper()
+            expected_id = (expected or {}).get("plugin_id")
+            if expected and (slot.get("state") != expected["state"]
+                             or current != str(expected.get("class_id") or "").upper()
+                             or expected.get("state") not in ("empty", "loaded")
+                             or expected["state"] == "loaded" and (
+                                 current != cid or not expected_id or expected_id != slot.get("plugin_id"))):
+                return dict(out, status="incomplete", written=False, outcome="not_submitted",
+                            error="The targeted Kontakt instance changed before file drop.")
             if slot.get("state") != "loaded" or current != cid:
                 if slot.get("state") == "loaded":
                     previous = {"class_id": current, "name": slot.get("name")}
                 loaded = self.plugin_load("instrument", track, cid, checkpoint=checkpoint)
-                out["plugin_load"] = {k: loaded.get(k) for k in ("status", "class_id", "replaced", "error") if k in loaded}
+                out["plugin_load"] = {k: loaded.get(k) for k in (
+                    "status", "class_id", "channel_id", "plugin_id", "load_request_id", "replaced", "error",
+                    "outcome", "receipt_pending", "result_unknown", "busy", "needs_user",
+                    "slot_readback", "automatic_retry_allowed") if k in loaded}
+                if (loaded.get("after") or {}).get("device"):
+                    out["plugin_load"]["device"] = loaded["after"]["device"]
+                if expected:
+                    from .kontakt_rack import _requires_pause
+                    if _requires_pause(loaded):
+                        return dict(out, status="incomplete", written=None, automatic_retry_allowed=False,
+                                    file_submitted=False)
+                    expected_id = loaded.get("plugin_id")
                 if loaded.get("status") != "applied":
                     out["error"] = loaded.get("error") or f"Could not load {sound.get('plugin')} for this sound."
                     self._drop_created_track(created, out)
@@ -9907,17 +10691,44 @@ class CubaseStudio:
                 if previous:
                     out["replaced_instrument"] = previous | {"settings_kept": False}
             with _batch_scope.fresh_reads():
-                project, native, track_ref, actual = self._drop_target(track)
+                if expected:
+                    # Bind the gesture to the same fresh slot used for its address.
+                    final = ((self.plugins_read_slots(channel=track,kind="instruments").get("instruments")
+                              or {}).get("slots") or [{}])[0]
+                    same_id = bool(expected_id and final.get("plugin_id") == expected_id)
+                    if not expected_id and out.get("plugin_load"):
+                        # The load may have a native Synth node but no controller ID yet.
+                        # Accept the first controller only on that exact node and channel.
+                        device = (loaded.get("after") or {}).get("device")
+                        channel = loaded.get("channel_id")
+                        prefix = f"{channel}.instrument.0.{device}."
+                        current_id = final.get("plugin_id") or ""
+                        same_id = bool(device and channel and current_id.startswith(prefix)
+                                       and current_id[len(prefix):] and "." not in current_id[len(prefix):])
+                    if (final.get("state") != "loaded" or not same_id
+                            or str(final.get("class_id") or "").upper() != cid):
+                        return dict(out, status="incomplete", written=bool(out.get("plugin_load")),
+                                    file_submitted=False, automatic_retry_allowed=False,
+                                    error="Kontakt changed before file drop. No file was submitted.")
+                    out["target_plugin_id"] = final["plugin_id"]
+                    project, native, track_ref, actual = self._drop_target(track, slot=final)
+                else:
+                    project, native, track_ref, actual = self._drop_target(track)
             if actual != cid:
                 raise ValueError("The instrument changed before the drop. No file was submitted.")
             with _batch_scope.fresh_reads(), self.mailbox.session() as session:
                 res, pend = drop_plugin_file(session, project, native_track=native, track_ref=track_ref, cid=cid,
                                              path=Path(sound["path"]), archive_root=self._drop_recovery_root().parent,
-                                             checkpoint=checkpoint, on_queued=on_queued)
+                                             checkpoint=checkpoint, on_queued=on_queued,
+                                             **({"exact_target": sound["_kontakt_panel"]} if sound.get("_kontakt_panel") else {}))
                 if pend is not None:
                     self._cache_pending_drop(pend)
                 if submitted is not None and (pend is None or pend.editor_closed):
                     self._retire_drop(submitted, res, keep_session=pend is not None)
+        except ModalDialogUp as exc:
+            return dict(out, status="busy", busy=True, dialog=exc.dialogs, reason="modal_dialog_open",
+                        written=None if submitted else bool(out.get("plugin_load")), automatic_retry_allowed=False,
+                        error=str(exc))
         except (BridgeError, ValueError, OSError) as exc:
             if submitted is not None:
                 pend = submitted
@@ -9936,9 +10747,12 @@ class CubaseStudio:
             out["finish_load_recovery"] = ("saved_for_verification" if saved and not pend.editor_closed
                                             else "unverified" if pend.submission_unconfirmed else "same_session")
             return out
+        if res.get("status") == "ui_required" and not created and not previous:
+            return out
         if submitted is not None and res.get("status") != "not_loaded":
             return out  # A cleanup failure cannot authorize removing this track or replacing its instrument.
         if res.get("status") == "loaded":
+            _forget_slot_parameter_caches(f"{project.id}.{native}", "instrument", 0)
             return out
         out["status"] = res.get("status") or "failed"
         if created:
@@ -9950,7 +10764,7 @@ class CubaseStudio:
 
     @staticmethod
     def _drop_recovery_root() -> Path:
-        return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Cubase MCP" / "preset-archives" / "pending-drops"
+        return system_folder("LOCALAPPDATA") / "Cubase MCP" / "preset-archives" / "pending-drops"
 
     def _cache_pending_drop(self, pend) -> None:
         if not hasattr(self, "_pending_drops"):
@@ -9987,7 +10801,9 @@ class CubaseStudio:
                 if pend.native_track != native or pend.cid.upper() != cid.upper():
                     raise ValueError("This pending load belongs to a different instrument. Check Cubase.")
                 out = finish_drop(session, project, pend, checkpoint=checkpoint)
-                if out.get("status") != "needs_user":
+                if out.get("status") == "loaded":
+                    _forget_slot_parameter_caches(f"{project.id}.{native}", "instrument", 0)
+                if out.get("status") not in ("needs_user", "pending", "busy", "incomplete") and not out.get("receipt_pending"):
                     self._retire_drop(pend, out)
                 elif pend.editor_closed:
                     self._cache_pending_drop(pend)
@@ -9995,6 +10811,13 @@ class CubaseStudio:
                     out["finish_load_recovery"] = "same_session"
                 if recovered:
                     out["recovered_drop_request_id"] = str(pend.drop_id)
+                from .kontakt_loader import classify_dialog_titles, classify_drop_phase, is_kontakt_class
+                if is_kontakt_class(cid):
+                    if out.get("dialog"):
+                        dk = classify_dialog_titles(out.get("dialog"))
+                        if dk:
+                            out["dialog_kind"] = dk
+                    out["drop_phase"] = classify_drop_phase(out)
         out["track"] = track
         return out
 
@@ -10076,13 +10899,13 @@ class CubaseStudio:
     def _save_sound_snapshot(self, track: str, name: str | None, *, checkpoint=None) -> dict:
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows = checked(session, f"{TRACK_ROWS}:{project.wire}")
+            rows = checked(session, track_rows_wire(project, "tracks"))
             tid = self._resolve_track_id(project, rows, track, allowed_families=("native_instrument_track_event",))
             track_ref = tid.removeprefix(f"{project.id}.")
             node = next((n for n in rows.get("tree") or [] if n.get("event_ref") == track_ref), {})
             label = re.sub(r'[\\/:*?"<>|]+', "_", (name or node.get("name") or "Snapshot")).strip()[:60] or "Snapshot"
             out_file = snapshot_dir() / f"{label} {time.strftime('%Y%m%d-%H%M%S')}.vstpreset"
-            archive_root = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Cubase MCP" / "preset-archives"
+            archive_root = system_folder("LOCALAPPDATA") / "Cubase MCP" / "preset-archives"
             res = capture_instrument_snapshot(session, project, track_ref, archive_root, out_file, checkpoint=checkpoint)
         if res.get("status") == "saved":
             sid = self.sounds.add_file(Path(res["snapshot"]["path"]))
@@ -10351,11 +11174,18 @@ class CubaseStudio:
         return next((row.get("role") for row in rows if row.get("id") == channel_id), None)
 
     def _read_switch_on(self, session: MailboxSession, project: Project, channel_id: str) -> bool:
-        """True only when the channel's automation Read switch reads as on (one raw field read)."""
+        """True only when the channel's automation Read switch reads as on (one raw field read).
+
+        Every caller is the "curve has priority" gate right before a static write, so the switch is observed from
+        Cubase now and never from the batch cache (review 2026-12-17: the user toggling R by hand between two steps of
+        one cubase_batch let a write through over a playing curve, or kept refusing after R was switched off). Only
+        this one field is read fresh; nothing else in the batch cache is dropped. A successful write already dropped
+        the cached field, so this adds a request only where the cached answer would have been wrong."""
         if not project.supports("inspect_mixer_field_raw"):
             return False
         try:
-            raw = inspect_mixer_field(session, project, channel_id, "readEnable")["current"].get("raw")
+            with _batch_scope.fresh_reads():
+                raw = inspect_mixer_field(session, project, channel_id, "readEnable")["current"].get("raw")
         except (BridgeError, ValueError, KeyError, TypeError):
             return False
         return raw in (1, 1.0, True)
@@ -10714,14 +11544,16 @@ class CubaseStudio:
         """Start ticks of follow.track's audio events / MIDI parts (or notes) inside lo..hi."""
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows = checked(session, f"{TRACK_ROWS}:{project.wire}")
-            track_id = self._resolve_track_id(project, rows, follow.track)
-            items: list[dict] = []
-            offset: int | None = 0
-            while offset is not None:
-                page = read_arrangement(session, project, [track_id], offset, 64)
-                items += page["items"]
-                offset = page.get("next_offset")
+            with _batch_scope.fresh_reads():
+                # One current tree supplies both the track name and every direct child.
+                # Native endpoint/geometry requests remain bounded independently of the page.
+                rows = checked(session, track_rows_wire(project, "all"))
+                track_id = self._resolve_track_id(project, rows, follow.track)
+                page = read_arrangement(session, project, [track_id], limit=max(1, len(rows.get("tree") or [])),
+                                        track_rows=rows)
+                if not page["track_tree_complete"] or page["next_offset"] is not None:
+                    raise BridgeError("The arrangement changed while reading the source for automation.")
+                items = page["items"]
         starts: list[float] = []
         kinds = set()
         if follow.notes:
@@ -11504,7 +12336,7 @@ class CubaseStudio:
                              "(musical 'bar:beat' such as '5:1', or 'tick:960'); the part must already "
                              "exist (part ID from arrangement_read or part_create).")
             parsed_pos = parse_musical_position(position)
-            rows, grid = project_track_grid(session, project, isinstance(parsed_pos, Position))
+            rows, grid = project_track_grid(session, project, isinstance(parsed_pos, Position), view="midi")
             target_part = self._resolve_part(session, project, midi_parts(rows, project), part)
             tick = resolve_tick(parsed_pos, grid)
             return import_smf_into_part(
@@ -11852,7 +12684,7 @@ class CubaseStudio:
         try:
             with self.mailbox.session() as session:
                 project = active_project(session)
-                rows = checked(session, f"{TRACK_ROWS}:{project.wire}")
+                rows = checked(session, track_rows_wire(project, "tracks"))
                 ref = self._resolve_track_id(project, rows, track)[len(project.id) + 1:]
         except (BridgeError, ValueError):
             return None
@@ -12206,7 +13038,7 @@ class CubaseStudio:
     def _track_names(self) -> list[str]:
         with self.mailbox.session() as session:
             project = active_project(session)
-            rows = checked(session, f"{TRACK_ROWS}:{project.wire}")
+            rows = checked(session, track_rows_wire(project, "tracks"))
         return [n.get("name") for n in rows.get("tree") or [] if isinstance(n.get("name"), str)]
 
     @_pressure.observed
@@ -13181,7 +14013,9 @@ class CubaseStudio:
         proj_name = Path(doc).stem if isinstance(doc, str) else None
 
         # 1) Independently read the project timeline (arrangement content span + locators).
-        arr = self.arrangement_read(limit=500)
+        # The entire project contributes to the timeline. Only the underlying native reads are paged.
+        from sys import maxsize
+        arr = self.arrangement_read(limit=maxsize)
         tr = self.transport_read()
         items = [x for x in (arr.get("items") or []) if isinstance(x, dict)]
         midi_parts = [x for x in items if x.get("kind") == "midi_part"]
@@ -13345,6 +14179,12 @@ class CubaseStudio:
         self._close_cached_browsers()
         settled = None if quit_cubase else self._settle_own_receipts("closing a project")
         out = self._project_close(unsaved=unsaved, quit_cubase=quit_cubase, target_root=target_root, checkpoint=checkpoint)
+        if isinstance(out, dict) and out.get("status") == "applied":
+            self._forget_project()
+            if quit_cubase and out.get("cubase_exited"):
+                _reset_all_host_state()
+            elif out.get("closed_root"):
+                _forget_project_root(out.get("closed_root"))
         if settled and isinstance(out, dict):
             out = {**out, "receipts_settled": settled["fact"]}
         return out
@@ -13730,7 +14570,7 @@ class CubaseStudio:
     def _bus_channel_for_track(session: MailboxSession, project: Project, ref: str, channels: list[dict]) -> str | None:
         """Mixer id of the Group/FX channel behind a Group/FX channel track (by its unique name), else None."""
         try:
-            rows = checked(session, f"{TRACK_ROWS}:{project.wire}")
+            rows = checked(session, track_rows_wire(project, "tracks"))
         except BridgeError:
             return None
         nodes = [n for n in rows.get("tree") or [] if n.get("event_ref") == ref and isinstance(n.get("name"), str)]
@@ -13761,24 +14601,51 @@ class CubaseStudio:
         # 1) Exact mixer channel ID
         if any(ch["id"] == target for ch in channels):
             return target
-        remapped = _CHANNEL_ID_REMAP.get(target)
-        if remapped and any(ch["id"] == remapped for ch in channels):
-            return remapped  # blind r28: re-issued by one of our activation cycles
+        remapped = _proven_remap(target)
+        if remapped and remapped.startswith(f"{project.id}.") and any(ch["id"] == remapped for ch in channels):
+            return remapped  # blind r28: re-issued, proven earlier by the native track join
         if _MIXER_CHANNEL_ID.fullmatch(target):
-            # Blind r34: an ID this server handed out earlier names its channel; when exactly one channel of that name
-            # exists in the active project, that is the channel meant (Cubase re-issued the IDs).
-            pid, thread, root, token = target.split(".")
-            known = _CHANNEL_NAMES.get((pid, thread, token))
-            if known and (pid, thread) == (str(project.pid), str(project.thread)):
-                hits = [ch for ch in channels if ch.get("name") == known[1]]
-                if len(hits) == 1:
-                    _CHANNEL_RESOLUTIONS.append({
-                        "requested": target, "used": hits[0]["id"], "name": known[1],
-                        "reason": ("Cubase re-issued the mixer channel IDs; the requested ID was channel "
-                                   f"{known[1]!r}" + ("" if root == known[0] else f" of project {known[0]}")
-                                   + ", the only channel of that name in the active project.")})
-                    return hits[0]["id"]
+            # Blind r34: an ID this server handed out earlier names its channel. Review 2026-12-17 (P0, cross-project
+            # round): an explicit old ID is translated only with evidence that Cubase RE-ISSUED it - this server saw
+            # the project being de-activated after the ID was issued, no channel ID of that age survived, AND the
+            # project track the ID was natively joined to is joined, asked now, to a current channel (one read-only
+            # request, only here where the ID is already gone). The name is no evidence: a track deleted and
+            # re-created as 'Mix', or renamed while a new track became 'Mix', must never receive the old ID's
+            # writes (e.g. plugin_remove emptying the new channel's insert); the renamed original is still followed.
+            # NEVER resolve a channel ID from another project root.
+            successor, why, old_name = _gone_channel_successor(project, target, channels, session)
+            if successor is not None:
+                now_name = next((ch.get("name") for ch in channels if ch["id"] == successor), None)
+                _CHANNEL_RESOLUTIONS.append({
+                    "requested": target, "used": successor, "name": now_name or old_name,
+                    "reason": ("The project was re-activated and Cubase re-issued its mixer channel IDs; the "
+                               "requested ID's project track is the same track, and this is its channel now"
+                               + (f" (it was {old_name!r}, now {now_name!r})."
+                                  if old_name and now_name and now_name != old_name else ".")),
+                    "evidence": why})
+                return successor
             current = ", ".join(f"{ch.get('name')!r} (id={ch['id']})" for ch in channels[:10] if ch.get("name")) or "(none)"
+            same_name = [ch for ch in channels if old_name and ch.get("name") == old_name]
+            if why in _identity.UNPROVEN_AFTER_REACTIVATION:
+                was = f" (it was {old_name!r})" if old_name else ""
+                there = (f" A channel named {old_name!r} exists now (id={same_name[0]['id']}), but it may be a "
+                         "different channel created or renamed meanwhile, so it was not chosen for you."
+                         if same_name else "")
+                raise BridgeError(
+                    f"Nothing was sent to Cubase: mixer channel ID {target!r}{was} is from before the project was "
+                    "re-activated (Cubase re-issues channel IDs then), and which current channel it is could not be "
+                    f"confirmed from its project track ({why}).{there} Choose explicitly: pass the channel name, a "
+                    "current channel ID, or the project track ID (project_overview lists them; track IDs stay "
+                    f"valid). Current channels: {current}."
+                )
+            if same_name and why in (_identity.NOT_REACTIVATED, _identity.IDS_SURVIVED, _identity.ROLE_CHANGED):
+                raise BridgeError(
+                    f"Nothing was sent to Cubase: mixer channel ID {target!r} (it was {old_name!r}) no longer exists, "
+                    "and Cubase did not re-issue channel IDs since it was handed out, so that channel was removed. "
+                    f"A channel named {old_name!r} exists now (id={same_name[0]['id']}), but it is not known to be "
+                    f"the same channel ({why}). To act on the channel that is there now, pass its name "
+                    f"{old_name!r} or that id."
+                )
             raise BridgeError(
                 f"Mixer channel ID {target!r} is no longer valid: Cubase re-issues channel IDs when a project is "
                 f"switched, opened or reactivated. Current channels: {current}. Use one of these, the channel "
@@ -13789,7 +14656,7 @@ class CubaseStudio:
         if target.startswith(prefix):
             suffix = target[len(prefix) :]
             if HEX_HANDLE.fullmatch(suffix):
-                joined = resolve_track_mixer_channel_id(session, project, suffix)
+                joined = _track_channel_join(session, project, suffix)
                 if joined and any(ch["id"] == joined for ch in channels):
                     return joined
                 # Blind r25: the native track->mixer join covers Audio/Instrument tracks only; a Group/FX channel
@@ -13810,7 +14677,7 @@ class CubaseStudio:
         # 3b) A track's former name (deploy 28, blind r36c): same track, renamed by track_rename / by Cubase.
         former = _former_track(project.id, target)
         if former and former[0].startswith(prefix):
-            joined = resolve_track_mixer_channel_id(session, project, former[0][len(prefix):])
+            joined = _track_channel_join(session, project, former[0][len(prefix):])
             by_name = [ch for ch in channels if ch.get("name") == former[1]]
             hit = joined if joined and any(ch["id"] == joined for ch in channels) else (
                 by_name[0]["id"] if len(by_name) == 1 else None)
@@ -13820,7 +14687,7 @@ class CubaseStudio:
                 return hit
         # 4) Helpful diagnosis when the user/LLM passed a non-mixer project track (e.g. MIDI / Folder track).
         try:
-            rows = checked(session, f"{TRACK_ROWS}:{project.wire}")
+            rows = checked(session, track_rows_wire(project, "tracks"))
             for node in rows.get("tree") or []:
                 if not (node.get("formal_track_compatible") is True or node.get("track_like") is True):
                     continue

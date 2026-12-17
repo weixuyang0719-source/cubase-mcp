@@ -115,16 +115,16 @@ static bool witness(BridgeUnknown* partContext, const unsigned char* h, const Pa
 struct Read { Frame frame; PartTime time; bool witnessed = false; const char* error = nullptr; };
 // ONE walk. The caller holds the resolved Part (find) for the whole request.
 // build 54: cached read window under SEH (nativeGuardedWindow): a fault is a clean refusal, never a crash
-static bool readPartUnguarded(const MidiCensusFind& find, const unsigned char* h, Read& out);
-static bool readPart(const MidiCensusFind& find, const unsigned char* h, Read& out){bool r=false;auto body=[&]{r=readPartUnguarded(find,h,out);};if(!nativeGuardedWindow(body,"readPart")){out.error="host_fault_during_cached_read_window_nothing_submitted";return false;}return r;}
-static bool readPartUnguarded(const MidiCensusFind& find, const unsigned char* h, Read& out) {
+static bool readPartUnguarded(const MidiCensusFind& find, const unsigned char* h, Read& out, midi_tick::EditRowIndex* ordinal);
+static bool readPart(const MidiCensusFind& find, const unsigned char* h, Read& out, midi_tick::EditRowIndex* ordinal=nullptr){bool r=false;auto body=[&]{r=readPartUnguarded(find,h,out,ordinal);};if(!nativeGuardedWindow(body,"readPart")){out.error="host_fault_during_cached_read_window_nothing_submitted";return false;}return r;}
+static bool readPartUnguarded(const MidiCensusFind& find, const unsigned char* h, Read& out, midi_tick::EditRowIndex* ordinal) {
   NativeRegionCacheScope regions;
   out = Read{}; using Iterator = BridgeUnknown* (*)(void*);
   if (!find.event || !find.partContext) { out.error = "part_not_resolved"; return false; }
   if (!layoutPins(h) || !nativeTimeRoundtripBinary(nullptr, timeSnapshotCandidateRead, (uintptr_t)h)) { out.error = "unsupported_event_tick_layout_binary"; return false; }
   out.time = partTime(find.partContext, h); if (!out.time.ok) { out.error = out.time.error; return false; }
   Source src; src.h = h; src.hint = 256; ++calls().iterator; src.it = slot<Iterator>(find.event, 28)(find.event); if (!src.it) { out.error = "part_iterator_unavailable"; return false; }
-  bool ok = walk(src, out.frame); src.it->release();
+  bool ok = walk(src, out.frame, ordinal); src.it->release();
   if (!ok) { out.error = src.error ? src.error : out.frame.error; return false; }
   if (!src.profile.revalidate()) { out.error = "MIDI_channel_binary_changed_during_read"; return false; }
   out.frame.part = (uintptr_t)find.event; out.frame.origin = out.time.origin;

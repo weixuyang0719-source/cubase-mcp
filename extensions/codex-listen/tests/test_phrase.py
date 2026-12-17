@@ -286,10 +286,14 @@ class Tests(unittest.TestCase):
                 m=self.fail_closed(h,h.run(.2,.309),["locate","play","stop","restore"])
                 self.assertEqual(m["reason"],reason)
 
-    def test_second_pass_failure_no_retry_or_partial_delivery(self):
+    def test_second_pass_failure_delivers_only_the_completed_pass_without_retry(self):
         h=Host("failed_second")
         r=h.run(None,None,ranges=[dict(start=.2,end=.24),dict(start=.4,end=.44)])
-        m=self.fail_closed(h,r,["locate","play","stop","restore"]*2)
+        m,clips=r
+        self.assertEqual(m["status"],"incomplete")
+        self.assertEqual(h.writes,["locate","play","stop","restore"]*2)
+        self.assertEqual(m["delivered_indexes"],[0])
+        self.assertEqual([x["index"] for x,_ in clips],[0])
         self.assertEqual(m["completed_indexes"],[0])
         self.assertEqual(m["reason"],"overwritten")
 

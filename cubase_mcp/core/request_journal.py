@@ -4,6 +4,7 @@ from contextlib import closing
 from dataclasses import dataclass
 import json
 import os
+from ..system_paths import folder as system_folder
 from pathlib import Path
 import re
 import sqlite3
@@ -144,7 +145,7 @@ def _encode_plan(operation: str, expected: dict | None) -> str | None:
 class RequestJournal:
     def __init__(self, directory: Path | None = None) -> None:
         if directory is None:
-            app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+            app_data = system_folder("LOCALAPPDATA")
             directory = app_data / "Cubase MCP" / "requests"
         self.path = (Path(directory) / "requests.sqlite3").absolute()
 

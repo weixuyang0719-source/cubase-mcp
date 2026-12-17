@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from . import transaction as txn
 from .mailbox import BridgeError, MailboxSession
-from .mixer import MixerChannel, parse_mixer_state
+from .mixer import MixerChannel, parse_mixer_state, controls_wire
 
 if TYPE_CHECKING:
     from .host import Project
@@ -95,11 +95,36 @@ class MixerEditResult(TypedDict):
     changed_channel_set: NotRequired[dict]
 
 
+_VOLUME_NOT_SENT = frozenset({
+    "volume_intent_not_available", "volume_intent_request_changed", "volume_intent_context_changed",
+    "volume_intent_transport_unavailable", "mixer_volume_write_ahead_not_durable",
+    "mixer_volume_expected_raw_or_display_changed",
+})
+
+
+def _volume_not_sent(reply: dict, project: "Project") -> bool:
+    """Only the matching bridge can attest a refusal before the native setter."""
+    reason = reply.get("error")
+    if (not isinstance(reason, str) or reason not in _VOLUME_NOT_SENT
+            or reply.get("ok") is not False or reply.get("mutation_submitted") is True
+            or reply.get("pid") != project.pid or reply.get("thread") != project.thread
+            or txn.outcome_unknown(reply) or reply.get("result_unknown")
+            or reply.get("executed") is True):
+        return False
+    if reason in ("volume_intent_context_changed", "volume_intent_transport_unavailable"):
+        from . import cooperation
+        turn = cooperation.current()
+        if turn is not None:
+            turn.takeover = turn.takeover or reason
+            turn.refresh = True
+    return True
+
+
 _PREWRITE_ERRORS = {
     "mixer_field_stopped_transport_required", "mixer_field_session_changed", "mixer_field_active_project_changed",
     "mixer_field_project_or_channel_unavailable", "mixer_field_parameter_unavailable", "mixer_volume_session_changed",
     "mixer_volume_active_project_changed", "mixer_volume_project_or_channel_unavailable", "mixer_volume_parameter_unavailable",
-    "mixer_volume_expected_raw_or_display_changed", "mixer_volume_write_ahead_not_durable", "journal_unavailable",
+    "journal_unavailable",
 }
 
 
@@ -114,7 +139,7 @@ def _frame(session: MailboxSession, project: "Project", raw: dict | None = None)
     """The complete mixer frame; `raw` reuses an inspect_mixer_channel_state reply the caller just read (performance:
     every native read blocks Cubase's UI thread, so the same frame is not read twice in a row)."""
     if raw is None:
-        raw = session.call("inspect_mixer_channel_state")
+        raw = session.call(controls_wire(project))
     state = parse_mixer_state(raw, project)
     if not state["complete"]:
         raise BridgeError("Cubase did not return the complete mixer channel list.")
@@ -327,6 +352,8 @@ def _outside(result: MixerEditResult, before: _Frame, after: _Frame, edited: set
 
 def _sent_refused(reply: dict, project: "Project") -> str | None:
     reason = str(reply.get("error", ""))
+    if reason in _VOLUME_NOT_SENT:
+        return reason if _volume_not_sent(reply, project) else None
     owner_matches = reply.get("pid") == project.pid and reply.get("thread") == project.thread
     if (owner_matches and reply.get("ok") is False and reply.get("mutation_submitted") is not True
             and (reply.get("mutation_submitted") is False or reason.endswith("_no_setter") or reason in _PREWRITE_ERRORS)):
@@ -377,7 +404,7 @@ def _edit_mixer_batched(session: MailboxSession, project: "Project", edits: list
                 break
     raw_after = None
     if queued and isinstance(queued[0][2], txn.LazyReply):
-        raw_after = session.call("inspect_mixer_channel_state")  # queued behind the writes: same exchange
+        raw_after = session.call(controls_wire(project))  # queued behind the writes: same exchange
         for index, edit, reply, value in queued:
             try:
                 if reply.get("deferred_not_run") is True:
@@ -455,8 +482,9 @@ def edit_mixer(session: MailboxSession, project: "Project", edits: list[MixerEdi
             request_id = reply["id"]
             reason = str(reply.get("error", ""))
             owner_matches = reply.get("pid") == project.pid and reply.get("thread") == project.thread
-            if (owner_matches and reply.get("ok") is False and reply.get("mutation_submitted") is not True
-                    and (reply.get("mutation_submitted") is False or reason.endswith("_no_setter") or reason in _PREWRITE_ERRORS)):
+            if _sent_refused(reply, project) is not None:
+                if reason in _VOLUME_NOT_SENT:
+                    result["automatic_retry_allowed"] = False
                 raise BridgeError(f"Cubase refused the mixer change before setting the control: {reason}.")
             awaiting_readback = True
             after = _frame(session, project)

@@ -184,6 +184,8 @@ def read_bridge_status(session: MailboxSession, status: dict | None = None) -> d
 # Shared across tool calls. Scoped operations still carry expected_pid/expected_root. A fresh observation
 # (including cubase_status and project_overview) must also replace the remembered mailbox identity.
 _PROJECT_CACHE: dict[str, tuple[Project, object]] = {}
+_PROJECT_OBSERVERS: list[Callable[[bool, Project | None, Project | None], None]] = []
+_LAST_OBSERVED_PROJECT: Project | None = None
 CACHED_PROJECT_USED: ContextVar[bool] = ContextVar("cubase_cached_project_used", default=False)
 STALE_PROJECT_CODES = (
     "expected_active_root_mismatch", "expected_active_project_root_mismatch", "expected_pid_mismatch",
@@ -191,6 +193,12 @@ STALE_PROJECT_CODES = (
     "host_expected_pid_mismatch", "read_batch_pid_mismatch", "menu_owner_expected_pid_mismatch",
     "expected_audio_duplicate_project_changed", "exact_current_project_root_required",
 )
+
+
+def register_project_observer(callback: Callable[[bool, Project | None, Project | None], None]) -> None:
+    """Register a process-wide cache invalidation hook for project switch / host reconnect."""
+    if callback not in _PROJECT_OBSERVERS:
+        _PROJECT_OBSERVERS.append(callback)
 
 
 def forget_active_project() -> None:
@@ -203,8 +211,10 @@ def _cache_key(session: MailboxSession) -> str | None:
 
 
 def _observe_project(session: MailboxSession, project: Project | None) -> None:
+    global _LAST_OBSERVED_PROJECT
     key = _cache_key(session)
     previous = _PROJECT_CACHE.get(key) if key else None
+    prior_project = previous[0] if previous else _LAST_OBSERVED_PROJECT
     scope = batch_scope.current()
     if scope and (project is None or (scope.project and scope.project != project)
                   or (previous and previous[0] != project)):
@@ -222,6 +232,15 @@ def _observe_project(session: MailboxSession, project: Project | None) -> None:
             _PROJECT_CACHE.pop(key, None)
         else:
             _PROJECT_CACHE[key] = (project, session.identity)
+    if project is not None and prior_project is not None and prior_project.id != project.id:
+        host_changed = (prior_project.pid, prior_project.thread) != (project.pid, project.thread)
+        for observer in list(_PROJECT_OBSERVERS):
+            try:
+                observer(host_changed, prior_project, project)
+            except Exception:  # noqa: BLE001 - cache cleanup must never abort a live observation
+                pass
+    if project is not None:
+        _LAST_OBSERVED_PROJECT = project
 
 
 def stale_project_error(text: str) -> bool:
@@ -238,9 +257,18 @@ def _bound_project(session: MailboxSession, project: Project) -> Project:
         raise BridgeError("The attached project is no longer active. Reattach the intended project before continuing.")
     scope = batch_scope.current()
     if scope and scope.resume_project_id and scope.resume_project_id != project.id:
+        from . import cooperation
+        if turn := cooperation.current():
+            turn.changed_project()
         scope.reset()
         forget_active_project()
         raise BridgeError("The active project changed during handoff. Resume in the intended project.")
+    if scope is not None and not scope.per_call:
+        from . import cooperation
+        turn = cooperation.current()
+        if turn is not None and turn.probe_stop:
+            from ..adapters.transport_ops import observe_after_stop
+            observe_after_stop(session, project, turn)
     return project
 
 
@@ -308,10 +336,17 @@ def _bridge_capabilities(status: dict) -> frozenset[str]:
     ops = status.get("diagnostic_operations")
     if not isinstance(ops, list):
         return frozenset()
-    extensions = {"audio_duplicate_batch_v2": "duplicate_audio_event",
+    extensions = {"empty_insert_load_v1": "insert_plugin_suppress_editor_window",
+                  "mixer_serial_groups_v1": "inspect_mixer_scopes",
+                  "track_row_views_v1": TRACK_ROWS,
+                  "audio_duplicate_batch_v2": "duplicate_audio_event",
                   "audio_large_geometry": "inspect_audio_event_geometry",
                   "audio_geometry_page_v1": "inspect_audio_event_geometry",
-                  "audio_import_track_ref": "import_wav_to_track_headless"}
+                  "audio_geometry_detail_v1": "inspect_audio_event_source_files",
+                  "audio_import_track_ref": "import_wav_to_track_headless",
+                  # D151 (core/target_guard.py): Insert writes, the display probe and the lane ensure accept an
+                  # expected root/node/controller guard that the bridge checks where it acquires its target.
+                  "plugin_target_identity_v1": "set_plugin_parameter"}
     caps = {op for op in ops if isinstance(op, str) and op not in extensions}
     # D91 ships both guarded import by ref and dynamic graph capture, but no large duplicate parser.
     for flag, operation in extensions.items():
@@ -403,6 +438,20 @@ def transport_frames(session: MailboxSession, *, with_positions: bool) -> tuple[
                 _bound_project(session, project)
                 _note_capabilities(session, project)
                 locators = frames[3] if len(frames) == 4 and project.id == known.id else None
+                # read_batch's top-level acknowledgement does not carry playing,
+                # position or the per-item cycle state. Preserve the actual native
+                # position before the facade turns it into a display summary.
+                from . import cooperation
+                turn = cooperation.current()
+                if (turn is not None and turn.watch and project.id == known.id
+                        and frame.get("ok") is True and frame.get("read_only") is True
+                        and frame.get("position_unit") == "seconds"):
+                    evidence = {**frame, "project_id":project.id}
+                    if (locators is not None and locators.get("ok") is True
+                            and locators.get("verified") is True and locators.get("submitted") is False
+                            and locators.get("active_root",project.root) == project.root):
+                        evidence["locators_and_punch"] = locators.get("after")
+                    turn.transport_seen(evidence)
                 return project, frame, grid, locators
     # First contact, no read_batch, or a new host. Re-establish capabilities before using its transport.
     with batch_scope.fresh_reads():
@@ -559,9 +608,22 @@ def choose_part(session: MailboxSession, parts: list[Part], part_id: str | None)
     )
 
 
+def track_rows_wire(project: Project, view: str, offset: int = 0, limit: int = 32) -> str:
+    """Keep full reads for older bridges, filtered pages and arbitrary size coordinates."""
+    wire = f"{TRACK_ROWS}:{project.wire}"
+    if "track_row_views_v1" not in (getattr(project, "capabilities", None) or ()):
+        return wire
+    if view in ("tracks", "midi"):
+        return f"{wire}:view={view}"
+    if (view == "page" and type(offset) is int and 0 <= offset < 2**64
+            and type(limit) is int and 0 < limit < 2**64):
+        return f"{wire}:view=page:offset={offset}:limit={limit}"
+    return wire
+
+
 def current_midi_parts(session: MailboxSession) -> tuple[Project, list[Part]]:
     project = active_project(session)
-    rows = checked(session, f"{TRACK_ROWS}:{project.wire}")
+    rows = checked(session, track_rows_wire(project, "midi"))
     return project, midi_parts(rows, project)
 
 
@@ -576,13 +638,14 @@ def timed_midi_target(session: MailboxSession, part_id: str | None, needs_grid: 
     elif required_build is not None and not project.capabilities and project.build_id not in (
             required_build, UNDO_BUILD, PROJECT_PATH_BUILD):
         raise BridgeError("The loaded Cubase bridge does not support this MIDI operation.")
-    rows, grid = project_track_grid(session, project, needs_grid)
+    rows, grid = project_track_grid(session, project, needs_grid, view="midi")
     parts = midi_parts(rows, project)
     return (resolve(session, project, parts) if resolve else choose_part(session, parts, part_id)), grid
 
 
-def project_track_grid(session: MailboxSession, project: Project, needs_grid: bool) -> tuple[dict, ScoreGrid | None]:
-    track_command = f"{TRACK_ROWS}:{project.wire}"
+def project_track_grid(session: MailboxSession, project: Project, needs_grid: bool, *,
+                       view: str = "all") -> tuple[dict, ScoreGrid | None]:
+    track_command = track_rows_wire(project, view)
     if needs_grid:
         rows, native_grid = project_reads(session, project, track_command, "inspect_time_grid")
         return rows, ScoreGrid.from_native(native_grid)

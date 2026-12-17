@@ -54,6 +54,8 @@ class PendingDrop:
     drop_id: int = 0
     file_sha256: str = ""
     submission_unconfirmed: bool = False
+    # Per-call only. Recovery carries no parameter values and never replays a drop.
+    control_witness: tuple | None = field(default=None, repr=False)
 
 
 def _open_wire(p: Project, native: str, t_ref: str, cid: str) -> str:
@@ -78,6 +80,8 @@ def _pause_dialog(out: dict, pend: PendingDrop, dialogs: list[dict]) -> dict:
     """A window classification cannot tell who opened it. Keep the editor and receipt for finish_load."""
     titles = [str(w["title"])[:300] for w in dialogs if isinstance(w, dict) and w.get("title")]
     out.update(status="needs_user", ok=False, busy=True, reason="modal_dialog_open",
+               editor_receipt=str(pend.editor_receipt), state_receipt=pend.receipt or None,
+               receipt_pending=bool(pend.receipt), automatic_retry_allowed=False,
                written=pend.queued, dialog=titles or ["(a dialog)"],
                needs_user=("Cubase is busy with a dialog. Leave it to the user. Once it is gone, call "
                            "instrument_preset_load(action='finish_load', track=...) to finish this request."))
@@ -114,13 +118,44 @@ def _still_pending(out: dict, why: str) -> None:
                needs_user="The drop is still pending. Use finish_load on this track later. Do not repeat the drop.")
 
 
+def _kontakt_returned(gesture, pend, observation):
+    """True for acceptance by Kontakt, not proof of an exact preset or its sound."""
+    from ..kontakt_loader import is_kontakt_class
+    return bool(is_kontakt_class(pend.cid) and pend.queued and not pend.submission_unconfirmed
+                and pend.receipt and pend.drop_id and pend.file_sha256
+                and Path(pend.file).suffix.lower() in (".nki", ".nksn", ".nkm")
+                and observation.get("ok") is True and not observation.get("error")
+                and observation.get("state_unstable") is True and observation.get("state_read") is True
+                and observation.get("state_changed_from_original") is True
+                and not observation.get("drop_in_progress") and not observation.get("plugin_dialog_up")
+                and str(observation.get("receipt_id")) == str(pend.receipt)
+                and str(gesture.get("request")) == str(pend.drop_id)
+                and str(gesture.get("receipt")) == str(pend.receipt)
+                and gesture.get("state") == "returned" and not gesture.get("drop_in_progress")
+                and gesture.get("source_file_checked") is True and gesture.get("source_file_intact") is True
+                and gesture.get("Drop_called") is True and gesture.get("Drop_result") == 0
+                and gesture.get("Drop_effect") == 1
+                and not any(w.get("likely_modal") for w in (gesture.get("plugin_windows") or [])
+                            if isinstance(w, dict)))
+
+
+def _delivered_only(out):
+    """Never restore a previous instrument or replay a successfully accepted file."""
+    out.update(status="finished", written=None, state_changed=None, plugin_accepted_file=True,
+               preset_identity_confirmed=False, automatic_retry_allowed=False,
+               verification_basis="Kontakt accepted the file. Its variable state prevents a byte comparison.")
+
+
 def _observe_drop(session: MailboxSession, project: Project, pend: PendingDrop, out: dict,
                   *, timeout_s: float, checkpoint=None, finishing=False) -> dict | None:
     """Poll only the submitted gesture. None always leaves the editor and state receipt pending."""
     deadline = time.monotonic() + timeout_s
+    from ..kontakt_loader import is_kontakt_class
+    kontakt = is_kontakt_class(pend.cid) and Path(pend.file).suffix.lower() in (".nki",".nkm",".nksn")
     progress_start = returned = progress_handle = None
     previous_size = None
     accept_unchanged = False
+    controls_checked = False
     delay = 0 if finishing else _POLL
     while time.monotonic() < deadline:
         if delay:
@@ -169,6 +204,12 @@ def _observe_drop(session: MailboxSession, project: Project, pend: PendingDrop, 
                 if progress_start is None:
                     progress_start, progress_handle = now, handle
                 out["progress_wait_seconds"] = round(now-progress_start, 3)
+                if kontakt:
+                    # Large sample libraries can spend many seconds on a single,
+                    # owned Progress window. No dialog action and no second drop.
+                    if now-progress_start >= _PROGRESS_GRACE:
+                        delay = max(_POLL, 1.0)
+                    continue
                 if now-progress_start < _PROGRESS_GRACE and now < deadline:
                     continue
             _pause_dialog(out, pend, dialogs)
@@ -225,14 +266,34 @@ def _observe_drop(session: MailboxSession, project: Project, pend: PendingDrop, 
                 size = sizes[1] if sizes[1] > 0 and _changed(o) else None
                 if size is None or previous_size != size:
                     previous_size = size
+                    if (not controls_checked and pend.control_witness and not finishing
+                            and now - returned >= _POLL and _kontakt_returned(g, pend, o)):
+                        controls_checked = True
+                        try:
+                            from ..kontakt_rack import observe_drop_controls
+                            delta_rows = observe_drop_controls(session, project, pend.control_witness)
+                        except ModalDialogUp:
+                            raise
+                        except (OSError, RuntimeError, ValueError):
+                            delta_rows = []
+                        if delta_rows:
+                            out.update(observed_changes=delta_rows, observe_request_id=str(o.get("id")),
+                                       component_bytes=sizes, preset_identity_confirmed=False,
+                                       verification_basis="Kontakt accepted the snapshot. The same instance changed its published displays.")
+                            return o
                     if now - returned < _ASYNC_GRACE:
                         continue
                     unchanged = (finishing and sizes[1] > 0 and sizes[0] == sizes[1]
                                  and o["read_noise"]["length_stable"] and o["capture_read_noise"]["length_stable"]
                                  and not _changed(o))
                     if not unchanged:
-                        _still_pending(out, "state_not_confirmed")
-                        return None
+                        # A completed Kontakt gesture may change compression length on
+                        # every capture. Only retire a positively matched acceptance.
+                        if _kontakt_returned(g, pend, o):
+                            out["plugin_accepted_file"] = True
+                        else:
+                            _still_pending(out, "state_not_confirmed")
+                            return None
             elif o.get("stable") is not True or not isinstance(o.get("state_changed_from_original"), bool):
                 _still_pending(out, "state_not_confirmed")
                 return None
@@ -243,6 +304,12 @@ def _observe_drop(session: MailboxSession, project: Project, pend: PendingDrop, 
         if (sizes := (o.get("change_from_original") or {}).get("component_bytes")):
             out["component_bytes"] = sizes
         return o
+    if kontakt and progress_start is not None and not out.get("progress_cleared"):
+        out.update(status="pending", ok=False, busy=True, reason="drop_in_progress",
+                   drop_phase="loading_progress", written=pend.queued, receipt_pending=True,
+                   automatic_retry_allowed=False, dialog_kind="loading_progress",
+                   next_action="Wait for Kontakt, then call instrument_preset_load(action='finish_load') on this track.")
+        return None
     _still_pending(out, "observation_timeout")
     return None
 
@@ -265,7 +332,30 @@ def _changed(obs: dict) -> bool:
         1, int(noise.get("differing_bytes") or 0), int(current.get("differing_bytes") or 0))
 
 
-def _close_and_settle(session: MailboxSession, p: Project, pend: PendingDrop, out: dict) -> None:
+def _close_and_settle(session: MailboxSession, p: Project, pend: PendingDrop, out: dict) -> bool:
+    """Close only the editor owned by this call. Keep handles on every failed cleanup."""
+    try:
+        _close_owned(session, p, pend, out)
+    except ModalDialogUp as exc:
+        _pause_dialog(out, pend, exc.dialogs)
+    except (OSError, RuntimeError, ValueError) as exc:
+        out.update(error=str(exc), cleanup_request_id=str(getattr(exc, "request_id", "") or ""))
+        if getattr(exc, "outcome", None) == "unknown":
+            out["cleanup_result_unknown"] = True
+    else:
+        if pend.editor_closed and (not pend.receipt or out.get("receipt_released") is True):
+            return True
+    if out.get("reason") != "modal_dialog_open":
+        _still_pending(out, "cleanup_incomplete")
+    out.update(written=pend.queued, editor_closed=pend.editor_closed, cleanup_pending=True,
+               editor_receipt=str(pend.editor_receipt), state_receipt=pend.receipt or None,
+               receipt_pending=bool(pend.receipt), automatic_retry_allowed=False)
+    if not pend.queued:
+        out.update(outcome="not_submitted", needs_user="No file was queued. Use finish_load only for cleanup.")
+    return False
+
+
+def _close_owned(session: MailboxSession, p: Project, pend: PendingDrop, out: dict) -> None:
     if not pend.editor_closed:
         closed = session.call(_close_wire(p, pend.native_track, pend.track_ref, pend.cid, pend.editor_receipt), writes=True)
         after = closed.get("after") or {}
@@ -279,7 +369,9 @@ def _close_and_settle(session: MailboxSession, p: Project, pend: PendingDrop, ou
     if pend.receipt:
         # keep=1 keeps the current (dropped) state and calls no state setter; an untouched receipt reports released_untouched.
         settled = session.call(_state_wire("settle", p, pend.track_ref, receipt=pend.receipt, keep=1), writes=True)
-        out["receipt_released"] = settled.get("ok") is True and settled.get("receipt_pending") is False
+        out["receipt_released"] = (settled.get("ok") is True and settled.get("receipt_pending") is False
+                                   and settled.get("settled_receipt_id", pend.receipt) == pend.receipt
+                                   and settled.get("receipt_settled", True) is True)
         out["settle_request_id"] = str(settled.get("id"))
         if settled.get("released_untouched") is not None:
             out["released_untouched"] = settled.get("released_untouched")
@@ -299,6 +391,7 @@ def drop_plugin_file(
     timeout_s: float = 120.0,
     checkpoint: Callable[[], None] | None = None,
     on_queued: Callable[[PendingDrop], None] | None = None,
+    exact_target: Callable[[dict, MailboxSession], dict] | None = None,
 ) -> tuple[dict, PendingDrop | None]:
     """Drop `path` on the plug-in editor of the track's instrument. Returns (result, pending-if-needs_user)."""
     path = Path(path)
@@ -313,15 +406,29 @@ def drop_plugin_file(
     pend = PendingDrop(project.id, track_ref, native_track, cid, int(editor_receipt or 0), str(window or ""),
                        0, str(path), queued=False)
     if opened.get("ok") is not True or not editor_receipt or not window:
-        out["error"] = f"Nothing was changed: the plug-in editor did not open ({opened.get('error') or 'no window'})."
+        out["error"] = f"No file dropped. The editor did not open ({opened.get('error') or 'no window'})."
+        if editor_receipt and not _close_and_settle(session, project, pend, out):
+            return out, pend
         return out, None
     try:
         if not points:
-            _close_and_settle(session, project, pend, out)
             out.update(status="not_loaded", written=False,
-                       error="Nothing was changed: the plug-in's editor offers no place that accepts a dropped file.")
+                       error="The editor offers no point that accepts a dropped file.")
+            if not _close_and_settle(session, project, pend, out):
+                return out, pend
             return out, None
         time.sleep(1.5)  # live f4nexus: some plug-ins write editor state into their own state when the editor opens
+        x, y = points[0]
+        if exact_target:
+            target = exact_target(opened, session)
+            out["target"] = target
+            if not target.get("point"):
+                if not _close_and_settle(session, project, pend, out):
+                    return out, pend
+                out.update(status="ui_required", written=False, outcome="not_submitted",
+                           why_ui_only=target.get("reason") or "No matching instrument header.")
+                return out, None
+            x, y = target["point"]
         run = (Path(archive_root) / f"drop-{uuid.uuid4().hex[:12]}").resolve()
         run.mkdir(parents=True, exist_ok=True)
         cap = session.call(_state_wire("capture", project, track_ref, archive_hex=_hex(run)), writes=True)
@@ -330,10 +437,9 @@ def drop_plugin_file(
         out["state_receipt"] = pend.receipt or None
         if not receipt:
             out["state_capture"] = cap.get("error") or "not_captured"
-        x, y = points[0]
         wire = (f"drop_file_on_plugin_editor:{project.wire}:track_ref={track_ref}:receipt={pend.receipt}:window={window}"
                 f":x={x}:y={y}:extension={ext}:path_hex={_hex(path)}:file_sha256={sha}"
-                + (":state=none" if not receipt else "") + ":scan=candidates")
+                + (":state=none" if not receipt else "") + ("" if exact_target else ":scan=candidates"))
         try:
             dropped = session.call(wire, writes=True)
         except BridgeError as exc:
@@ -352,8 +458,9 @@ def drop_plugin_file(
             return out, pend
         out["drop_request_id"] = str(dropped.get("id"))
         if dropped.get("ok") is not True or dropped.get("queued") is not True:
-            out["error"] = f"Nothing was changed: Cubase refused the drop ({dropped.get('error') or 'not queued'})."
-            _close_and_settle(session, project, pend, out)
+            out.update(error=f"Cubase refused the drop ({dropped.get('error') or 'not queued'}).", written=False)
+            if not _close_and_settle(session, project, pend, out):
+                return out, pend
             return out, None
         pend.queued = True
         pend.drop_id = int(dropped["id"]) if str(dropped.get("id", "")).isdigit() else 0
@@ -365,14 +472,14 @@ def drop_plugin_file(
             return out, pend
         g = obs.get("gesture") or {}
         out["gesture"] = {k: g.get(k) for k in ("state", "Drop_called", "Drop_result", "Drop_effect", "DragEnter_effect") if k in g}
-        changed = bool(g["Drop_called"] and (_changed(obs) if receipt else g.get("Drop_effect")))
+        changed = bool(g["Drop_called"] and ((_changed(obs) or out.get("observed_changes")) if receipt else g.get("Drop_effect")))
         out["state_changed"] = changed
         pend.changed = changed
-        _close_and_settle(session, project, pend, out)
-        if out.get("error"):
-            _still_pending(out, "cleanup_incomplete")
+        if not _close_and_settle(session, project, pend, out):
             return out, pend
-        if changed:
+        if out.get("plugin_accepted_file"):
+            _delivered_only(out)
+        elif changed:
             out.update(status="loaded", written=True)
         else:
             out.update(status="not_loaded", written=False,
@@ -383,18 +490,25 @@ def drop_plugin_file(
         return _pause_dialog(out, pend, exc.dialogs), pend
     except BaseException as exc:
         # A cancelled wait or interrupted observation is not permission to close a busy editor.
-        if pend.queued or pend.submission_unconfirmed or getattr(exc, "outcome", None) == "unknown":
+        if pend.queued or pend.submission_unconfirmed:
             raise
-        try:
-            _close_and_settle(session, project, pend, out)
-        except Exception:  # noqa: BLE001 - the original error is the one to report
-            pass
+        if getattr(exc, "outcome", None) == "unknown":
+            out.update(status="incomplete", error=str(exc), written=None, result_unknown=True,
+                       automatic_retry_allowed=False, editor_receipt=str(pend.editor_receipt),
+                       state_receipt=pend.receipt or None, cleanup_pending=True,
+                       request_id=str(getattr(exc, "request_id", "") or ""))
+            return out, pend
+        if not _close_and_settle(session, project, pend, out) and isinstance(exc, Exception):
+            out["operation_error"] = str(exc)
+            return out, pend
         raise
 
 
 def finish_drop(session: MailboxSession, project: Project, pend: PendingDrop, *, checkpoint=None) -> dict:
     """Explicitly finish the pending load or cleanup. Never replay the drop itself."""
-    out: dict = {"route": "plugin_file_drop", "status": "failed", "file": pend.file}
+    out: dict = {"route": "plugin_file_drop", "status": "failed", "file": pend.file,
+                 "drop_request_id": str(pend.drop_id) if pend.drop_id else None,
+                 "state_receipt": str(pend.receipt) if pend.receipt else None}
     if pend.submission_unconfirmed:
         raise ValueError("Verify the archived drop reply before finish_load. Do not resubmit this load.")
     if project.id != pend.project_id:
@@ -406,7 +520,8 @@ def finish_drop(session: MailboxSession, project: Project, pend: PendingDrop, *,
                 return out
             pend.changed = bool(o["gesture"]["Drop_called"] and _changed(o)) if pend.receipt else None
         out["state_changed"] = pend.changed
-        _close_and_settle(session, project, pend, out)
+        if not _close_and_settle(session, project, pend, out):
+            return out
     except ModalDialogUp as exc:
         return _pause_dialog(out, pend, exc.dialogs)
     if out.get("error"):
@@ -415,6 +530,9 @@ def finish_drop(session: MailboxSession, project: Project, pend: PendingDrop, *,
     else:
         if not pend.queued:
             out.update(status="not_loaded", written=False, error="The drop was never queued. Cleanup is complete.")
+            return out
+        if out.get("plugin_accepted_file"):
+            _delivered_only(out)
             return out
         out["status"] = "loaded" if out.get("state_changed") else "finished"
         out["written"] = bool(out.get("state_changed"))

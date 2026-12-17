@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import os
+from ..system_paths import folder as system_folder
 from pathlib import Path
 import re
 import shutil
@@ -51,7 +52,7 @@ def default_projects_directory() -> Path:
     env = os.environ.get("CUBASE_PROJECTS_DIR", "").strip()
     if env:
         return Path(env)
-    return Path.home() / "Documents" / "Cubase Projects"
+    return system_folder("Documents") / "Cubase Projects"
 
 
 def _template_search_dirs(extra_dirs: Sequence[Path] = ()) -> list[tuple[str, Path]]:
@@ -61,7 +62,7 @@ def _template_search_dirs(extra_dirs: Sequence[Path] = ()) -> list[tuple[str, Pa
 
     # No .cpr files are distributed. The tester can save an ordinary blank
     # project as empty.cpr in this per-user templates folder.
-    local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    local = system_folder("LOCALAPPDATA")
     templates = local / "Cubase MCP" / "templates"
     if templates.is_dir():
         dirs.append(("Local", templates))
