@@ -32,7 +32,7 @@ def guide(plugin=None):
                 ],
             ),
             envelope_units="Serum 2.0.20 plain 0..1. '14%' keeps the old plain 0.14, about -34.2 dB on ENV 1, 2% on ENV 2–4. Use options=env_levels for units. Use reload_check with display_query='Sustain' for a fresh controller reading.",
-            start="Start with a saved Init preset or a selected instrument. Prepend the wave edit to pluck.edits to select your own table.",
+            start="For a fresh Serum 2 instance use workflow.init. Prepend the wave edit to pluck.edits to choose a table.",
             inspect=dict(
                 action="inspect",
                 track=tracks,
@@ -276,18 +276,34 @@ def guide(plugin=None):
         "bind", source="Macro 1", action="upsert", targets={"WT A.pos": 0.20, "Filter 1.Cutoff": 0.17}
     )
     examples[PP]["bind_macro"] = _op("bind", source="Macro 1", targets={"fx:1.mix": 0.18, "fx:2.mix": 0.08})
-    folded = str(plugin or "").casefold().replace(" ", "")
+    from .synth_init import family
+
+    selected = family(plugin) if plugin else None
     matched = {
         name: examples[key]
         for key, name in FAMILIES.items()
-        if not folded or folded in (key.casefold(), name.casefold().replace(" ", ""))
+        if not selected or key == selected
     }
-    if not matched:
-        raise ValueError("Specify plugin as class ID or one of " + ", ".join(FAMILIES.values()))
+    cid = selected or SERUM
+    fresh = dict(plugin=FAMILIES[cid], source="init")
+    change = {
+        SERUM: dict(edits=[serum[2]]),
+        PP: dict(edits=examples[PP]["setup_from_empty"][:3]),
+        SPIRE: dict(parameters=examples[SPIRE]["controls"]["parameters"]),
+        VITAL: dict(edits=[examples[VITAL]["edits"][1]]),
+        NEXUS: dict(edits=[_op("arp", layer=1, enabled=True, rate="1/32", gate=54)]),
+    }[cid]
     answer = dict(
         status="ok",
         examples=matched,
         workflow=dict(
+            init=dict(
+                scope="Installed VST3 startup state. It can be customized. Omit source and track with plugin for a fresh instance. Reuse output as source to keep changes. Empty Phase Plant needs a generator and output.",
+                save=dict(action="init", plugin=FAMILIES[cid]),
+                inspect=dict(action="inspect", **fresh),
+                edit=dict(action="edit", **fresh, **change),
+                audition=dict(action="audition", **fresh, **change),
+            ),
             target="track = ID, name, list, or @selected. For multiple outputs put {i} in the filename.",
             edit="Use edit with source and output to write only a new file. Use apply with track to edit Cubase.",
             state="detail=brief shows a compact view. fields=[] omits state, fields=['modules.Env0','fx'] picks exact keys. trace follows modulation. Optional revision checks the source, target_revision the live patch and plugin_id the instance.",

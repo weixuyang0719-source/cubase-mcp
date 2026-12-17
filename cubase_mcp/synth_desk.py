@@ -341,12 +341,19 @@ def _capture(d, which, template):
     return data, evidence
 
 
-def _template(cid, cp):
+def _template_capture(cid, cp):
+    """Read a new instance's startup state and its SDK identity in the same worker."""
+    if cp:
+        cp()
     with transient() as d:
         proc = _start(d, cid, "init")
         _finished(d, proc, cp)
         empty = wrap(b"VST3" + struct.pack("<I", 1) + cid.encode("ascii"), {})
-        return _capture(d, "final", empty)[0]
+        return _capture(d, "final", empty)
+
+
+def _template(cid, cp):
+    return _template_capture(cid, cp)[0]
 
 
 def revision(raw):

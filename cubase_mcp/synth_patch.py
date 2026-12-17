@@ -10,6 +10,7 @@ from uuid import uuid4
 from .synth_codec import ZstdError
 
 from . import (
+    synth_init,
     synth_catalog,
     synth_desk,
     synth_owner,
@@ -446,6 +447,8 @@ def _handoff(j, r, t, cid, why):
         nxt.update(track=t, plugin_id=r["instance"]["plugin_id"])
     if j.get("editor_session"):
         nxt.update(editor_session=j["editor_session"], editor_take=j.get("editor_take", "final"))
+    elif r.get("source_kind") == "plugin_init":
+        nxt.update(plugin=FAMILIES[cid], source="init")
     elif j.get("source"):
         nxt["source"] = j["source"]
     if cid == NEXUS:
@@ -511,6 +514,8 @@ def _rack_input(j, r, t, act):
         r["rack_bank"] = j["rack_bank"]
     if file_target or (t and (not named or act in ("inspect", "capabilities"))):
         return j, None
+    if synth_init.requested(j, t, act):
+        return dict(j, source="init"), None
     variants = j.get("variants")
     if act == "audition" and not j.get("rack_from") and isinstance(variants, list) and variants:
         head = variants[0]
@@ -518,7 +523,11 @@ def _rack_input(j, r, t, act):
             return dict(j, source=head), None
         if isinstance(head, dict):
             if head.get("source"):
+                if synth_init.token(head["source"]):
+                    return dict(j, source="init", plugin=head.get("plugin") or j.get("plugin")), None
                 return dict(j, source=head["source"]), None
+            if head.get("plugin") and not (head.get("editor_session") or head.get("rack_from")):
+                return dict(j, source="init", plugin=head["plugin"]), None
             if head.get("editor_session"):
                 return dict(j, **{k: head[k] for k in ("editor_session", "editor_take") if k in head}), None
             if head.get("rack_from"):
@@ -601,6 +610,13 @@ def command(studio, j, r, t, cp):
     if act == "editor_result":
         return synth_desk.result(j, r, cp)
     j, named_sound = _rack_input(j, r, t, act)
+    init = synth_init.token(j.get("source"))
+    if init:
+        initial_class = synth_init.family(j.get("plugin"))
+        if j.get("parameters") and not j.get("edits") and (act == "edit" or "action" not in j):
+            act = "params"
+        if act in ("export", "edit") and not j.get("output"):
+            j = dict(j, output=synth_init.output())
     if act == "plan" and not (j.get("source") or j.get("editor_session") or t):
         if str(j.get("plugin","")).casefold() in ("nexus","nexus 5","nexus5") and j.get("edits") and not any(k in j for k in ("before","goal","graph","fx")):
             return nexus_edit.plan(j["edits"])
@@ -692,10 +708,9 @@ def command(studio, j, r, t, cp):
     ):
         raise ValueError("Unknown synth_patch action")
     if act == "capabilities" and not t and not j.get("source"):
-        key = str(j.get("plugin") or "").casefold().replace(" ", "")
+        key = synth_init.family(j["plugin"]) if j.get("plugin") else None
         plugins = {
-            FAMILIES[k]: dict(class_id=k, **v) for k, v in CAPS.items()
-            if not key or key in (k.casefold(), FAMILIES[k].casefold().replace(" ", ""))
+            FAMILIES[k]: dict(class_id=k, **v) for k, v in CAPS.items() if not key or key == k
         }
         if not plugins:
             raise ValueError("Specify plugin as class ID or one of " + ", ".join(FAMILIES.values()))
@@ -706,6 +721,7 @@ def command(studio, j, r, t, cp):
             plugins=plugins,
             scope="Supported operations only. No installed plug-in or helper was probed.",
             requirements={
+                "init": "An isolated installed VST3 startup state. Use plugin with source='init' or omit source and track. action=init saves it.",
                 "editor_reload_audition_file_params": "PatchDesk.exe and the matching installed VST3",
                 "nexus_graph": "NexusGraph.exe and NEXUS 5",
                 "wire_processing": "Wire.exe and the participating VST3 modules",
@@ -720,7 +736,7 @@ def command(studio, j, r, t, cp):
         raise ValueError("Specify track or @selected")
     if act == "restore" and (not j.get("source") or j.get("edits")):
         raise ValueError("Restore takes a saved source only")
-    if act != "params" and j.get("parameters"):
+    if act not in ("params", "audition") and j.get("parameters"):
         raise ValueError("Use params for a VST3 parameter batch")
     if act not in ("apply", "edit", "editor", "plan", "audition") and j.get("edits"):
         raise ValueError("Choose edit or apply for patch edits")
@@ -919,13 +935,15 @@ def command(studio, j, r, t, cp):
                 synth_desk.verify_target(editor_origin, r["before"])
         if act == "snapshot":
             return dict(status="saved")
-    source = Path(j.get("source") or r.get("before", {}).get("path") or "").resolve()
+    if init:
+        memory = synth_init.capture(initial_class, cp, r)
+    source = None if init else Path(j.get("source") or r.get("before", {}).get("path") or "").resolve()
     if memory is None and not source.is_file():
         if j.get("source"):
             raise ValueError(
                 f"Preset file not found at source={str(j['source'])!r}. Use a file path in source or an exact library entry name in rack_from."
             )
-        raise ValueError("Specify a preset source file or an instrument track")
+        raise ValueError("Use plugin='Serum 2' with source='init' for a fresh instance, source=<preset path>, rack_from=<Nexus sound> or track.")
     raw = named_sound if named_sound is not None else source.read_bytes() if memory is None else memory
     if editor_bytes and sha(raw) != editor_bytes:
         raise ValueError("Saved take changed during preparation. Inspect the copy again.")
@@ -939,7 +957,7 @@ def command(studio, j, r, t, cp):
     original_observation = raw
     cid, x, emit = decode(raw)
     r.update(
-        source=str(source) if memory is None else None,
+        source="init" if init else str(source) if memory is None else None,
         revision=sha(raw),
         plugin=FAMILIES[cid],
         class_id=cid,
@@ -1143,7 +1161,10 @@ def command(studio, j, r, t, cp):
             and Path(j["other"]).resolve() != Path(j["against"]).resolve()
         ):
             raise ValueError("other and against name different files. Choose one for comparison.")
-        data = Path(other_file).read_bytes()
+        if synth_init.token(other_file):
+            data = raw if init else synth_init.capture(cid, cp)
+        else:
+            data = Path(other_file).read_bytes()
         other, y, _ = decode(data)
         if cid != other:
             raise ValueError("Different instrument types")
@@ -1306,6 +1327,10 @@ def command(studio, j, r, t, cp):
         else:
             raise ValueError("Choose a new output file, preserving the source")
         source_ext = source.suffix.lower() if memory is None else ".vstpreset"
+        converted_init = init and dest.suffix.lower() != source_ext
+        if converted_init:
+            data = synth_formats.convert(data, dest.suffix, name=j.get("name"))
+            source_ext = dest.suffix.lower()
         if dest.suffix.lower() != source_ext or source_ext not in (
             ".vstpreset",
             ".vital",
@@ -1315,7 +1340,18 @@ def command(studio, j, r, t, cp):
         ):
             raise ValueError("Use the same preset extension for edit. Choose export for format conversion.")
         cid2, y, _ = decode(data)
-        if cid2 != cid or list(diff(expected, review(cid, y, data))):
+        if cid2 != cid:
+            raise ValueError("Preset changed instrument identity")
+        actual = review(cid, y, data)
+        if converted_init:
+            changes, ignored = preset_differences(cid, expected, actual)
+            if changes:
+                return dict(status="incomplete", error="Preset conversion changed represented fields",
+                            readback_differences=changes)
+            if ignored:
+                r["sparse_defaults"] = ignored
+            expected = actual
+        elif list(diff(expected, actual)):
             raise ValueError("Preset failed serialized state comparison")
         if cp:
             cp()
@@ -1647,6 +1683,7 @@ def run(studio, jobs, checkpoint=None):
         try:
             if not isinstance(j, dict):
                 raise ValueError("Expected an object")
+            j = synth_init.prepare(j)
             if "track" in j and j.get("action") in (
                 "search",
                 "preview",
@@ -1714,7 +1751,8 @@ def run(studio, jobs, checkpoint=None):
                     if r.get("next") and job.get("edits") and "detail" not in job and "fields" not in job:
                         view = dict(job, detail="brief")
                     synth_view.rack_view(r, view)
-                if "state" in r and (job.get("detail") in ("brief", "summary") or "fields" in job):
+                compact_init = r.get("source_kind") == "plugin_init" and "detail" not in job
+                if "state" in r and (compact_init or job.get("detail") in ("brief", "summary") or "fields" in job):
                     from . import synth_view
 
                     if "fields" in job:

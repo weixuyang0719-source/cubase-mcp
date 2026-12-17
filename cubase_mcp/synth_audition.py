@@ -324,6 +324,11 @@ def _inputs(raw, j, cp, studio):
     from .synth_patch import draft
     from .synth_bank import Rack
 
+    from . import synth_init
+    from .synth_bank import named_bank
+    explicit_bank = j.get("rack_bank")
+    from .synth_codec import NEXUS, decode
+
     entries = j.get("variants")
     if entries is None:
         entries = [{}]
@@ -331,16 +336,29 @@ def _inputs(raw, j, cp, studio):
         raise ValueError("variants takes a list of edits or preset sources, each with an optional label")
     bank = Rack(j["rack_bank"]) if j.get("rack_bank") else None
     base = j.get("edits") or []
+    # Share a fresh starting state within this comparison only. No cross-job cache.
+    templates = {}
+    if synth_init.token(j.get("source")):
+        templates[synth_init.family(j.get("plugin"))] = raw
+
+    def initial(plugin):
+        cid = synth_init.family(plugin)
+        if cid not in templates:
+            templates[cid] = synth_init.capture(cid, cp)
+        return templates[cid]
+
     against = j.get("against")
     if against:
-        if against == "original":
+        if synth_init.token(against):
+            first = initial(decode(raw)[0])
+        elif against == "original":
             if j.get("editor_session"):
                 _, first = desk._manifest(desk._directory(desk._key(j["editor_session"])))
             else:
                 first = raw
         else:
             first = _file(against, j)
-        yield desk._prepare(first, j, cp), dict(role="reference", label="original")
+        yield desk._prepare(first, j, cp), dict(role="reference", label="Init" if synth_init.token(against) else "original")
     for index, v in enumerate(entries):
         if cp:
             cp()
@@ -353,21 +371,30 @@ def _inputs(raw, j, cp, studio):
         try:
             if sum(k in v for k in ("source", "editor_session", "rack_from")) > 1:
                 raise ValueError("Use source, rack_from or editor_session for each variant")
+            local_bank = bank
             if "rack_from" in v:
-                if not bank:
-                    raise ValueError("rack_from needs rack_bank")
-                candidate = bank.preset(v["rack_from"])[0]
+                selected = v.get("rack_bank") or explicit_bank or named_bank(v["rack_from"])
+                if local_bank is None or selected != j.get("rack_bank"):
+                    local_bank = Rack(selected)
+                candidate = local_bank.preset(v["rack_from"])[0]
             elif "editor_session" in v:
                 _, candidate, _, _ = desk.read_take(v)
+            elif synth_init.token(v.get("source")) or (v.get("plugin") and not v.get("source")):
+                local_bank = None
+                candidate = initial(v.get("plugin") or decode(raw)[0])
             else:
                 candidate = (
                     _file(v["source"], j) if v.get("source") and v["source"] != j.get("source") else raw
                 )
             edits = base + v.get("edits", [])
             name = v.get("rack_from") or (Path(v["source"]).stem if v.get("source") else j.get("rack_from"))
+            if v.get("plugin") and not (v.get("rack_from") or v.get("editor_session")) and (not v.get("source") or synth_init.token(v.get("source"))):
+                name = f"{v['plugin']} Init"
             note = dict(role="candidate", label=v.get("label", v.get("name", name or f"take {index + 1}")))
             if edits:
-                candidate, changes = draft(studio, candidate, edits, bank, cp=cp)
+                if local_bank and decode(candidate)[0] != NEXUS:
+                    local_bank = None
+                candidate, changes = draft(studio, candidate, edits, local_bank, cp=cp)
                 note["patch_sha256"] = sha(candidate)
                 if changes.get("destination"):
                     note["rack"] = changes["destination"]
@@ -375,7 +402,14 @@ def _inputs(raw, j, cp, studio):
                         note["label"] = note["rack"]
                 if "handles" in changes:
                     note["handles"] = changes["handles"]
-            yield desk._prepare(candidate, j, cp), note
+            candidate = desk._prepare(candidate, j, cp)
+            for controls in (j.get("parameters"), v.get("parameters")):
+                if controls:
+                    from .synth_panel import audition_patch
+                    candidate, changes = audition_patch(candidate, controls, cp)
+                    note.setdefault("parameters", []).extend(changes)
+                    note["patch_sha256"] = sha(candidate)
+            yield candidate, note
         except (ValueError, TypeError, KeyError, OSError) as exc:
             raise ValueError(f"variants[{index}]: {exc}") from exc
 

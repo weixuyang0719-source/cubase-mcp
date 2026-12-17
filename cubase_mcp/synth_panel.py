@@ -201,6 +201,34 @@ def _call(preset, cp, items=None, write=False):
         return rows, entries, output, proof
 
 
+def _batch(preset, cid, params, cp, write):
+    if cid == NEXUS:
+        from . import synth_nexus_macro as macro
+        if macro.named_controls(params):
+            from . import synth_nexus_edit
+            params = macro.public_controls(params, synth_nexus_edit.labels(preset, cp))
+    questions = _expand(params, cid)
+    rows = _call(preset, cp)[0] if any(isinstance(k, str) for k, _, _ in questions) else []
+    targets = _resolve(cid, questions, rows)
+    table, events, output, proof = _call(preset, cp, targets, write)
+    if len(events) != len(targets):
+        raise ValueError("Incomplete controller report. Original file unchanged.")
+    for event, (ident, _, _) in zip(events, targets, strict=True):
+        if event["id"] != ident:
+            raise ValueError("VST3 parameter response did not match the requested control")
+    return targets, table, events, output, proof
+
+
+def audition_patch(preset, params, cp):
+    """Apply controls on an isolated candidate, never publish a throwaway preset."""
+    cid = split(preset)[0]
+    _, _, events, output, _ = _batch(preset, cid, params, cp, True)
+    if not output:
+        failed = [e["id"] for e in events if e.get("status") != "submitted"]
+        raise ValueError(f"Controller did not accept the audition batch. Check parameters {failed}.")
+    return output, events
+
+
 def operate(raw, j, cp):
     """A file job. Its only permanent side effect, if requested, is a new output file."""
     preset = desk._prepare(raw, j, cp)
@@ -219,20 +247,11 @@ def operate(raw, j, cp):
         )
         if dst.suffix.casefold() != ".vstpreset" or dst.exists():
             raise ValueError("Use a fresh .vstpreset path for the edited instrument copy or omit output")
-    targets = []
     if params:
-        if cid == NEXUS:
-            from . import synth_nexus_macro as macro
-
-            if macro.named_controls(params):
-                from . import synth_nexus_edit
-                params = macro.public_controls(params, synth_nexus_edit.labels(preset,cp))
-        questions = _expand(params, cid)
-        rows = _call(preset, cp)[0] if any(isinstance(k, str) for k, _, _ in questions) else []
-        targets = _resolve(cid, questions, rows)
-    table, events, output, proof = _call(preset, cp, targets, write)
-    if len(events) != len(targets):
-        raise ValueError("Incomplete controller report. Original file unchanged.")
+        targets, table, events, output, proof = _batch(preset, cid, params, cp, write)
+    else:
+        targets = []
+        table, events, output, proof = _call(preset, cp)
     profile = cid == SPIRE and synth_spire.file_profile(desk._plugin(cid))
     keys = [k for k, _, _ in targets] or None
     page = select(table, cid, j, keys=keys, profile=profile)
@@ -243,8 +262,6 @@ def operate(raw, j, cp):
         return ans
     index = {v["parameter_id"]: v for v in table}
     for event, (ident, _, asked) in zip(events, targets, strict=True):
-        if event["id"] != ident:
-            raise ValueError("VST3 parameter response did not match the requested control")
         event["parameter_id"] = event.pop("id")
         event["requested"] = asked
         event["title"] = index.get(ident, {}).get("title")

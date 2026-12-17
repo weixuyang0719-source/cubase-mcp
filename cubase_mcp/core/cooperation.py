@@ -185,6 +185,7 @@ def _offline_synth(args):
     for j in jobs:
         if not isinstance(j,dict) or j.get("action","edit") not in (
                 "guide","capabilities","inspect","tables","routes","plan","audition","edit","params","reload_check",
+                "init","export","compare",
                 "search","preview"):
             return False
         for obj in (j, j.get("compare")):

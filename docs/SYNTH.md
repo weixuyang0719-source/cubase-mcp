@@ -1,6 +1,30 @@
 # 用 synth_patch 改一颗音色
 
-先选一份自己的预设。想从初始音色开始时，可先在插件里另存 Init。仓库不分发插件、预设、波表或采样库。只做文件测试时，无需启动 Cubase，亦无需构建离线宿主。
+有现成预设时可以直接给文件路径。只做文件编辑时，无需启动 Cubase 或构建离线宿主。仓库不分发插件、预设、波表或采样库。
+
+## 直接从 Init 开始
+
+主分支在 v1.3.1 后支持通过 [PatchDesk](../extensions/synth-host/README.md) 获取本机新实例的初始状态。插件可能配置了自己的启动音色。整套操作无需打开音乐工程，也不会重置选中的乐器。
+
+下面这一个作业会启动 Serum 2、修改 ENV 1 并另存。可直接作为 `synth_patch` 参数。
+
+```json
+{"jobs":{"action":"edit","plugin":"Serum 2","source":"init","edits":[{"op":"set","target":"ENV 1","params":{"Release":"85ms","Sustain":"-19 dB"}}]}}
+```
+
+- 省去 `source` 和 `track` 时，`inspect`、`edit`、`params` 和 `audition` 也可直接传 `plugin`。明确的文件、轨道、命名音色或编辑器来源继续按原语义处理。`source="init"` 不与 `track` 混用。
+- 只保存初态可用 `{"action":"init","plugin":"Vital"}`。不填 `output` 时自动生成新路径。接着改同一颗音色，请把 `results[0].output` 作为下一次的 `source`。重新传 `init` 会从新实例开始。
+- `{"action":"guide","plugin":"Phase Plant"}` 的 `workflow.init` 提供保存、检查、编辑、试听示例。空白 Phase Plant 需要生成器和输出。Spire 的示例使用 `parameters`，Nexus 使用第一层的 ARP。每个插件的启动信息可在 `init_module` 查看。
+- 在 `audition` 里用 `against="original"` 对比本次起点，或用 `against="init"` 将文件与插件启动状态比较。同一次试听中同一插件的各个 Init 变体共享一份原始状态。`reload_check=true` 可额外检查重载结果。仅在要进入工程时才用 `apply` 并指定轨道。
+
+要连续操作，可用 `cubase_batch` 在一步里引用刚另存的预设。以下示例从 Init 做音色，再以同一段 MIDI 与启动状态对照。
+
+```json
+{"steps":[
+  {"id":"patch","tool":"synth_patch","args":{"jobs":{"action":"edit","plugin":"Serum 2","edits":[{"op":"set","target":"ENV 1","params":{"Release":"85ms"}}]}}},
+  {"tool":"synth_patch","args":{"jobs":{"action":"audition","source":"${patch.results.0.output}","against":"init","bpm":120,"notes":[{"pitch":60,"position":0,"length":360,"velocity":90}]}}}
+]}
+```
 
 ## 先确认运行条件
 
