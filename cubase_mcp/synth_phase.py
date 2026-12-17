@@ -5,7 +5,7 @@ from pathlib import Path
 from math import isfinite
 
 from .synth_codec import phase_read, split, PP
-from . import synth_snapins as catalog, synth_ppwave, synth_ppslot
+from . import synth_snapins as catalog, synth_ppwave, synth_ppslot, synth_envelopes
 
 
 def val(v):
@@ -865,6 +865,7 @@ def _edit(o, edits, protected):
     assigns = synth_ppslot.Assignments(root, protected)
     aliases, ids, books = {}, {}, {}
     notes = []
+    range_warnings = []
     topology_changed = False
 
     def routes(m, scope):
@@ -885,6 +886,12 @@ def _edit(o, edits, protected):
             props = dict(e.get("params", {}))
             scope, dest, ref = _scope(e, aliases)
             m = container(root, scope)
+            if not scope and o.get("version") == {"format": "1", "plugin": "1046", "sdk": "24"}:
+                if op in ("generator", "modulator"):
+                    prefix = "output.envelope." if op == "generator" else "envelope."
+                    synth_envelopes.phase(range_warnings, j, props, prefix)
+                elif op == "layer":
+                    synth_envelopes.phase(range_warnings, j, dict(e.get("output", {})), "output.envelope.")
             parent_proxy = None
             if scope and op in ("container", "macro", "master"):
                 owner, _, iid = scope.rpartition("/")
@@ -991,6 +998,8 @@ def _edit(o, edits, protected):
             name = e.get("op") if isinstance(e, dict) else "invalid edit"
             raise ValueError(f"edit[{j}] {name}: {err or type(err).__name__}") from err
     result = dict(handles=aliases, automation_changes=assigns.events, changes=notes)
+    if range_warnings:
+        result["range_warnings"] = range_warnings
     if assigns.local_changes:
         result["container_automation_changes"] = assigns.local_changes
     if topology_changed:

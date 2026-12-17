@@ -96,6 +96,26 @@ def is_prewrite_refusal(operation: str, reply: dict) -> bool:
     return (isinstance(code, str) and code in load_registry().get(operation, {})) or attests_not_submitted(reply)
 
 
+# Wording only. Never qualify a refusal from this table: the bridge must already
+# have attested zero submissions or match the historical source registry.
+_COLOR_HINTS = {
+    "qualified_attached_track_and_existing_palette_choice_required":
+        "This older bridge combines track type, history and palette errors. It may not recognize FX or "
+        "Group tracks. A new ID will not change that. Use a bridge with mixer track colors.",
+    "track_color_track_directory_unavailable": "The current track list could not be read.",
+    "track_color_track_ref_not_found": "The track was removed or moved to another project. Resolve the track again.",
+    "track_color_target_class_unverified": "This bridge cannot verify this track type for color edits. Use Cubase directly.",
+    "track_color_event_identity_changed": "The original track identity changed. Check the current target.",
+    "track_color_collection_unverified": "The target's color collection could not be identified.",
+    "track_color_palette_unavailable": "The current project palette is unavailable.",
+    "track_color_palette_index_out_of_range": "Use a listed index from track_organize(action='read_palette').",
+    "track_color_history_scope_unverified": "The active project history could not be identified.",
+    "track_color_palette_changed_before_submit": "The palette changed. Check the color index in the current palette.",
+    "track_color_state_changed_before_submit": "Track state changed during the edit. Inspect the target first.",
+    "idle_project_history_required": "Another project edit is in progress. Leave it intact.",
+}
+
+
 def refusal_for(operation: str, reply: dict) -> tuple[str, str] | None:
     """(code, hint) when the reply should surface as PreWriteRefusal; None to hand the raw reply to the adapter."""
     if operation in RAW_OPERATIONS or operation.startswith(_SETTLE_PREFIXES):
@@ -105,6 +125,8 @@ def refusal_for(operation: str, reply: dict) -> tuple[str, str] | None:
     code = reply.get("error") if isinstance(reply.get("error"), str) and reply.get("error") else "refused"
     if code in ZERO_EFFECT_CODES or code in ADAPTER_HANDLED.get(operation, ()):
         return None
+    if operation == "set_project_track_color" and code in _COLOR_HINTS:
+        return code, _COLOR_HINTS[code]
     row = load_registry().get(operation, {}).get(code)
     if row is not None:
         return code, row["hint"]

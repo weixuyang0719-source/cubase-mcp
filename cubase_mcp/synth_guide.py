@@ -23,6 +23,15 @@ def guide(plugin=None):
     ]
     examples = {
         SERUM: dict(
+            envelope_levels=dict(
+                action="plan", source="<your-preset.vstpreset>",
+                fields=["modules.Env0", "modules.Env1"],
+                edits=[
+                    _op("set", target="ENV 1", params=dict(Sustain="-19 dB")),
+                    _op("set", target="ENV 2", params=dict(Sustain={"display": "14%"})),
+                ],
+            ),
+            envelope_units="Serum 2.0.20 plain 0..1. '14%' keeps the old plain 0.14, about -34.2 dB on ENV 1, 2% on ENV 2–4. Use options=env_levels for units. Use reload_check with display_query='Sustain' for a fresh controller reading.",
             start="Start with a saved Init preset or a selected instrument. Prepend the wave edit to pluck.edits to select your own table.",
             inspect=dict(
                 action="inspect",

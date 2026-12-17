@@ -2,6 +2,8 @@
 
 这是一个让 MCP 客户端读取和操作 Cubase 工程的 Windows 项目，包含 Python stdio 服务、Cubase 进程内的 C++ 桥和可选的音频监听扩展。这里最希望得到的反馈是，**换一台电脑、换一个制作人，哪些操作能一次做对，哪些回执看起来成功，工程里却没变。**
 
+开发分支 D155 的新增用法见 [精简 MIDI 回执、FX 轨道颜色与倍率](docs/STDIO-CLIENT.md) 和 [按面板单位设置包络](docs/SYNTH.md)。FX 轨道颜色需要同步构建本分支的原生桥。已发布的 1.3.0 保持原样。
+
 | 想做什么 | 从哪里开始 |
 | --- | --- |
 | 先看实现思路和工具覆盖 | [架构与取舍](docs/ARCHITECTURE.md) · [工具清单](docs/TOOLS.md) · [接口 JSON](docs/tools.full.json) |

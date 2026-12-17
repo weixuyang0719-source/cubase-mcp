@@ -158,6 +158,48 @@ def failure_of(result: Any) -> str | None:
     return None
 
 
+# Keep the caller's view separate from the actual result. Code and later steps may still need
+# the event at a particular index even when the outer report only needs a count.
+MIDI_INSERTS = frozenset({"midi_add_notes", "midi_add_controls", "midi_add_lane_points"})
+_EVENT_VALUES = frozenset({"id", "pitch", "channel", "velocity", "note_name", "duration_ticks",
+                           "duration_beats", "start", "position", "project_tick", "value", "controller",
+                           "kind", "pressure", "program_number", "note_number"})
+
+
+def midi_receipt(result: Any, mode: str) -> Any:
+    """Shorten only redundant success echoes. Keep the native request, order and any atypical row."""
+    if mode not in ("summary", "ids") or not isinstance(result, dict) or result.get("status") != "applied":
+        return result
+    rows = result.get("added")
+    if not isinstance(rows, list) or result.get("error") or result.get("ok") is False:
+        return result
+    try:
+        risk = receipt(result)
+        if risk.hold or risk.partial or result.get("result_unknown"):
+            return result
+        ids = []
+        exceptions = []
+        for index, row in enumerate(rows):
+            if not isinstance(row, dict) or not isinstance(row.get("id"), (str, int)) or not row["id"]:
+                return result
+            ids.append(row["id"])
+            # Keep mapping/tick deltas, clamping, warnings and all future unrecognised metadata.
+            start = row.get("start")
+            if not _EVENT_VALUES.issuperset(row) or (isinstance(start, dict) and set(start) != {"project_tick"}):
+                exceptions.append({"index": index, "event": row})
+        if len(set(ids)) != len(ids):
+            return result
+        out = {k: v for k, v in result.items() if k != "added"}
+        out["added_count"] = len(rows)
+        if mode == "ids":
+            out["added_ids"] = ids
+        if exceptions:
+            out["event_details"] = exceptions
+        return out
+    except MemoryError:
+        return result
+
+
 def project(result: Any, fields: list[str] | None) -> Any:
     if not fields or not isinstance(result, dict):
         return result
@@ -365,6 +407,7 @@ async def run(
     plan_set: Callable[[list[tuple[str, dict[str, Any]]]], Awaitable[list[tuple[Any, str | None, bool]]]] | None = None,
     stop_on_error: bool = False,
     is_write_call: Callable[[str, dict[str, Any]], bool] | None = None,
+    midi_report: str = "full",
 ) -> dict[str, Any]:
     """Blind d6 (B6): after a failed step, the steps that do not use its result (no ${ref} to it or to a step skipped
     because of it) still run - the batch's independent calls are what the model asked for, and re-sending them cost a
@@ -438,6 +481,7 @@ async def run(
                 except MemoryError:
                     pass  # advisory only, including for calls sent ahead
             calls_run += 1
+            compact = args.get("receipt", midi_report) if info["tool"] in MIDI_INSERTS else "full"
             try:
                 # a call of a set sent ahead that did not run because an earlier call of the set failed: this step
                 # does not use that result (else it was skipped above), so it is sent on its own now
@@ -459,6 +503,9 @@ async def run(
                     name, checked = validate(step.tool, args, False)
                     if guard is not None:
                         checked = guard(name, checked) or checked
+                    if name in MIDI_INSERTS and compact in ("ids", "summary"):
+                        # Only project the final report. Preserve all row fields for ${id.added.0.id} etc.
+                        checked = {k: v for k, v in checked.items() if k != "receipt"}
                     result = await call(name, checked)
                     if paused(result):
                         calls_run -= 1
@@ -475,7 +522,8 @@ async def run(
                 else:
                     calls_ok += 1
                     try:
-                        item.update(status="ok", result=project(result, step.fields))
+                        view = project(result, step.fields) if step.fields else midi_receipt(result, compact)
+                        item.update(status="ok", result=view)
                     except MemoryError:
                         # The call completed. Keep its real receipt and reference values, without a second call.
                         item.update(status="ok", result=result, projection_error="MemoryError")

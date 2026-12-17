@@ -1578,6 +1578,18 @@ class AgentMixerEditInput(BaseModel):
     pre_low_cut_on: bool | None = Field(default=None)
     pre_high_cut_on: bool | None = Field(default=None)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _readback_pan(cls, values):
+        if not isinstance(values, dict) or "pan_normalized" not in values:
+            return values
+        data = dict(values)
+        value = data.pop("pan_normalized")
+        if "pan" in data and data["pan"] != value:
+            raise ValueError("pan and pan_normalized refer to the same 0..1 control. Supply one value.")
+        data["pan"] = value
+        return data
+
     @model_validator(mode="after")
     def _require_any(self) -> AgentMixerEditInput:
         if all(
@@ -4241,7 +4253,7 @@ class CubaseStudio:
         self,
         action: Literal[
             "read_channel_configuration", "set_channel_configuration",
-            "read_palette", "set_color", "move_to_folder", "reorder",
+            "read_palette", "read_color", "set_color", "move_to_folder", "reorder",
             "show_used_automation", "expand_automation", "collapse_automation",
             "expand_folder", "collapse_folder",
         ],
@@ -4282,17 +4294,45 @@ class CubaseStudio:
             if action == "set_color":
                 if track is None or palette_index is None:
                     raise ValueError("action='set_color' requires track and palette_index (0..511).")
-                # Blind r28: palette_index 24 in a 16-colour project palette -> cryptic native refusal. Say the range.
-                try:
-                    palette = read_track_color_palette(session, project)
-                    count = len(palette.get("choices") or palette.get("palette") or [])
-                except (BridgeError, KeyError, TypeError, AttributeError):
-                    count = 0
-                if count and palette_index >= count:
-                    raise ValueError(f"Nothing was written: this project's colour palette has {count} colours; use "
-                                     f"palette_index 0..{count - 1} (track_organize(action='read_palette') lists them).")
                 tid = self._resolve_track_id(project, rows, track)
-                return set_track_color(session, project, tid.removeprefix(f"{project.id}."), palette_index, checkpoint)
+                try:
+                    return set_track_color(session, project, tid.removeprefix(f"{project.id}."), palette_index, checkpoint)
+                except PreWriteRefusal as exc:
+                    # Cubase already checks its own palette. Fetch choices only for a confirmed invalid index
+                    # (or the legacy bridge's combined error), never for each successful color assignment.
+                    if exc.code not in ("track_color_palette_index_out_of_range",
+                                        "qualified_attached_track_and_existing_palette_choice_required"):
+                        raise
+                    try:
+                        count = read_track_color_palette(session, project)["choice_count"]
+                    except (BridgeError, KeyError, TypeError, AttributeError):
+                        count = 0
+                    if count and palette_index >= count:
+                        raise PreWriteRefusal(exc.operation, exc.code,
+                            f"This project has {count} colours. Use palette_index 0..{count-1}.",
+                            exc.request_id, exc.reply) from exc
+                    raise
+            if action == "read_color":
+                targets = ([track] if track else []) + list(tracks or [])
+                if not targets:
+                    raise ValueError("Provide track or tracks for read_color.")
+                tids = dict.fromkeys(self._resolve_track_id(project, rows, t) for t in targets)
+                items = []
+                for tid in tids:
+                    ref = tid.removeprefix(f"{project.id}.")
+                    found = session.call(f"inspect_project_track_color:{project.wire}:track_ref={ref}")
+                    match = (found.get("ok") is True and found.get("track_ref") == ref
+                             and found.get("two_reads_stable") is True)
+                    if match:
+                        items.append({"track_id": tid, "status": "read",
+                                      "palette_index": found.get("palette_index") if found.get("index_available") else None,
+                                      "color_override": found.get("color_override_property_present"),
+                                      "custom_color": found.get("custom_color_property_present")})
+                    else:
+                        items.append({"track_id": tid, "status": "incomplete",
+                                      "error": found.get("error") or "Cannot verify target color."})
+                return {"project_id": project.id, "results": items, "scope": "assigned_palette_not_inherited_rgb",
+                        "status": "read" if all(x["status"] == "read" for x in items) else "incomplete"}
             if not tracks:
                 raise ValueError(f"action={action!r} requires a non-empty tracks list.")
             t_refs = [self._resolve_track_id(project, rows, t).removeprefix(f"{project.id}.") for t in tracks]
@@ -4923,7 +4963,7 @@ class CubaseStudio:
                                  f"instead (step k of N = k/N).")
         out: dict[str, float] = {}
         for name in names:
-            it = PI.parse_shorthand(str(name))
+            it = PI.bind_shorthand(PI.parse_shorthand(str(name)), row, labels)
             if it.mode != "display":
                 raise ValueError(f"Automation point value {name!r}: give an absolute value (option name or display "
                                  "text such as '1.4 s'), or normalized.")
@@ -6856,10 +6896,11 @@ class CubaseStudio:
         from .core import mixer_temporary as temporary_mix
         from .core.mixer import MixerChannel
         if fields is not None:
-            if not isinstance(fields, list) or any(not isinstance(k, str) or k not in MixerChannel.__annotations__
-                                                   for k in fields):
-                raise ValueError("Use mixer channel fields: " + ", ".join(MixerChannel.__annotations__))
-            keys = tuple(dict.fromkeys(("id", "name", *fields)))
+            if not isinstance(fields, list) or any(not isinstance(k, str) or
+                    (k != "pan" and k not in MixerChannel.__annotations__) for k in fields):
+                raise ValueError("Use mixer channel fields: pan (=pan_normalized, 0 left, .5 center, 1 right), "
+                                 + ", ".join(MixerChannel.__annotations__))
+            keys = {k: ("pan_normalized" if k == "pan" else k) for k in ("id", "name", *fields)}
         if temporary_mix.pending(self):
             _batch_scope.forget("inspect_mixer_channel_state")
         with self.mailbox.session() as session:
@@ -6871,7 +6912,7 @@ class CubaseStudio:
                 ch_id = self._resolve_channel_id(session, project, channel, mixer=state)
                 rows = [ch for ch in rows if ch["id"] == ch_id]
             if fields is not None:
-                rows = [{k: row[k] for k in keys} for row in rows]
+                rows = [{k: row[source] for k, source in keys.items()} for row in rows]
             return {**state, "channels": rows}
 
     @_pressure.observed
@@ -8918,12 +8959,14 @@ class CubaseStudio:
                         labels = [d for _, d in rows_]
                         if not usable_labels(labels, sc):
                             raise ValueError("the plug-in did not show a text for every step")
+                    it = PI.bind_shorthand(it, row, labels)
                     target = PI.target_of(it, cur_t, units)
                     plan = target if isinstance(target, PI.Refusal) else PI.resolve_stepped(
                         it, labels, float(cur_n or 0.0), target, cur_t, units)
                 else:
                     if it.mode == "steps":
                         raise ValueError("a continuous parameter has no steps; use delta ('+3 dB') or display")
+                    it = PI.bind_shorthand(it, row)
                     target = PI.target_of(it, cur_t, units)
                     pr = parses.get(pid) or {}
                     cand = ((float(pr["normalized"]), pr["display_of_parsed"])
@@ -8945,7 +8988,8 @@ class CubaseStudio:
                                 and PI.same_quantity(q_cur, target[0])):
                             plan = PI.Plan(float(cur_n), ("qty", target[0], target[1]), "already_shown", display=cur_t)
                         else:
-                            plan = self._intent_probe(session, project, plugin_id, pid, it, target, res, units)
+                            plan = self._intent_probe(session, project, plugin_id, pid, PI.probe_intent(it, target),
+                                                      target, res, units)
             except (ValueError, BridgeError) as exc:
                 # Only a request Cubase verifiably did not run becomes an ordinary per-parameter refusal. A probe
                 # that set a value (applied) or whose write outcome is unknown is never re-labelled "not written".
@@ -9204,7 +9248,8 @@ class CubaseStudio:
             return PI.Plan(ans["normalized"], ("label", text), "display_probe", display=disp)
         want, dim = target
         nearest = it.match == "nearest"
-        if shown_q is not None and not PI.same_quantity(shown_q, want) and not nearest:
+        if (shown_q is None or (dim and shown_q.dim and shown_q.dim != dim)
+                or (not nearest and not PI.same_quantity(shown_q, want))):
             return PI.Refusal(f"while probed the plug-in mapped {text!r} to {disp!r}, not equal",
                               [{"display": disp, "normalized": round(ans["normalized"], 7)}])
         return PI.Plan(ans["normalized"], ("qty", want, dim), "display_probe", nearest_ok=nearest, display=disp)

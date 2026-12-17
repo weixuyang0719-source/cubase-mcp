@@ -2,7 +2,7 @@
 
 import json, math, re
 from . import synth_vital_actions as actions, synth_vital_tables as tables
-from . import synth_vital_motion as motion
+from . import synth_vital_motion as motion, synth_envelopes
 from .synth_codec import sha
 
 
@@ -151,6 +151,7 @@ def setvalue(s, k, v):
 def edit(o, edits, *, protected=()):
     s = o["settings"]
     notes = []
+    range_warnings = []
     for j, e in enumerate(edits):
         try:
             op = e["op"]
@@ -219,6 +220,8 @@ def edit(o, edits, *, protected=()):
                 raise ValueError("Use wave, osc, sample, env, lfo, mod, macro, fx, fx_order or set")
             for k, v in p.items():
                 setvalue(s, k, v)
+                if o.get("synth_version") == "1.5.5":
+                    synth_envelopes.vital(range_warnings, j, k, s[k])
         except Exception as err:
             raise ValueError(f"edit[{j}]: {err or type(err).__name__}") from err
-    return dict(notes=notes)
+    return dict(notes=notes, **({"range_warnings": range_warnings} if range_warnings else {}))

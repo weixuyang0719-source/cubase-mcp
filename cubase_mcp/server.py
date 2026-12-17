@@ -1195,7 +1195,7 @@ def create_server(
     def track_organize(
         action: Literal[
             "read_channel_configuration", "set_channel_configuration",
-            "read_palette", "set_color", "move_to_folder", "reorder",
+            "read_palette", "read_color", "set_color", "move_to_folder", "reorder",
             "show_used_automation", "expand_automation", "collapse_automation",
             "expand_folder", "collapse_folder",
         ],
@@ -1207,7 +1207,7 @@ def create_server(
         scope: Literal["selection", "tracks", "all"] | None = None,
         channel_configuration: Literal["mono", "stereo"] | None = None,
     ) -> dict[str, Any]:
-        """Color tracks/folders, move (omit target_folder for root), reorder. Automation/folder display and Audio/Group/FX channel_configuration use track, tracks, selection (default) or all. Uses native control or visible lower MixConsole icon."""
+        """set_color(track,palette_index) incl. FX and folders. read_color(track or tracks) reads assigned indices. Move (no target_folder for root), reorder. Automation/folder display and Audio/Group/FX channel_configuration use track, tracks, selection (default) or all. Uses native control or visible lower MixConsole icon."""
         return _run(
             studio.track_organize,
             action,
@@ -1393,9 +1393,10 @@ def create_server(
         default_channel: Annotated[int, Field(ge=1, le=16)] = 1,
         default_velocity: Annotated[int, Field(ge=1, le=127)] = 100,
         repeat: Repeat | None = None,
+        receipt: Literal["full", "ids", "summary"] = "full",
     ) -> dict[str, Any]:
-        """Add to a part (ID/name/selected) or track= (find/create part). C3 = sci:C4 = 60. Example {'pitch':'sci:D4','start':'2:1','duration':'1/8'}. Numeric duration and repeat.every count quarters. repeat includes group 1."""
-        return _run(
+        """Add to a part (ID/name/selected) or track= (find/create part). C3 = sci:C4 = 60. Example {'pitch':'sci:D4','start':'2:1','duration':'1/8'}. Numeric duration and repeat.every count quarters. repeat includes group 1. receipt=ids/summary keeps counts, optional IDs and anomalies."""
+        result = _run(
             studio.midi_add_notes,
             notes,
             part=part,
@@ -1405,6 +1406,7 @@ def create_server(
             repeat=repeat,
             checkpoint=check_cancelled,
         )
+        return _batch.midi_receipt(result, receipt)
 
     @server.tool(annotations=wr, structured_output=True, meta={"cubase/settlesBeforeCancellation": True})
     def midi_compose(
@@ -1585,15 +1587,17 @@ def create_server(
         controls: Annotated[list[AgentControlInput], Field(min_length=1)],
         part: str | None = None,
         default_channel: Annotated[int, Field(ge=1, le=16)] = 1,
+        receipt: Literal["full", "ids", "summary"] = "full",
     ) -> dict[str, Any]:
-        """Add MIDI Control Change points at musical positions (e.g. {'controller': 1, 'value': 80, 'position': '2:1'}). Omit part to use selected MIDI part."""
-        return _run(
+        """Add MIDI Control Change points at musical positions (e.g. {'controller': 1, 'value': 80, 'position': '2:1'}). Omit part to use selected MIDI part. receipt=ids/summary keeps counts, optional IDs and anomalies."""
+        result = _run(
             studio.midi_add_controls,
             controls,
             part=part,
             default_channel=default_channel,
             checkpoint=check_cancelled,
         )
+        return _batch.midi_receipt(result, receipt)
 
     @server.tool(annotations=wr, structured_output=True)
     def midi_edit_controls(
@@ -1617,15 +1621,17 @@ def create_server(
         points: Annotated[list[AgentLaneAddInput], Field(min_length=1)],
         part: str | None = None,
         default_channel: Annotated[int, Field(ge=1, le=16)] = 1,
+        receipt: Literal["full", "ids", "summary"] = "full",
     ) -> dict[str, Any]:
-        """Add Pitch Bend, Program Change, Channel Pressure, or Poly Pressure points at musical positions in an unshared MIDI Part."""
-        return _run(
+        """Add Pitch Bend, Program Change, Channel Pressure, or Poly Pressure points at musical positions in an unshared MIDI Part. receipt=ids/summary keeps counts, optional IDs and anomalies."""
+        result = _run(
             studio.midi_add_lane_points,
             points,
             part=part,
             default_channel=default_channel,
             checkpoint=check_cancelled,
         )
+        return _batch.midi_receipt(result, receipt)
 
     @server.tool(annotations=wr, structured_output=True)
     def midi_edit_lane_points(
@@ -1716,7 +1722,7 @@ def create_server(
 
     @server.tool(annotations=ro, structured_output=True)
     def mixer_read(channel: str | None = None, fields: list[str] | None = None) -> dict[str, Any]:
-        """All channels or one by channel/track ID or name. Optional fields e.g. [mute,solo] keep id/name. Default all controls."""
+        """All channels or one by channel/track ID or name. fields=[pan,mute,solo] keeps id/name. pan=pan_normalized (0 left, .5 center, 1 right). Default all controls."""
         if fields is not None:
             return _run(studio.mixer_read, channel, fields=fields)
         return _run(studio.mixer_read, channel)
@@ -2220,7 +2226,7 @@ def create_server(
         if name == "routing_read":
             return args.get("prepare_choices", True) is not False
         reads = {"audio_export_render": ("mixdown_status", "mixdown_poll"), "markers_edit": ("read",),
-                 "smf_file_exchange": ("inspect",), "track_organize": ("read_palette", "read_channel_configuration"),
+                 "smf_file_exchange": ("inspect",), "track_organize": ("read_palette", "read_color", "read_channel_configuration"),
                  "plugin_slot_control": ("inspect_controls", "inspect_power", "inspect_preset")}
         return args.get("action") not in reads.get(name, ())
 
@@ -2542,8 +2548,9 @@ def create_server(
         code: str = "",
         validate_only: bool = False,
         stop_on_error: bool = False,
+        receipt: Literal["full", "ids", "summary"] = "full",
     ) -> dict[str, Any]:
-        """Ordered steps=[{tool,args}]. '${id.path}' uses prior results. for_each={'position':[..]} repeats. fields trims. Independent steps continue on error (stop_on_error leaves always=true). Resume deferred items at resume_at. Or code= Python subset returning tool dicts:
+        """Ordered steps=[{tool,args}]. '${id.path}' uses prior results. for_each={'position':[..]} repeats. receipt=ids/summary trims MIDI inserts to counts, optional IDs and anomalies. Refs stay full. Step fields override. Independent steps continue on error (stop_on_error leaves always=true). Resume deferred items at resume_at. Or code= Python subset returning tool dicts:
 ps = plugin_parameters_read(plugin_id=pid, query='Cutoff')['parameters']
 plugin_parameters_set(plugin_id=pid, parameters=[{'parameter_id': p['parameter_id'], 'normalized': .4} for p in ps])
 Builtins: type isinstance len range min max abs round sorted enumerate zip str int float bool any all sum math.*
@@ -2562,7 +2569,7 @@ Only return/print/statuses shown. Script stops on error (try/except ToolFailed).
                 return await _batch.run(
                     steps, validate=server.batch_validate, call=call, guard=server.batch_step_guard,
                     progress=progress, validate_only=validate_only, plannable=planned[0], plan_set=planned[1],
-                    stop_on_error=stop_on_error, is_write_call=_write_call,
+                    stop_on_error=stop_on_error, is_write_call=_write_call, midi_report=receipt,
                 )
             except _batch.BatchInvalid as exc:
                 return {"status": "refused", "nothing_ran": True, "problems": list(exc.problems), "error": str(exc)}

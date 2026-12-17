@@ -685,7 +685,7 @@
   },
   {
     "name": "track_organize",
-    "description": "Color tracks/folders, move (omit target_folder for root), reorder. Automation/folder display and Audio/Group/FX channel_configuration use track, tracks, selection (default) or all. Uses native control or visible lower MixConsole icon.",
+    "description": "set_color(track,palette_index) incl. FX and folders. read_color(track or tracks) reads assigned indices. Move (no target_folder for root), reorder. Automation/folder display and Audio/Group/FX channel_configuration use track, tracks, selection (default) or all. Uses native control or visible lower MixConsole icon.",
     "inputSchema": {
       "properties": {
         "action": {
@@ -693,6 +693,7 @@
             "read_channel_configuration",
             "set_channel_configuration",
             "read_palette",
+            "read_color",
             "set_color",
             "move_to_folder",
             "reorder",
@@ -1300,7 +1301,7 @@
   },
   {
     "name": "midi_add_notes",
-    "description": "Add to a part (ID/name/selected) or track= (find/create part). C3 = sci:C4 = 60. Example {'pitch':'sci:D4','start':'2:1','duration':'1/8'}. Numeric duration and repeat.every count quarters. repeat includes group 1.",
+    "description": "Add to a part (ID/name/selected) or track= (find/create part). C3 = sci:C4 = 60. Example {'pitch':'sci:D4','start':'2:1','duration':'1/8'}. Numeric duration and repeat.every count quarters. repeat includes group 1. receipt=ids/summary keeps counts, optional IDs and anomalies.",
     "inputSchema": {
       "properties": {
         "notes": {
@@ -1417,6 +1418,15 @@
             "every"
           ],
           "type": "object"
+        },
+        "receipt": {
+          "default": "full",
+          "enum": [
+            "full",
+            "ids",
+            "summary"
+          ],
+          "type": "string"
         }
       },
       "required": [
@@ -2175,7 +2185,7 @@
   },
   {
     "name": "midi_add_controls",
-    "description": "Add MIDI Control Change points at musical positions (e.g. {'controller': 1, 'value': 80, 'position': '2:1'}). Omit part to use selected MIDI part.",
+    "description": "Add MIDI Control Change points at musical positions (e.g. {'controller': 1, 'value': 80, 'position': '2:1'}). Omit part to use selected MIDI part. receipt=ids/summary keeps counts, optional IDs and anomalies.",
     "inputSchema": {
       "properties": {
         "controls": {
@@ -2223,6 +2233,15 @@
           "maximum": 16,
           "minimum": 1,
           "type": "integer"
+        },
+        "receipt": {
+          "default": "full",
+          "enum": [
+            "full",
+            "ids",
+            "summary"
+          ],
+          "type": "string"
         }
       },
       "required": [
@@ -2359,7 +2378,7 @@
   },
   {
     "name": "midi_add_lane_points",
-    "description": "Add Pitch Bend, Program Change, Channel Pressure, or Poly Pressure points at musical positions in an unshared MIDI Part.",
+    "description": "Add Pitch Bend, Program Change, Channel Pressure, or Poly Pressure points at musical positions in an unshared MIDI Part. receipt=ids/summary keeps counts, optional IDs and anomalies.",
     "inputSchema": {
       "properties": {
         "points": {
@@ -2438,6 +2457,15 @@
           "maximum": 16,
           "minimum": 1,
           "type": "integer"
+        },
+        "receipt": {
+          "default": "full",
+          "enum": [
+            "full",
+            "ids",
+            "summary"
+          ],
+          "type": "string"
         }
       },
       "required": [
@@ -2836,7 +2864,7 @@
   },
   {
     "name": "mixer_read",
-    "description": "All channels or one by channel/track ID or name. Optional fields e.g. [mute,solo] keep id/name. Default all controls.",
+    "description": "All channels or one by channel/track ID or name. fields=[pan,mute,solo] keeps id/name. pan=pan_normalized (0 left, .5 center, 1 right). Default all controls.",
     "inputSchema": {
       "properties": {
         "channel": {
@@ -4509,7 +4537,7 @@
   },
   {
     "name": "cubase_batch",
-    "description": "Ordered steps=[{tool,args}]. '${id.path}' uses prior results. for_each={'position':[..]} repeats. fields trims. Independent steps continue on error (stop_on_error leaves always=true). Resume deferred items at resume_at. Or code= Python subset returning tool dicts:\nps = plugin_parameters_read(plugin_id=pid, query='Cutoff')['parameters']\nplugin_parameters_set(plugin_id=pid, parameters=[{'parameter_id': p['parameter_id'], 'normalized': .4} for p in ps])\nBuiltins: type isinstance len range min max abs round sorted enumerate zip str int float bool any all sum math.*\nOnly return/print/statuses shown. Script stops on error (try/except ToolFailed). Writes stay.",
+    "description": "Ordered steps=[{tool,args}]. '${id.path}' uses prior results. for_each={'position':[..]} repeats. receipt=ids/summary trims MIDI inserts to counts, optional IDs and anomalies. Refs stay full. Step fields override. Independent steps continue on error (stop_on_error leaves always=true). Resume deferred items at resume_at. Or code= Python subset returning tool dicts:\nps = plugin_parameters_read(plugin_id=pid, query='Cutoff')['parameters']\nplugin_parameters_set(plugin_id=pid, parameters=[{'parameter_id': p['parameter_id'], 'normalized': .4} for p in ps])\nBuiltins: type isinstance len range min max abs round sorted enumerate zip str int float bool any all sum math.*\nOnly return/print/statuses shown. Script stops on error (try/except ToolFailed). Writes stay.",
     "inputSchema": {
       "properties": {
         "steps": {
@@ -4562,6 +4590,15 @@
         "stop_on_error": {
           "default": false,
           "type": "boolean"
+        },
+        "receipt": {
+          "default": "full",
+          "enum": [
+            "full",
+            "ids",
+            "summary"
+          ],
+          "type": "string"
         }
       },
       "type": "object",

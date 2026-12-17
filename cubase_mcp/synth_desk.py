@@ -664,7 +664,7 @@ def result(j, ctx, cp):
     return {}
 
 
-def _observed(preset, rec, proof, j):
+def _observed(preset, rec, proof, j, page=None):
     """Separate reload of the intended controls from how the plug-in serialized them."""
     from . import synth_patch as patch, synth_trace, synth_vital_lanes, synth_spire
 
@@ -683,6 +683,10 @@ def _observed(preset, rec, proof, j):
         rounded = synth_vital_lanes.explain(delta)
         if rounded:
             note["component_rounding"] = rounded
+        if page:
+            from .synth_envelopes import vital_differences
+
+            delta.extend(vital_differences(expected, page))
         pcm = synth_vital_pcm.prove(before["settings"].get("sample"), after["settings"].get("sample"))
         if pcm:
             note["sample_serialization"] = pcm
@@ -748,7 +752,7 @@ def check(raw, j, cp):
             cp()
         ans["output"] = fresh(dst, rec)
     try:
-        ans.update(_observed(preset, rec, proof, j))
+        ans.update(_observed(preset, rec, proof, j, ans.get("instance_display")))
     except (ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError, struct.error) as exc:
         ans.update(settings_match=None, comparison_unavailable=str(exc) or type(exc).__name__)
     matches = ans.get("settings_match")

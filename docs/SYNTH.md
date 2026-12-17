@@ -95,3 +95,20 @@ Serum 2 的同一个动作写作下例。要先看预期差异，可将 `edit` �
 ```
 
 快照只覆盖相应插件状态。工程插入链与宿主自动化需分别核实。遇到未确认的写入、对话框或实例变化，请先查看实际状态，避免重复提交。此移植版的离线测试没有验证实际插件的声音、窗口、授权或 Cubase 工程写入。
+
+## Serum 2.0.20 的包络电平
+
+```python
+units = client.call("synth_patch", jobs={
+    "action": "capabilities", "plugin": "Serum 2", "options": "env_levels"})
+plan = client.call("synth_patch", jobs={
+    "action": "plan", "source": str(my_serum_preset),
+    "edits": [
+        {"op": "set", "target": "ENV 1", "params": {"Sustain": "-19 dB", "Release": "85ms"}},
+        {"op": "set", "target": "ENV 2", "params": {"Sustain": {"display": "14%"}}},
+    ]})
+```
+
+`my_serum_preset` 指已有预设文件。上述两例指定面板值。ENV 1 的 Sustain 上限是 0 dB，ENV 2–4 按百分比显示。预设原始值的范围都是 0 至 1。为兼容旧调用，裸字符串 `"14%"` 仍表示原始值 0.14，面板在 ENV 1 约为 −34.2 dB，ENV 2–4 为 2%。裸数 14 在预演时提示越界，工具不会替你改成 0.14。预演不写文件，也不要求每次编辑之前运行。
+
+预演的 `estimated_display` 是估计值。需要实读时，安装了配套离线宿主的环境可对输出文件请求 `action="reload_check"` 和 `display_query="Sustain"`，查看 `instance_display`。控制器读数与预设数据可能有差异。Vital 1.5.5、Phase Plant 2.3.0 的包络也有相应边界提示，各自沿用插件原生数值。

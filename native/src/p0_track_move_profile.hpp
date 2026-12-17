@@ -2,6 +2,8 @@
 #include <cstdint>
 
 namespace p0_track_move {
+static bool extraTrackConstructors(const unsigned char* image);
+
 static bool exactBuild(const unsigned char* image) {
     return p0_track_rename::bytes(image, 0x3184060,
             ::compat_pins::tokens.k1693)
@@ -18,8 +20,14 @@ static bool exactBuild(const unsigned char* image) {
         // Build 58: MFolderTrack::isDevFolder ('DevF') and additional track-class constructor pins (FX, Group, VCA, Sampler, Drum, Marker, Chord, Arranger, Tempo, Signature, Ruler, Transpose, Video).
         && p0_track_rename::bytes(image, 0x31f7a00,
             ::compat_pins::tokens.k1699)
-        // Build 59 (R107): 53-byte MDeviceTrackEvent ctor pin (0x3215388..0x32153bc) directly pins mov dword ptr [rdi+0x1b0], r14d.
-        && p0_track_rename::bytes(image, 0x3215388,
+        && extraTrackConstructors(image);
+}
+
+// Also used by attached track color. Keep all original constructor checks
+// in their original order, independent of the edit operation's own pins.
+static bool extraTrackConstructors(const unsigned char* image) {
+    // Build 59 (R107): 53-byte MDeviceTrackEvent ctor pin (0x3215388..0x32153bc) directly pins mov dword ptr [rdi+0x1b0], r14d.
+    return p0_track_rename::bytes(image, 0x3215388,
             ::compat_pins::tokens.k1700)
         && p0_track_rename::bytes(image, 0x2ac2afd,
             ::compat_pins::tokens.k1701)

@@ -186,7 +186,51 @@ static void unifiedUndoCreatedTracks(FILE*f,const char*op){
 
 static void unifiedInspectCreationPalette(FILE*f,const char*op){unsigned pid=0;unsigned long long root=0;int n=0;if(!op||sscanf(op,"inspect_track_creation_palette:expected_pid=%u:expected_root=%llx%n",&pid,&root,&n)!=2||op[n]||!pid||!root){controlError(f,"canonical_fresh_PID_root_required");return;}char canonical[140];snprintf(canonical,sizeof(canonical),"inspect_track_creation_palette:expected_pid=%u:expected_root=%llx",pid,root);if(strcmp(op,canonical)){controlError(f,"noncanonical_palette_request");return;}UnifiedTrackFresh fresh;fresh.pid=pid;fresh.root=(uintptr_t)root;if(!unifiedTrackScope(f,fresh))return;uintptr_t image=(uintptr_t)GetModuleHandleW(nullptr);if(!unified_track_color::binary(image,nativeWindowContextRead)){controlError(f,"track_color_original_profile_changed");return;}NativeProjectActivationRuntime rt;auto registry=rt.snapshot();if(!registry.available||registry.activeRoot!=fresh.root){controlError(f,"fresh_project_primary_for_palette_unavailable");return;}auto palette=unified_track_color::capture(registry.activeObject);bool valid=palette.available&&fresh.current();fprintf(f,"\"ok\":true,\"read_only\":true,\"available\":%s,\"native_mutation_calls\":0,\"fallback_palette_creation_called\":false,\"global_AddTrack_configuration_changed\":false,\"palette_token\":",valid?"true":"false");if(valid)fprintf(f,"\"%016llx\"",(unsigned long long)unified_track_color::token(palette,pid,(uintptr_t)root));else fputs("null",f);fprintf(f,",\"palette_ref\":\"%llx\",\"choices\":[",(unsigned long long)palette.object);for(size_t i=0;valid&&i<palette.colors.size();++i)fprintf(f,"%s{\"palette_index\":%zu,\"native_color_uint32\":%u}",i?",":"",i,palette.colors[i]);fputs("],\"error\":",f);jsonString(f,valid?nullptr:palette.error?palette.error:"current_project_changed");fputs(",\"scope\":\"existing_project_UColorSet_native_indices_and_packed_values_not_color_space_conversion\"}",f);}
 
-static void unifiedInspectTrackColor(FILE*f,const char*op){unsigned pid=0;unsigned long long root=0,target=0;int n=0;if(!op||sscanf(op,"inspect_project_track_color:expected_pid=%u:expected_root=%llx:track_ref=%llx%n",&pid,&root,&target,&n)!=3||op[n]||!pid||!root||!target){controlError(f,"canonical_fresh_PID_root_track_ref_required");return;}char canonical[180];snprintf(canonical,sizeof(canonical),"inspect_project_track_color:expected_pid=%u:expected_root=%llx:track_ref=%llx",pid,root,target);if(strcmp(op,canonical)){controlError(f,"noncanonical_track_color_read");return;}UnifiedTrackFresh fresh;fresh.pid=pid;fresh.root=(uintptr_t)root;if(!unifiedTrackScope(f,fresh))return;auto image=(uintptr_t)GetModuleHandleW(nullptr);if(!unified_track_color::binary(image,nativeWindowContextRead)){controlError(f,"track_color_original_profile_changed");return;}struct Held{BridgeUnknown*p=nullptr;~Held(){if(p)p->release();}} project,current,primary;project.p=currentProjectOwned();if(!project.p){controlError(f,"active_project_unavailable");return;}auto tree=UnifiedTrackFresh::stable(project.p);auto*node=unified_track_observer::find(tree,(uintptr_t)target);if(!tree.complete||!node||!node->track){controlError(f,"unique_complete_formal_track_ref_required");return;}if(project.p->query(genericEventID,(void**)&current.p)!=OK||!current.p){controlError(f,"project_generic_unavailable");return;}for(unsigned wanted:node->path){using It=BridgeUnknown*(*)(void*);using End=bool(*)(void*);using Next=BridgeUnknown*(*)(void*);Held it,next;it.p=slot<It>(current.p,28)(current.p);if(!it.p){controlError(f,"track_path_iterator_unavailable");return;}for(unsigned i=0;i<=wanted&&!slot<End>(it.p,4)(it.p);++i){auto child=slot<Next>(it.p,3)(it.p);if(i==wanted&&child)child->query(genericEventID,(void**)&next.p);}if(!next.p){controlError(f,"track_path_changed");return;}current.p->release();current.p=next.p;next.p=nullptr;}if((uintptr_t)current.p!=target){controlError(f,"track_path_identity_changed");return;}if(!node->verified){int role=0;auto*p=normalLeftPrimary(current.p,(const unsigned char*)image);if(p){nativeWindowContextRead((uintptr_t)p+0x1b0,&role,4);p->release();}fresh.kind=role==1?"group":role==7?"fx":"";}primary.p=fresh.colorPrimary(current.p);if(!primary.p){controlError(f,"track_primary_and_source_class_unverified");return;}auto before=unified_track_color::readPrimary(primary.p),after=unified_track_color::readPrimary(primary.p);bool same=before.available==after.available&&before.value==after.value&&before.customColorPresent==after.customColorPresent&&before.overridePresent==after.overridePresent&&fresh.current()&&unified_track_observer::same(tree,UnifiedTrackFresh::stable(project.p));fprintf(f,"\"ok\":%s,\"read_only\":true,\"track_ref\":\"%llx\",\"two_reads_stable\":%s,\"native_mutation_calls\":0,\"index_available\":%s,\"palette_index\":%d,\"custom_color_property_present\":%s,\"color_override_property_present\":%s,\"scope\":\"formal_target_native_color_index_not_rendered_RGB_or_inherited_effective_color\"}",same?"true":"false",target,same?"true":"false",after.available?"true":"false",after.value,after.customColorPresent?"true":"false",after.overridePresent?"true":"false");}
+static void unifiedInspectTrackColor(FILE* f, const char* op) {
+    unsigned pid = 0;
+    unsigned long long root = 0, target = 0;
+    int used = 0;
+    if (!op || sscanf(op, "inspect_project_track_color:expected_pid=%u:expected_root=%llx:track_ref=%llx%n",
+                      &pid, &root, &target, &used) != 3 || op[used] || !pid || !root || !target) {
+        controlError(f, "canonical_fresh_PID_root_track_ref_required"); return;
+    }
+    char canonical[180];
+    snprintf(canonical, sizeof(canonical),
+             "inspect_project_track_color:expected_pid=%u:expected_root=%llx:track_ref=%llx", pid, root, target);
+    if (strcmp(op, canonical)) { controlError(f, "noncanonical_track_color_read"); return; }
+    UnifiedTrackFresh fresh;
+    fresh.pid = pid;
+    fresh.root = (uintptr_t)root;
+    if (!unifiedTrackScope(f, fresh)) return;
+    const auto image = (const unsigned char*)GetModuleHandleW(nullptr);
+    if (!unified_track_color::binary((uintptr_t)image, nativeWindowContextRead)) {
+        controlError(f, "track_color_original_profile_changed"); return;
+    }
+    p0_track_color::Ref project(currentProjectOwned());
+    if ((uintptr_t)project.get() != fresh.root) { controlError(f, "active_project_unavailable"); return; }
+    p0_track_color::Path path;
+    if (const auto error = p0_track_color::bindColorTrack(project.get(), (uintptr_t)target, path)) {
+        controlError(f, error); return;
+    }
+    p0_track_color::Frame first, last;
+    p0_track_color::Ref held;
+    constexpr auto inspect = p0_track_color::Access::Inspect;
+    if (!p0_track_color::capture(project.get(), image, path, first, inspect, &held)) {
+        controlError(f, first.error); return;
+    }
+    if (!p0_track_color::capture(project.get(), image, path, last, inspect)) {
+        controlError(f, last.error); return;
+    }
+    const bool same = p0_track_color::sameIdentity(first, last) && p0_track_color::sameColor(first, last)
+        && fresh.current();
+    const auto& after = last.index;
+    fprintf(f, "\"ok\":%s,\"read_only\":true,\"track_ref\":\"%llx\",\"two_reads_stable\":%s,"
+               "\"native_mutation_calls\":0,\"index_available\":%s,\"palette_index\":%d,"
+               "\"custom_color_property_present\":%s,\"color_override_property_present\":%s,"
+               "\"scope\":\"formal_target_native_color_index_not_rendered_RGB_or_inherited_effective_color\"}",
+            same ? "true" : "false", target, same ? "true" : "false", after.available ? "true" : "false",
+            after.value, after.customColorPresent ? "true" : "false", after.overridePresent ? "true" : "false");
+}
 
 static void unifiedInspectCreationConfigurations(FILE*f,const char*op){unsigned pid=0;unsigned long long root=0;char kind[12]{};int used=0;if(!op||sscanf(op,"inspect_track_creation_configurations:expected_pid=%u:expected_root=%llx:kind=%11[a-z]%n",&pid,&root,kind,&used)!=3||op[used]||!pid||!root||(strcmp(kind,"group")&&strcmp(kind,"fx")&&strcmp(kind,"audio"))){controlError(f,"fresh_PID_root_Audio_Group_or_FX_configuration_catalog_required");return;}char canonical[180];snprintf(canonical,sizeof(canonical),"inspect_track_creation_configurations:expected_pid=%u:expected_root=%llx:kind=%s",pid,root,kind);if(strcmp(op,canonical)){controlError(f,"noncanonical_configuration_catalog");return;}UnifiedTrackFresh scope;scope.pid=pid;scope.root=(uintptr_t)root;if(!unifiedTrackScope(f,scope))return;auto image=(uintptr_t)GetModuleHandleW(nullptr);auto read=[](uintptr_t a,void*d,size_t n){return nativeWindowContextRead(a,d,n);};if(!unifiedTrackChannelConfigurationProfile(image,read)){controlError(f,"source_configuration_registry_profile_changed");return;}auto first=observeSpeakerCatalog(image,read),second=observeSpeakerCatalog(image,read);bool same=first.complete&&second.complete&&first.rows==second.rows&&scope.current();fprintf(f,"\"ok\":%s,\"read_only\":true,\"complete_registered_catalog\":%s,\"native_mutation_calls\":0,\"global_AddTrack_settings_changed\":false,\"kind\":",same?"true":"false",same?"true":"false");jsonString(f,kind);fprintf(f,",\"configuration_token\":\"%016llx\",\"choices\":[",(unsigned long long)unified_track_channel_config::token(second,pid,(uintptr_t)root));for(size_t i=0;i<second.rows.size();++i){auto&r=second.rows[i];if(i)fputc(',',f);fprintf(f,"{\"speaker_arrangement_id\":%d,\"registered_native_label\":",r.id);trackFactoryEmitWide(f,r.name.c_str());fprintf(f,",\"selectable\":%s,\"channel_count\":%zu,\"native_speaker_position_codes\":[",r.id>=0&&unified_track_channel_config::find(second,r.id)&&(strcmp(kind,"audio")||unified_track_channel_config::audioChoice(&r))?"true":"false",r.positions.size());for(size_t k=0;k<r.positions.size();++k)fprintf(f,"%s%d",k?",":"",r.positions[k]);fputs("]}",f);}fputs("],\"scope\":\"native_registered_speaker_ID_not_SDK_bitmask; Audio_private_model_or_Group_FX_shared_descriptor; no_global_preferences_or_output_menu_preparation\"}",f);}
 

@@ -28,6 +28,7 @@ from . import (
     synth_snapins,
     synth_trace,
     synth_clock,
+    synth_envelopes,
     synth_osc,
     synth_spire,
     synth_verify,
@@ -73,7 +74,8 @@ CAPS = {
         ],
         effects=list(synth_serum.EFFECTS),
         addressing="Ref stays stable during a job. Index is local to a chain, 0 based. split by ref, branch 1 based. options='WT A' to see warp choices.",
-        units=["ENV & LFO divisions (1/8T, 1/8D), ms/s, LFO Hz, real panel labels on 2.0.20"],
+        units=["ENV & LFO divisions (1/8T, 1/8D), ms/s, LFO Hz, real panel labels on 2.0.20",
+               '2.0.20 Sustain plain 0..1. ENV 1 "-19 dB", ENV 2–4 {"display":"14%"}. See options=env_levels.'],
         ui=["unmapped matrix destinations", "unmapped FX controller labels"],
         automate="op=expose target=echo.mix, or expose=['mix','feedback'] on an fx edit. Inspect fx_automation for parameter_id. Host automation stays on its ID across changes.",
     ),
@@ -133,6 +135,8 @@ SPIRE_NAMES = synth_spire.NAMES
 
 def serum_options(name):
     label = synth_serum.token(name)
+    if label in ("envlevels", "sustain"):
+        return dict(synth_envelopes.SERUM_UNITS)
     if label in ("filters", "filter"):
         return list(synth_tone.FILTER_NAMES.values())
     if label in ("voices", "oscillator", "sourcecontrols"):
@@ -154,7 +158,7 @@ def serum_options(name):
         return dict(synth_serum.SOURCES)
     if label not in ("wta", "wtb", "wtc"):
         raise ValueError(
-            "Use options=WT A / WT B / WT C / env / lfo / fx / filters / voices / sources / targets"
+            "Use options=WT A / WT B / WT C / env / env_levels / lfo / fx / filters / voices / sources / targets"
         )
     return {"version": "2.0.20", "warp": [v for _, v in synth_osc.catalog("abc".index(label[-1]))]}
 
@@ -231,6 +235,7 @@ def preset_differences(cid, expected, actual):
                     k == "modules"
                     and (key.startswith("Env") or key.startswith("LFO"))
                     and prop.startswith("kParam")
+                    and actual.get("version") == "2.0.20"
                     and prop[6:] in synth_clock.defaults(key)
                     and math.isclose(value, synth_clock.defaults(key)[prop[6:]], abs_tol=1e-12)
                 )
@@ -694,6 +699,8 @@ def command(studio, j, r, t, cp):
         }
         if not plugins:
             raise ValueError("Specify plugin as class ID or one of " + ", ".join(FAMILIES.values()))
+        if key and FAMILIES[SERUM] in plugins and "options" in j:
+            r["options"] = serum_options(j["options"])
         return dict(
             status="ok",
             plugins=plugins,
@@ -1164,8 +1171,10 @@ def command(studio, j, r, t, cp):
         _, obj, _ = decode(data)
         view = review(cid, obj, data)
         synth_trace.report(r, cid, obj, view, j.get("trace"), info, phase="planned")
+        warnings = info.get("range_warnings")
         return dict(
-            status="ok",
+            status="incomplete" if warnings else "ok",
+            **({"error": warnings[0]["message"]} if warnings else {}),
             route="patch_plan",
             executed=False,
             cubase_changed=False,
@@ -1329,6 +1338,10 @@ def command(studio, j, r, t, cp):
         synth_trace.report(r, cid, y, expected, j.get("trace"), r.get("edit"), phase="serialized")
         if j.get("reload") or j.get("reload_check"):
             opts = {k: j[k] for k in ("fields", "trace", "display_query", "template") if k in j}
+            if cid == VITAL and any(
+                warning["target"].endswith("_sustain") for warning in r["edit"].get("range_warnings", ())
+            ):
+                opts.setdefault("display_query", "Sustain")
             # The file has been written even if an optional comparison is unavailable.
             try:
                 proof = synth_desk.check(data, opts, cp)
@@ -1502,6 +1515,8 @@ def command(studio, j, r, t, cp):
         explained = synth_vital_lanes.explain(differences)
         if explained:
             r["component_rounding"] = explained
+        if "instance_display" in r:
+            differences.extend(synth_envelopes.vital_differences(expected, r["instance_display"]))
         proof = synth_vital_pcm.prove(decode(data)[1]["settings"].get("sample"), z["settings"].get("sample"))
         if proof:
             proof["raw_differences"] = [
@@ -1680,6 +1695,10 @@ def run(studio, jobs, checkpoint=None):
                 if checkpoint:
                     checkpoint()
                 r.update(command(studio, job, r, t, checkpoint))
+                if r.get("class_id") == SERUM and isinstance(r.get("state"), dict):
+                    synth_envelopes.serum_view(r["state"])
+                if isinstance(r.get("edit"), dict) and r["edit"].get("range_warnings"):
+                    r["range_warnings"] = r["edit"].pop("range_warnings")
                 if (r.get("state") or {}).get("inactive_matrix_targets"):
                     r["inactive_matrix_targets"] = r["state"]["inactive_matrix_targets"]
                 if (

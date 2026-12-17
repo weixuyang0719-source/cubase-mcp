@@ -600,7 +600,10 @@ def _same_text(shown: str | None, text: str) -> bool:
         return fa is not None and fb is not None and abs(fa[0] - fb[0]) < 1e-12 and fa[1] == fb[1]
     from .param_intent import quantity, same_quantity
     shown_q, want_q = quantity(shown), quantity(text)
-    if shown_q and want_q and shown_q.dim and want_q.dim:
+    if shown_q is None or want_q is None:
+        # Never equate two options such as 'Filter 2' and 'Room 2' by their embedded number.
+        return _label_key(shown) == _label_key(text)
+    if shown_q.dim and want_q.dim:
         # Physical units have a defined dimension and a last printed digit.
         # Keep the legacy comparison for bare text such as "120.06" vs "120".
         return shown_q.dim == want_q.dim and same_quantity(shown_q, want_q.value)

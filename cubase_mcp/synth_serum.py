@@ -6,7 +6,7 @@ from .synth_wave import read
 from .synth_codec import compact, sha
 from .synth_ids import IDS
 from . import synth_proxy
-from . import synth_clock, synth_osc, synth_branch, synth_tone, synth_sample
+from . import synth_clock, synth_osc, synth_branch, synth_tone, synth_sample, synth_envelopes
 
 EFFECTS = (
     "Distortion",
@@ -312,6 +312,7 @@ def edit(o, edits, *, protected=()):
     # occupant's numeric alias as well, without rebinding it on deletion.
     aliases = {k: k for k in handles}
     notes = []
+    range_warnings = []
     changes = []
     # Names written by hand anywhere in the batch. A generated name never takes one of them.
     named = {
@@ -457,6 +458,8 @@ def edit(o, edits, *, protected=()):
                     x["name"] = e["name"]
                 synth_osc.typed(t, i, x, e, values, o.get("productVersion"))
                 values, clock = synth_clock.prepare(t, params(x), values, e)
+                if t == "Env":
+                    synth_envelopes.serum(values, o.get("productVersion"), i, j, notes, range_warnings)
                 if clock:
                     notes.append(dict(edit=j, **clock))
                 if t == "LFO":
@@ -704,6 +707,7 @@ def edit(o, edits, *, protected=()):
         },
         changes=changes,
         notes=notes,
+        **({"range_warnings": range_warnings} if range_warnings else {}),
         fx_automation_changes=proxies.events,
         external_automation="check_host_assignments" if changes or proxies.events else "unchanged_topology",
     )

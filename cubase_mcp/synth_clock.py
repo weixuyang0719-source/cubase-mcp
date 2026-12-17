@@ -33,6 +33,11 @@ NAMES = {
     "decay": "Decay",
     "release": "Release",
     "sustain": "Sustain",
+    "start": "Start",
+    "end": "End",
+    "curve1": "Curve1",
+    "curve2": "Curve2",
+    "curve3": "Curve3",
     "phase": "Phase",
     "beatsync": "BeatSync",
     "sync": "BeatSync",
@@ -172,6 +177,10 @@ def defaults(key):
             "Decay": 1.0,
             "Release": 32 * 0.215**5,
             "Sustain": 1.0,
+            **({"Start": 0.0, "End": 0.0} if key in ("Env1", "Env2", "Env3") else {}),
+            "Curve1": 60.0 if key == "Env0" else 40.0,
+            "Curve2": 60.0,
+            "Curve3": 60.0,
             "BeatSync": 0,
         }
     return {

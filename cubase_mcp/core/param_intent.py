@@ -15,7 +15,7 @@ from __future__ import annotations
 import difflib
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable
 
 _MINUS = str.maketrans({"−": "-", "–": "-", "‒": "-", "—": "-", "﹣": "-", "－": "-"})
@@ -33,11 +33,11 @@ UNITS = {
     "db": ("level", 1.0), "dbfs": ("level", 1.0), "%": ("pct", 1.0), "percent": ("pct", 1.0),
     "st": ("pitch", 1.0), "semi": ("pitch", 1.0), "semis": ("pitch", 1.0), "semitone": ("pitch", 1.0),
     "semitones": ("pitch", 1.0), "ct": ("pitch", 0.01), "cent": ("pitch", 0.01), "cents": ("pitch", 0.01),
-    "bpm": ("tempo", 1.0), "x": ("ratio", 1.0), ":1": ("ratio", 1.0),
+    "bpm": ("tempo", 1.0), "x": ("ratio", 1.0), "×": ("ratio", 1.0), ":1": ("ratio", 1.0),
 }
-RATIO_SCALE = {"time", "freq", "pct"}   # factor (x2) only on these
+RATIO_SCALE = {"time": "s", "freq": "Hz", "pct": "%", "ratio": "X"}  # factor -> base unit
 _UNIT_RE = re.compile(r"^\s*(?P<u>µs|us|ms|msecs?|secs?|seconds?|s|mins?|minutes?|khz|mhz|hz|db/s|db/oct|dbfs|db|%|percent|"
-                      r"semitones?|semis?|st|cents?|ct|bpm|x|:1|k)(?![a-z])", re.IGNORECASE)
+                      r"semitones?|semis?|st|cents?|ct|bpm|x|×|:1|k)(?![a-z])", re.IGNORECASE)
 _FRACTION = re.compile(r"^\s*(\d+)\s*/\s*(\d+)\s*(.*?)\s*$")
 _RATIO = re.compile(r"^(?P<n>.*?\d)\s*:\s*1\s*$")   # '4.06:1' (compressor ratios)
 
@@ -58,7 +58,11 @@ def quantity(text: str | None) -> Qty | None:
         return None
     m = _INF.match(t)
     if m:
-        unit = _UNIT_RE.match(m.group("u") or "")
+        # 'Ooh 1' and 'Infinite 2' are options, not two spellings of infinity.
+        suffix = m.group("u").strip()
+        unit = _UNIT_RE.fullmatch(suffix)
+        if suffix and not unit:
+            return None
         dim = UNITS[unit.group("u").casefold()][0] if unit else None
         return Qty(-math.inf if m.group("s") == "-" else math.inf, dim, unit.group("u").casefold() if unit else None, 0.0)
     r = _RATIO.match(t)
@@ -160,12 +164,14 @@ class Intent:
     max_error: Qty | None = None
     requested: str = ""           # what the caller asked, for the reply
     strict: bool = False          # the caller passed match='exact': out-of-range is refused, not put on the end
+    factor_spelling: str | None = None  # prefix / suffix in display; None for an explicit factor
 
 
 _STEP_WORDS = {"one": 1, "a": 1, "an": 1, "two": 2, "three": 3, "four": 4, "five": 5}
 _STEPS = re.compile(r"^(?:(?P<dir>up|down|next|previous|prev)(?:\s+(?P<n>\d+|one|a|an|two|three|four|five))?"
                     r"(?:\s+steps?)?|(?P<sign>[+-])\s*(?P<k>\d+)\s+steps?)$")
-_FACTOR = re.compile(r"^(?:x|×|\*|times)\s*(?P<f>\d+(?:[.,]\d+)?)$|^(?P<g>\d+(?:[.,]\d+)?)\s*(?:x|×)$")
+_FACTOR_NUMBER = r"(?:\d+(?:[.,]\d+)?|[.,]\d+)"
+_FACTOR = re.compile(rf"^(?:x|×|\*|times)\s*(?P<f>{_FACTOR_NUMBER})$|^(?P<g>{_FACTOR_NUMBER})\s*(?:x|×)$")
 _TO = {"max": "max", "maximum": "max", "min": "min", "minimum": "min", "default": "default", "reset": "default"}
 
 
@@ -186,10 +192,37 @@ def parse_shorthand(text: str) -> Intent:
         return Intent("steps", int(m.group("k")) * (1 if m.group("sign") == "+" else -1), requested=t)
     m = _FACTOR.match(low)
     if m:
-        return Intent("factor", float((m.group("f") or m.group("g")).replace(",", ".")), requested=t)
+        return Intent("factor", float((m.group("f") or m.group("g")).replace(",", ".")), requested=t,
+                      factor_spelling="prefix" if m.group("f") else "suffix")
     if t.startswith("+") and quantity(t) is not None:
         return Intent("delta", t, requested=t)
     return Intent("display", t, requested=t)
+
+
+def bind_shorthand(intent: Intent, row: dict, labels: list[str] | None = None) -> Intent:
+    """Resolve ambiguous display text using this parameter's existing read. Never reinterpret factor=.
+
+    '0.65 X' on a multiplier means the literal display. On a time/frequency/% control '2x' still
+    means double. An option actually named 'X2' also wins over the prefix shorthand.
+    """
+    if not intent.factor_spelling:
+        return intent
+    options = labels or row.get("step_labels") or row.get("range") or ()
+    key = label_key(intent.requested)
+    literal = any(isinstance(s, str) and label_key(s) == key for s in options)
+    if not literal and intent.factor_spelling == "suffix":
+        units = (row.get("units") or "").strip().casefold()
+        current = quantity(with_units(row.get("display"), units))
+        if current and current.dim:
+            literal = current.dim == "ratio"
+        elif units in UNITS:
+            literal = UNITS[units][0] == "ratio"
+        else:
+            # Off / unavailable at the current position. Inspect the same read's range or labels.
+            literal = any((q := quantity(s)) is not None and q.dim == "ratio" for s in options)
+    if literal:
+        return replace(intent, mode="display", value=intent.requested, factor_spelling=None)
+    return replace(intent, factor_spelling=None)
 
 
 # ---------------------------------------------------------------------------------------------------------- plans
@@ -208,7 +241,7 @@ class Refusal:
     reason: str
     alternatives: list = field(default_factory=list)   # [{"display", "normalized"}] (bracketing / suggestions)
     accepted_forms: str = ("normalized (0..1), display as shown (number with its unit, or an option name), "
-                           "delta ('+3 dB'), steps (+-n), factor (x2, for s/ms/Hz/%), to ('min'|'max'|'default'); "
+                           "delta ('+3 dB'), steps (+-n), factor=2 (for s/ms/Hz/%/X/:1), to ('min'|'max'|'default'); "
                            "match='nearest' with max_error to accept the closest value")
 
 
@@ -270,6 +303,8 @@ def target_of(intent: Intent, current_text: str | None, units: str | None) -> tu
     """(target value in base unit, dim) for quantity intents; None for labels; a Refusal when it cannot be computed."""
     if intent.mode not in ("display", "delta", "factor"):
         return None
+    if intent.factor_spelling:
+        intent = bind_shorthand(intent, {"display": current_text, "units": units})
     if intent.mode == "display":
         q = quantity(str(intent.value))
         return None if q is None else (q.value, q.dim) if q.dim else (q.value, None)
@@ -290,10 +325,19 @@ def target_of(intent: Intent, current_text: str | None, units: str | None) -> tu
         return cur.value + d.value * scale, cur.dim
     if intent.mode == "factor":
         if cur.dim not in RATIO_SCALE:
-            return Refusal(f"factor is only defined for ratio-scale units (s, ms, Hz, %); this parameter shows "
+            return Refusal(f"factor is only defined for ratio-scale units (s, ms, Hz, %, X, :1); this parameter shows "
                            f"{current_text!r}")
         return cur.value * float(intent.value), cur.dim
     return None
+
+
+def probe_intent(intent: Intent, target: tuple | None) -> Intent:
+    """The current-only formatter probe takes an absolute leading ASCII number in a known unit.
+    Keep the original request and verify against the unrounded target, including its dimension."""
+    if target is not None and math.isfinite(target[0]) and target[1] in RATIO_SCALE:
+        if intent.mode == "factor" or (intent.mode == "display" and target[1] == "ratio"):
+            return replace(intent, mode="display", value=f"{target[0]:.15g} {RATIO_SCALE[target[1]]}")
+    return intent
 
 
 def _bare_unit(rows: list[tuple[float, Qty]], value: float, units: str | None, current: str | None = None) -> float | Refusal:
@@ -382,9 +426,11 @@ def resolve_stepped(intent: Intent, labels: list[str], current: float, target: t
         if isinstance(conv, Refusal):
             return conv
         want = conv
-    exact = [(v, lab) for v, lab, q in pts if same_quantity(q, want)]
+    exact = [(v, lab, q) for v, lab, q in pts if same_quantity(q, want)]
     if exact:
-        return Plan(exact[0][0], ("qty", want, dim), "step_quantity", display=exact[0][1])
+        # A coarse label like '1x' must not hide the actual next option '1.5x'.
+        v, lab, _ = min(exact, key=lambda pt: abs(pt[2].value - want))
+        return Plan(v, ("qty", want, dim), "step_quantity", display=lab)
     lo = max(((q.value, v, lab) for v, lab, q in pts if q.value < want), default=None)
     hi = min(((q.value, v, lab) for v, lab, q in pts if q.value > want), default=None)
     if lo and hi:   # quantised and between two adjacent displayable values: nearest, said so

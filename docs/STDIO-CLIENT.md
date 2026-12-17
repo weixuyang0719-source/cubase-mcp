@@ -59,3 +59,25 @@ lane = client.call("automation_read", channel="Room Dry", send_number=3)
 `send_number` 与 MixConsole 一样从 1 数到 8。第三路的旧键 `send2_level` 仍可使用，两个参数指向不同通道时会在写入前报错。`automation_read`、`automation_edit` 和 `project_create` 均可传 `detail=True` 查看原始细节。
 
 确认当前工程是要保存的有路径工程后，使用 `client.call("project_save", mode="save", project_id=project_id)` 原位保存。`project_id` 可从 `cubase_status` 获得。`headless_save` 保持兼容。省略模式仍沿用 `save_copy`，需要提供副本文件名。
+
+## 只看数量、ID 和例外
+
+`midi_add_notes`、`midi_add_controls`、`midi_add_lane_points` 及 `cubase_batch(steps=...)` 允许指定 `receipt`。默认 `"full"` 保留完整事件。`"ids"` 给出 `added_count` 和按返回顺序排列的 `added_ids`。`"summary"` 给出数量。两者都保留请求编号、批次以及带偏差或新字段的 `event_details`。部分完成、结果未知、回执待定及事件 ID 缺失或重复时，保留原结果。
+
+```python
+client.call("cubase_batch", receipt="ids", steps=[
+    {"id": "m", "tool": "midi_add_notes", "args": {
+        "track": "Keys", "notes": [{"start": "1:1", "pitch": 60,
+                                     "duration": "1/4", "velocity": 78}]}},
+    {"tool": "midi_edit_notes", "args": {"part": "${m.part_id}",
+        "edits": [{"id": "${m.added.0.id}", "velocity": 82}]}},
+])
+```
+
+后续步骤始终能引用完整的 `added`。步骤的 `args.receipt` 可覆盖整个批次的选择。需要自选字段时用 `fields`。调整回执只改变返回的文本量。
+
+## 声像、FX 轨道和倍率
+
+- `mixer_read(channel="Dry", fields=["pan"])` 与 `mixer_edit(edits=[{"channel":"Dry","pan":0.38}])` 使用同一组 0 到 1 的数，0.5 居中。两个入口均接受 `pan_normalized`。同时传两个不同值会提示冲突。
+- `track_organize(action="set_color", track=fx_track_id, palette_index=12)` 可直接指定 FX 返回轨。示例中的 12 须在工程调色板内。同名时传目标 ID。`track_organize(action="read_color", tracks=[fx_track_id, folder_id])` 可选读原生分配的索引，空值表示没有读到已分配索引。文件夹继承和最终画面颜色由 Cubase 决定。
+- 当参数显示倍率时，`{"parameter_id":"BassMult","display":"0.65 X"}` 设为绝对 0.65 倍。`{"parameter_id":"BassMult","factor":2}` 乘当前值，结果为 1.30 倍。时间和频率等参数仍可写 `"2x"` 表示翻倍。若插件只格式化当前值，静态参数按原有可恢复探针处理。只读自动化转换无法获取目标显示值时，仍可直接指定 `normalized`。
