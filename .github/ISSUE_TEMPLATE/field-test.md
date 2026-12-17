@@ -1,29 +1,35 @@
 ---
-name: 实机试测反馈
-about: 记录一处可复现的差异或不顺手的操作
-title: "[试测] "
+name: 试测反馈 / Field test
+about: 一次成功、卡点或意外结果 · One success, snag or unexpected result
+title: "[Test] "
 ---
 
-## 原本想做什么
+<!-- Issues 公开可见。请勿上传账号、密钥、路径、原始日志、转储、工程、预设或音频。
+Public issue. Omit credentials, paths, raw logs, dumps, projects, presets and audio.
+中文或英文任选。只填相关项。 Use either language and skip fields that don't apply. -->
 
-平常手动怎么做，期待几个步骤完成？
+## 我想做什么 / Task
 
-## 环境
+平常会怎么做？ What would you normally do by hand?
 
-- 仓库提交、桥 build ID
-- Windows 版本、Cubase 完整文件版本、界面语言与缩放
-- Python、MCP 客户端、profile
-- 工程规模、播放状态、前台或后台
+## 环境 / Setup
 
-## 最短复现
+- 提交或版本、桥标识 / Commit or version, bridge build ID
+- Windows、Cubase 完整版本、语言与缩放 / Windows, Cubase file version, language and UI scale
+- Python、MCP 客户端与配置档 / Python, client and profile
+- 离线或实机、工程规模 / Offline or live, project size
 
-列出工具名及脱敏参数。只附测试工程产生的最少信息。
+## 最少步骤 / Steps
 
-## 预期与实际
+工具名、脱敏参数或一句指令即可。 Tool names, sanitized inputs or a short prompt.
 
-- MCP 回执、请求号、是否有部分成功
-- 工程窗口、独立回读或试听的差异
-- 复现次数、请求总时间、最长界面停顿
-- 最希望改变的一步
+## 结果 / Outcome
 
-请勿附上完整用户配置、绝对路径、账号、授权信息、工程文件或未经许可的素材。
+- 预期与实际观察 / Expected vs. observed, including what worked
+- 工具回执与工程或试听是否一致 / Did the report match what you saw or heard?
+- 哪一步需要手动接管 / Where did you have to take over?
+
+## 可选 · 性能 / Optional timing
+
+前台或后台、是否播放、出现次数、总耗时、最长一次窗口无响应。请标注估算值。
+Foreground or background, playback state, frequency, elapsed time and longest UI freeze. Mark estimates.

@@ -36,6 +36,8 @@ python -B -m unittest discover -s tests -v
 
 如遇 `result_unknown`、未释放的回执、非预期弹窗或工程切换，先停止写操作并记录结果。先看 Cubase 实际状态，避免重发创建、重复装载或自动关闭窗口。
 
+<a name="midi-copy"></a>
+
 ## 固定案例 · 复制一小节 MIDI
 
 新建 4/4、120 BPM 空工程，首小节为 1。以下给出 **工具名和输入参数**，请按顺序逐条执行。将 `<track>`、`<part>` 分别替换成真实返回的轨道 ID、原始 Part ID。以工程起点为时间原点，每四分音符 480 tick。
@@ -69,7 +71,7 @@ part_duplicate      {"source_part":"<part>","target_track":"<track>","name":"Cop
 
 ## 反馈模板
 
-把内容发到约定的私有渠道。只保留复现所需字段，删去账号、个人目录、素材路径、序列号和密钥。无需上传完整日志、转储或音乐工程。
+打开[试测反馈](https://github.com/weixuyang0719-source/cubase-mcp/issues/new?template=field-test.md)，每个问题单独记录。公开文字只保留复现所需字段，删去账号、个人目录、素材路径、序列号和密钥。请勿上传完整日志、转储、商业音色、音频或音乐工程。如果测试过程中遇到未知写入结果，描述最后一次观察即可，无需重试。
 
 ```text
 仓库提交 / Windows / Cubase 完整版本 / Python / MCP 客户端及配置
